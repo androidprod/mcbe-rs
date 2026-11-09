@@ -1,0 +1,156 @@
+use anyhow::{Context, Result, bail};
+use bedrock_services::{
+    minecraft::{Config as MinecraftConfig, Minecraft},
+    oauth::{MicrosoftAuth, Poll},
+    xbox::Config as OAuthConfig,
+};
+use mcbe_rs_core::{
+    ConnectOptions, PROTOCOL_VERSION, connect_offline, connect_online, query_server,
+    query_server_info,
+};
+use std::net::SocketAddr;
+use std::time::Duration;
+use std::time::SystemTime;
+use uuid::Uuid;
+
+mod cache;
+use cache::AccountCache;
+
+fn usage() -> &'static str {
+    "Usage:\n  mcbe-rs-cli query <host:port>\n  mcbe-rs-cli connect <host:port> <player-name>\n  mcbe-rs-cli connect-online <host:port>\n\nConnect uses an offline identity; connect-online signs in with a Microsoft device code."
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h" | "help") {
+        println!("{}", usage());
+        return Ok(());
+    }
+    let (command, address) = match args.as_slice() {
+        [command, address] if command == "query" => (command.as_str(), address.as_str()),
+        [command, address] if command == "connect-online" => (command.as_str(), address.as_str()),
+        [command, address, _] if command == "connect" => (command.as_str(), address.as_str()),
+        _ => bail!("{}", usage()),
+    };
+    let server = resolve_server(address).await?;
+
+    if command == "query" {
+        println!("{}", query_server(server, Duration::from_secs(10)).await?);
+    } else if command == "connect-online" {
+        let info = query_server_info(server, Duration::from_secs(10)).await?;
+        if info.protocol != PROTOCOL_VERSION {
+            bail!(
+                "server uses protocol {}, but this client supports {}",
+                info.protocol,
+                PROTOCOL_VERSION
+            );
+        }
+        let cache = AccountCache::open(AccountCache::default_path()?)?;
+        let (mut services, device_id) = match cache.load(&info.game_version)? {
+            Some(saved) => {
+                println!("Restored saved Microsoft account; refreshing credentials as needed...");
+                saved
+            }
+            None => sign_in(&info.game_version).await?,
+        };
+
+        let connection = async {
+            let authorization = services.xbox_authorization().await?;
+            let player_name = authorization.gamertag().to_owned();
+            println!("Signed in as {player_name}; connecting to {server}...");
+            let mut options = ConnectOptions::new(server, player_name);
+            options.game_version.clone_from(&info.game_version);
+            options.device_id = Some(device_id);
+            connect_online(&options, &mut services).await
+        }
+        .await;
+
+        // Acquisition can rotate refresh credentials even if a later request fails.
+        // Always persist the current owner before returning or using the session.
+        if let Err(error) = cache.save(&services, device_id) {
+            if connection.is_ok() {
+                return Err(error).context("connection succeeded but account cache was not saved");
+            }
+            eprintln!("Warning: account cache was not saved: {error:#}");
+        }
+        receive_packets(connection?).await?;
+    } else {
+        let options = ConnectOptions::new(server, &args[2]);
+        let session = connect_offline(&options).await?;
+        println!("Logged in to {server} as {}", options.player_name);
+        receive_packets(session).await?;
+    }
+    Ok(())
+}
+
+async fn sign_in(game_version: &str) -> Result<(Minecraft, Uuid)> {
+    let mut microsoft = MicrosoftAuth::new(OAuthConfig::default())?;
+    let mut attempt = microsoft.start(SystemTime::now()).await?;
+    println!(
+        "Open {} and enter {}",
+        attempt.verification_uri(),
+        attempt.user_code()
+    );
+    let credentials = loop {
+        let delay = attempt
+            .next_poll()
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        tokio::time::sleep(delay).await;
+        match microsoft.poll(&mut attempt, SystemTime::now()).await? {
+            Poll::Pending => continue,
+            Poll::Authorized(credentials) => break credentials,
+        }
+    };
+    let account = microsoft.into_account(credentials)?;
+    let device_id = Uuid::new_v4();
+    let config = MinecraftConfig::desktop(game_version, PROTOCOL_VERSION, device_id);
+    Ok((Minecraft::new(account, config)?, device_id))
+}
+
+async fn receive_packets(mut session: mcbe_rs_core::Session) -> Result<()> {
+    loop {
+        tokio::select! {
+            packet = session.recv() => println!("{:?}", packet?),
+            result = tokio::signal::ctrl_c() => {
+                result.context("waiting for Ctrl-C")?;
+                break;
+            }
+        }
+    }
+    session.close().await;
+    Ok(())
+}
+
+async fn resolve_server(address: &str) -> Result<SocketAddr> {
+    // Prefer IPv4 for localhost and dual-stack hosts: many dedicated servers
+    // bind their IPv4 and IPv6 endpoints to different ports.
+    let addresses: Vec<_> = tokio::net::lookup_host(address)
+        .await
+        .with_context(|| format!("could not resolve {address:?}; use host:port"))?
+        .collect();
+    addresses
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addresses.first())
+        .copied()
+        .with_context(|| format!("no IP addresses found for {address:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn localhost_resolves_to_a_socket_address() {
+        let server = resolve_server("localhost:19132").await.unwrap();
+        assert_eq!(server.port(), 19132);
+        assert!(server.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn invalid_port_is_rejected() {
+        assert!(resolve_server("localhost:not-a-port").await.is_err());
+    }
+}
