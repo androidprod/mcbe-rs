@@ -17,19 +17,24 @@ mod cache;
 use cache::AccountCache;
 
 fn usage() -> &'static str {
-    "Usage:\n  mcbe-rs-cli query <host:port>\n  mcbe-rs-cli connect <host:port> <player-name>\n  mcbe-rs-cli connect-online <host:port>\n\nConnect uses an offline identity; connect-online signs in with a Microsoft device code."
+    "Usage:\n  mcbe-rs-cli query <host:port>\n  mcbe-rs-cli connect <host:port> <player-name>\n  mcbe-rs-cli connect-online <host:port> [--reauth]\n\nOptions:\n  -h, --help    Print help information\n\nConnect uses an offline identity; connect-online signs in with a Microsoft device code.\nPass --reauth to sign in with a new Microsoft account instead of the saved account."
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h" | "help") {
+    if args
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h" || arg == "help")
+    {
         println!("{}", usage());
         return Ok(());
     }
     let (command, address) = match args.as_slice() {
         [command, address] if command == "query" => (command.as_str(), address.as_str()),
-        [command, address] if command == "connect-online" => (command.as_str(), address.as_str()),
+        [command, address, ..] if command == "connect-online" => {
+            (command.as_str(), address.as_str())
+        }
         [command, address, _] if command == "connect" => (command.as_str(), address.as_str()),
         _ => bail!("{}", usage()),
     };
@@ -46,13 +51,23 @@ async fn main() -> Result<()> {
                 PROTOCOL_VERSION
             );
         }
+        let reauth = args
+            .iter()
+            .any(|a| a == "--reauth" || a == "--login" || a == "-r");
         let cache = AccountCache::open(AccountCache::default_path()?)?;
-        let (mut services, device_id) = match cache.load(&info.game_version)? {
+        let (mut services, device_id) = match if reauth {
+            None
+        } else {
+            cache.load(&info.game_version)?
+        } {
             Some(saved) => {
                 println!("Restored saved Microsoft account; refreshing credentials as needed...");
                 saved
             }
-            None => sign_in(&info.game_version).await?,
+            None => {
+                println!("Starting Microsoft sign-in...");
+                sign_in(&info.game_version).await?
+            }
         };
 
         let connection = async {

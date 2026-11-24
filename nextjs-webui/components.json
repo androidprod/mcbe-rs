@@ -1,0 +1,22 @@
+{
+  "name": "mcbe-rs-webui",
+  "title": "mcbe-rs WebUI",
+  "description": "WebUI for mcbe-rs",
+  "version": "0.0.1",
+  "keywords": ["mcbe-rs", "webui", "shadcn", "ui"],
+  "homepage": "https://github.com/androidprod/mcbe-rs",
+  "license": "MIT",
+  "authors": [
+    {
+      "name": "androidprod",
+      "email": "androidprod@example.com"
+    }
+  ],
+  "components": "components/ui",
+  "dir": "components",
+  "variant": "lucide",
+  
+  "iconLibrary": "lucide",
+  "notionId": "",
+  "tailwindVersion": "4"
+}

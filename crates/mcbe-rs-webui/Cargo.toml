@@ -1,0 +1,19 @@
+[package]
+name = "mcbe-rs-webui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tower-http = { version = "0.6", features = ["fs"] }
+mcbe-rs-core = { path = "../mcbe-rs-core" }
+anyhow.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "sync"] }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+mcbe-rs-api = { path = "../mcbe-rs-api" }

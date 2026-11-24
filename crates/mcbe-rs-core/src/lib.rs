@@ -11,7 +11,8 @@ use bedrock::network::tokio::Connection;
 use bedrock::network::tokio::transport::{NetherNetConnection, TransportLayerConnection};
 use bedrock::protocol::v662::enums::PlayStatus;
 use bedrock::protocol::v662::packets::{
-    ClientToServerHandshakePacket, LoginPacket, RequestNetworkSettingsPacket,
+    ClientCacheStatusPacket, ClientToServerHandshakePacket, LoginPacket,
+    RequestNetworkSettingsPacket,
 };
 use bedrock::protocol::{ProtoVersion, V2225};
 use bedrock_services::minecraft::Minecraft;
@@ -53,35 +54,7 @@ impl ConnectOptions {
 }
 
 /// A logged-in session. Packets received alongside login success are retained.
-pub struct Session {
-    connection: Connection<Protocol>,
-    pending: VecDeque<Protocol>,
-}
-
-impl Session {
-    /// Receive the next Bedrock packet, including packets buffered during login.
-    pub async fn recv(&mut self) -> Result<Protocol> {
-        if let Some(packet) = self.pending.pop_front() {
-            return Ok(packet);
-        }
-        loop {
-            let batch = self
-                .connection
-                .recv()
-                .await
-                .context("receiving Bedrock packets")?;
-            self.pending.extend(batch);
-            if let Some(packet) = self.pending.pop_front() {
-                return Ok(packet);
-            }
-        }
-    }
-
-    /// Close the underlying NetherNet connection.
-    pub async fn close(&self) {
-        self.connection.close().await;
-    }
-}
+pub use session::Session;
 
 /// Server information advertised by a NetherNet HTTP endpoint.
 #[derive(Clone, Debug)]
@@ -92,6 +65,15 @@ pub struct ServerInfo {
     pub player_count: i32,
     pub player_max: i32,
 }
+
+/// Local control API credentials (Unix keyfile / env var).
+pub mod storage;
+
+/// Read the local control API token (Unix keyfile first, then env var).
+pub use storage::api_token;
+
+/// Local account management and Microsoft auth helpers (restore, checkpoint).
+pub mod auth;
 
 pub async fn query_server_info(server: SocketAddr, timeout: Duration) -> Result<ServerInfo> {
     let motd = tokio::time::timeout(timeout, NetherNetConnection::query_http(server))
@@ -132,14 +114,22 @@ pub async fn connect_offline(options: &ConnectOptions) -> Result<Session> {
     let identity =
         ClientIdentity::offline(ClientIdentity::generate_key(), player_name, &client_data)
             .context("creating offline Bedrock identity")?;
-
-    connect_with_identity(options, &identity).await
+    let chat_identity = crate::chat::ChatIdentity {
+        player_name: player_name.to_owned(),
+        xuid: String::new(),
+    };
+    connect_with_identity(options, &identity, chat_identity).await
 }
 
 /// Mint a Minecraft multiplayer token for the connection's P-384 key and log in.
 /// The caller retains the service owner to checkpoint refreshed credentials,
 /// including when this function returns an error.
 pub async fn connect_online(options: &ConnectOptions, services: &mut Minecraft) -> Result<Session> {
+    let authorization = services.xbox_authorization().await?;
+    let chat_identity = crate::chat::ChatIdentity {
+        player_name: authorization.gamertag().to_owned(),
+        xuid: authorization.xuid().to_owned(),
+    };
     let key = ClientIdentity::generate_key();
     let verifying_key = VerifyingKey::from(&key.public_key());
     let token = services
@@ -153,7 +143,7 @@ pub async fn connect_online(options: &ConnectOptions, services: &mut Minecraft) 
         auth_type: AuthType::Online,
         auth_payload: AuthPayload::Token(token.as_str().to_owned()),
     };
-    let client_data = client_data(options, &options.player_name);
+    let client_data = client_data(options, &chat_identity.player_name);
     client_data
         .validate()
         .context("invalid authenticated client metadata")?;
@@ -161,7 +151,7 @@ pub async fn connect_online(options: &ConnectOptions, services: &mut Minecraft) 
         .context("creating authenticated Bedrock identity")?;
     let request = modern_online_request(identity.request())?;
     let identity = ClientIdentity::new(identity.key().clone(), request);
-    connect_with_identity(options, &identity).await
+    connect_with_identity(options, &identity, chat_identity).await
 }
 
 /// Supply HTTP-addressed, valid player metadata rather than the generic
@@ -213,6 +203,7 @@ fn modern_online_request(request: &[u8]) -> Result<Vec<u8>> {
 async fn connect_with_identity(
     options: &ConnectOptions,
     identity: &ClientIdentity,
+    chat_identity: crate::chat::ChatIdentity,
 ) -> Result<Session> {
     // The server binds the key asserted in NetherNet signaling to the one
     // provided in Login. Do not call NetherNetConnection::connect_http here:
@@ -237,10 +228,16 @@ async fn connect_with_identity(
     let deadline = tokio::time::Instant::now() + options.timeout;
     let pending = login(&mut connection, identity, deadline).await?;
 
-    Ok(Session {
-        connection,
-        pending,
-    })
+    connection
+        .send(&[Protocol::ClientCacheStatusPacket(Box::new(
+            ClientCacheStatusPacket {
+                is_cache_supported: false,
+            },
+        ))])
+        .await
+        .context("declaring no client chunk cache")?;
+
+    Ok(Session::new(connection, pending, chat_identity))
 }
 
 fn signaling_identity(identity: &ClientIdentity) -> Result<ServerIdentity> {
@@ -302,8 +299,10 @@ async fn login(
     loop {
         match receive_before(connection, &mut pending, deadline, awaiting).await? {
             Protocol::ServerToClientHandshakePacket(handshake) => {
-                connection
-                    .enable_encryption(identity.finish_encryption(&handshake.handshake_web_token)?);
+                // NetherNet already encrypts traffic with DTLS. The dedicated
+                // server still sends a signed handshake, but its subsequent
+                // Bedrock batches use no additional application-layer cipher.
+                identity.finish_encryption(&handshake.handshake_web_token)?;
                 tokio::time::timeout_at(
                     deadline,
                     connection.send(&[Protocol::ClientToServerHandshakePacket(Box::new(
@@ -435,3 +434,39 @@ mod tests {
         assert_eq!(data.self_signed_id, device_id.to_string());
     }
 }
+
+/// Chat text utilities.
+pub mod chat;
+
+/// Session events and updates.
+pub mod events;
+
+/// Physics and collision helpers.
+pub mod physics;
+
+/// Game registry: block states, shapes, and palette.
+pub mod registry;
+
+/// Version and protocol helpers.
+pub mod version;
+
+/// Global session state and block data.
+pub mod state;
+
+/// World initialization and player setup.
+pub mod world_init;
+
+/// Player snapshot and connection events.
+pub mod connection;
+
+/// Player connection events and lifecycle.
+pub mod session;
+
+/// Session movement and control commands.
+pub mod control;
+
+/// Session state machine and lifecycle.
+pub mod lifecycle;
+
+/// Block world / sub-chunk storage and collision.
+pub mod subchunk;

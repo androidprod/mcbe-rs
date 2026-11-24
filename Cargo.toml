@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mcbe-rs-core", "crates/mcbe-rs-cli"]
+members = ["crates/mcbe-rs-core", "crates/mcbe-rs-cli", "crates/mcbe-rs-webui", "crates/mcbe-rs-api"]
 resolver = "3"
 
 [workspace.package]
@@ -15,6 +15,7 @@ libc = "0.2"
 p384 = { version = "0.14", features = ["ecdsa"] }
 rand = "0.10"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 nethernet-tokio = { git = "https://github.com/bedrock-crustaceans/nethernet", branch = "main" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net"] }
 uuid = { version = "1", features = ["v4"] }
