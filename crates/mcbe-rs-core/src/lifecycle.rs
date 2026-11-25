@@ -56,15 +56,15 @@ impl Lifecycle {
     }
 }
 
-impl DisconnectInfo {
-    pub(crate) fn from_packet(packet: &DisconnectPacket<crate::Protocol>) -> Self {
-        Self {
-            reason_code: packet.reason.clone() as i32,
-            message: packet
-                .message
-                .as_ref()
-                .map(|message| message.filtered_message.clone()),
-        }
+pub(crate) fn disconnect_info_from_packet(
+    packet: &DisconnectPacket<crate::Protocol>,
+) -> DisconnectInfo {
+    DisconnectInfo {
+        reason_code: packet.reason.clone() as i32,
+        message: packet
+            .message
+            .as_ref()
+            .map(|message| message.filtered_message.clone()),
     }
 }
 

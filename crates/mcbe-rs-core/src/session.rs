@@ -47,14 +47,7 @@ pub struct Session {
     chat_identity: ChatIdentity,
 }
 
-/// Which player-movement packet the server expects. V2225 does not announce
-/// its movement authority in StartGame; default to server-auth, with a manual
-/// override for servers configured as client-auth.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MovementProtocol {
-    PlayerAuthInput,
-    MovePlayer,
-}
+pub use mcbe_rs_types::control::MovementProtocol;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackPhase {
@@ -86,7 +79,7 @@ impl Session {
             look: None,
             walk_blocked: false,
             movement_protocol: MovementProtocol::PlayerAuthInput,
-            auto_jump: false,
+            auto_jump: true,
             jump_pending: false,
             teleport_ack: None,
             events: EventCursor::new(SessionSnapshot {
@@ -201,6 +194,7 @@ impl Session {
                 }
                 self.movement_protocol = protocol;
             }
+            _ => bail!("unsupported client command"),
         }
         Ok(())
     }
@@ -464,7 +458,7 @@ impl Session {
         // packet left enough state to generate an initialization ACK.
         if let Protocol::DisconnectPacket(disconnect) = packet {
             self.lifecycle
-                .disconnected(DisconnectInfo::from_packet(disconnect));
+                .disconnected(crate::lifecycle::disconnect_info_from_packet(disconnect));
             return Ok(self.pending.pop_front().expect("disconnect stays queued"));
         }
         let mut pack_phase = self.pack_phase;

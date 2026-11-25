@@ -73,9 +73,9 @@ impl EventCursor {
                 events.push(SessionEvent::TextReceived(TextMessage::from_packet(text)));
             }
             Protocol::DisconnectPacket(disconnect) => {
-                events.push(SessionEvent::Disconnected(DisconnectInfo::from_packet(
-                    disconnect,
-                )));
+                events.push(SessionEvent::Disconnected(
+                    crate::lifecycle::disconnect_info_from_packet(disconnect),
+                ));
             }
             Protocol::StartGamePacket(_) | Protocol::ChangeDimensionPacket(_) => {
                 events.push(SessionEvent::WorldReset);
@@ -252,7 +252,7 @@ mod tests {
                 reason: ConnectionFailReason::Unknown,
                 message,
             };
-            let info = DisconnectInfo::from_packet(&packet);
+            let info = crate::lifecycle::disconnect_info_from_packet(&packet);
             assert_eq!(info.reason_code, 0);
             assert_eq!(info.message, expected);
         }

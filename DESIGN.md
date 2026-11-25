@@ -3,23 +3,44 @@
 ## 方針
 
 `MEMO.md`は目標と調査項目の参考資料とし、実際の構成と実装順は
-**core → cli → gui**とする。最初から8 crateへ分割しない。
-機能ごとにcoreを実装・テストし、CLIで検証する。GUIはその後に追加する。
+**types → core → runtime → api / cli → apps**とする。
+機能ごとにcoreを実装・テストし、CLIで検証する。
+GUIはTauri v2デスクトップアプリ + Vite WebUIとして構築する。
 
 対象はPure Rust / Rust 2024のWindows・Linux向けBedrockクライアント。
 現時点で両OSの動作確認が完了していることを意味しない。
 
-## crateの責務
+## ワークスペース構成
+
+### Rust crates (`crates/`)
 
 | crate | 責務 |
 | --- | --- |
-| `mcbe-rs-core` | 接続・プロトコル処理・セッション・ワールド・物理・認証フローの共通API |
+| `mcbe-rs-types` | フロントエンド共通の型定義（`SessionStatus`, `SessionPhase`, `ClientCommand`, `SessionEventDto`等）。Serialize/Deserialize対応 |
+| `mcbe-rs-core` | 接続・プロトコル処理・セッション・ワールド・物理・認証フローの共通API。`mcbe-rs-types`を再公開 |
+| `mcbe-rs-runtime` | `Controller`・20Hz tick/recvセッション駆動ループ・`tokio::sync::broadcast`イベント配信 |
+| `mcbe-rs-api` | Axum HTTP/WS/MCPサーバー + 静的WebUI(`apps/mcbe-rs-webui/dist`)・テクスチャ配信 |
 | `mcbe-rs-cli` | 引数解析・端末入出力・coreを利用したヘッドレス検証 |
-| `mcbe-rs-gui`（未作成） | Bevy統合・描画・画面・入力 |
 
-CLIとGUIはcoreに依存し、coreはどちらにも依存しない。
-coreはBevyや端末表示を持たず、ワールドと物理を描画から独立させる。
-細分化が必要になるまではcore内部の機能別モジュールで整理する。
+依存関係: `types` ← `core` ← `runtime` ← `api` / `cli`。
+`core`はGUI・端末表示を持たず、ワールドと物理を描画から独立させる。
+
+### TypeScript apps (`apps/`)
+
+| app | 責務 |
+| --- | --- |
+| `mcbe-rs-webui` | Vite + React ブラウザ版。`mcbe-rs-api`へのWSプロキシ経由で接続 |
+| `mcbe-rs-desktop` | Tauri v2デスクトップ。インプロセス`Controller`起動（デフォルト）+ オプションのWS接続モード |
+
+### TypeScript packages (`packages/`)
+
+| package | 責務 |
+| --- | --- |
+| `mcbe-rs-ui` | Ore UIデザインシステム + `@react-facet/core`風状態管理 + Three.js 3Dビューポート |
+| `mcbe-rs-client` | トランスポート抽象（`McbeClient`インターフェース: WebSocket / Tauri invoke+listen） |
+| `mcbe-rs-api-types` | `mcbe-rs-types`に対応するTypeScript型定義 |
+
+パッケージマネージャーはnpm workspaces（`apps/*`, `packages/*`）。
 
 ## 現在の基盤
 
@@ -189,12 +210,16 @@ EOF・Ctrl-Cでも既存のclose経路で終了する。初期化前の対話入
 保留もしない。`--chat`は従来通り初期化を待つが、EOF/quitなら未送信でも終了する。
 対話中もパケット診断出力は残り、行編集やTUIはまだ実装しない。
 
-### 3. gui
+### 3. apps (Tauri v2 デスクトップ + Vite WebUI)
 
-coreとCLIで接続・状態更新・操作を検証してからcrateを追加する。
-Bevyの採用バージョンとMSRVは追加時に確認する。
-TokioタスクとBevy ECSは有界チャネル等で接続し、
-描画ループで通信待ちを行わない。具体的なブリッジAPIは未実装。
+coreとCLIで接続・状態更新・操作を検証してからアプリを追加する。
+Tauri v2のフロントエンドはVite + React + Ore UIデザインシステムで構築する。
+Rust側は`mcbe-rs-runtime::Controller`をインプロセスで起動し、
+`#[tauri::command]`と`AppHandle::emit()`でフロントエンドと通信する。
+外部`mcbe-rs-api`サーバーへのWebSocket接続モードにも切り替え可能。
+
+Vite WebUIは`mcbe-rs-api`へのプロキシ経由で動作し、同じReactコンポーネント
+（`packages/mcbe-rs-ui`）を共有する。
 
 ## 未確定・対象外
 

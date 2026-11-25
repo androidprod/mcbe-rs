@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use mcbe_rs_api::{Controller, Login, mcp, web};
 use std::net::SocketAddr;
 
-const USAGE: &str = "Usage:\n  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online)\n  mcbe-rs-api mcp\n\nOptions:\n  -h, --help    Print help information\n\nEnvironment variables:\n  On Unix the API token is generated beside account.json. Override with MCBE_API_TOKEN or MCBE_API_TOKEN_FILE. Other platforms require MCBE_API_TOKEN.\n  MCBE_API_BIND defaults to 127.0.0.1:8787.";
+const USAGE: &str = "Usage:\n  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online)\n  mcbe-rs-api mcp\n\nOptions:\n  -h, --help    Print help information\n\nEnvironment variables:\n  On Unix the API token is generated beside account.json. Override with MCBE_API_TOKEN or MCBE_API_TOKEN_FILE. Other platforms require MCBE_API_TOKEN.\n  MCBE_WEBUI_ORIGIN optionally allows browser token access from exact origin(s), comma-separated, for reverse-proxy deployments.\n  MCBE_API_BIND defaults to 127.0.0.1:8787.";
 
 #[tokio::main]
 async fn main() -> Result<()> {

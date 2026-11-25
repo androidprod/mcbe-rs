@@ -111,13 +111,10 @@ impl VerticalMotion {
                 for block_x in min_x..=max_x {
                     for block_z in min_z..=max_z {
                         match world.block(block_x, block_y, block_z) {
-                            BlockCollision::Passable if self.on_ground && y == block_y as f32 => {
-                                continue;
-                            }
-                            BlockCollision::Unknown | BlockCollision::Passable => {
+                            BlockCollision::Unknown => {
                                 return Err(MissingCollisionData);
                             }
-                            BlockCollision::Air => continue,
+                            BlockCollision::Passable | BlockCollision::Air => continue,
                             block => block
                                 .intervals(x - block_x as f32, z - block_z as f32, |_, hi| {
                                     let top = block_y as f32 + hi;
@@ -144,7 +141,7 @@ impl VerticalMotion {
                 for bx in min_x..=max_x {
                     for bz in min_z..=max_z {
                         match world.block(bx, ceiling, bz) {
-                            BlockCollision::Air => {}
+                            BlockCollision::Air | BlockCollision::Passable => {}
                             block => {
                                 block
                                     .intervals(x - bx as f32, z - bz as f32, |lo, _| {
@@ -233,6 +230,41 @@ mod tests {
             (player.feet.1 - start_y).abs() < 0.01,
             "should return to start height"
         );
+    }
+
+    #[test]
+    fn jumping_through_passable_blocks_does_not_abort() {
+        struct FloorWithPassable;
+        impl CollisionWorld for FloorWithPassable {
+            fn block(&self, _x: i32, y: i32, _z: i32) -> BlockCollision {
+                if y <= 0 {
+                    BlockCollision::Solid
+                } else if y == 2 {
+                    BlockCollision::Passable
+                } else {
+                    BlockCollision::Air
+                }
+            }
+        }
+        let mut player = VerticalMotion {
+            feet: (0.5, 1.0, 0.5),
+            velocity_xz: (0.0, 0.0),
+            velocity_y: JUMP_VELOCITY,
+            on_ground: false,
+        };
+        let mut rose = false;
+        for _ in 0..60 {
+            player.step(&FloorWithPassable).unwrap();
+            if player.feet.1 > 1.0 {
+                rose = true;
+            }
+            if player.on_ground {
+                break;
+            }
+        }
+        assert!(rose);
+        assert!(player.on_ground);
+        assert!((player.feet.1 - 1.0).abs() < 0.01);
     }
 
     #[test]

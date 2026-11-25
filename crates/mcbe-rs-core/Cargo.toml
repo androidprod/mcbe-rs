@@ -10,6 +10,7 @@ base64.workspace = true
 bedrock.workspace = true
 bedrock-services.workspace = true
 libc.workspace = true
+mcbe-rs-types = { path = "../mcbe-rs-types" }
 p384.workspace = true
 rand.workspace = true
 serde.workspace = true

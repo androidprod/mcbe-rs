@@ -1,0 +1,19 @@
+{
+  "name": "mcbe-rs-workspace",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "prepare-blocks": "node tools/prepare-blocks.mjs",
+    "dev:webui": "npm run dev --workspace=apps/mcbe-rs-webui",
+    "build:webui": "npm run build --workspace=apps/mcbe-rs-webui",
+    "dev:desktop": "npm run tauri dev --workspace=apps/mcbe-rs-desktop",
+    "build:desktop": "npm run tauri build --workspace=apps/mcbe-rs-desktop",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

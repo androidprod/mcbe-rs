@@ -1,0 +1,13 @@
+[package]
+name = "mcbe-rs-runtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mcbe-rs-core = { path = "../mcbe-rs-core" }
+mcbe-rs-types = { path = "../mcbe-rs-types" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros"] }

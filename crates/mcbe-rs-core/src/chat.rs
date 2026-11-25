@@ -43,23 +43,7 @@ impl ChatText {
     }
 }
 
-/// Presentation category; localization and JSON-text rendering are not performed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TextKind {
-    Raw,
-    Chat,
-    Translate,
-    Popup,
-    JukeboxPopup,
-    Tip,
-    System,
-    Whisper,
-    Announcement,
-    TextObjectWhisper,
-    TextObject,
-    TextObjectAnnouncement,
-}
+pub use mcbe_rs_types::chat::TextKind;
 
 /// Owned text notification. All fields are untrusted server-provided strings.
 #[derive(Clone, Debug, PartialEq, Eq)]

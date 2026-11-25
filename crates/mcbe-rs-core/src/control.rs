@@ -1,63 +1,6 @@
 //! Frontend-independent requests for the currently supported local controls.
 
-use crate::session::MovementProtocol;
-use anyhow::{Result, ensure};
-
-/// A local request applied by [`crate::Session::apply`].
-///
-/// Applying a command does not send a packet or confirm server acceptance.
-/// The caller must continue driving receive and movement ticks.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum ClientCommand {
-    /// Request a short walk along world Z (positive is +Z).
-    ///
-    /// Distance must be finite and within eight blocks in either direction.
-    WalkZ(f32),
-    WalkX(f32),
-    Look {
-        pitch: f32,
-        yaw: f32,
-    },
-    /// Cancel the walk goal; safe standing input may still be sent.
-    StopWalking,
-    /// Select the movement wire format expected by the server.
-    ///
-    /// `MovePlayer` is only suitable for a client-authoritative server.
-    SetMovementProtocol(MovementProtocol),
-    /// Request a single jump while standing on the ground.
-    ///
-    /// The jump is attempted once; pressing jump while airborne has no effect.
-    Jump,
-    /// Enable or disable auto-jump: when walking into a solid block while on
-    /// the ground, the bot jumps up onto it automatically.
-    SetAutoJump(bool),
-}
-
-impl ClientCommand {
-    /// Check the request without changing a session or sending packets.
-    ///
-    /// # Errors
-    ///
-    /// Rejects non-finite distances and walks longer than eight blocks.
-    pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::WalkZ(distance) | Self::WalkX(distance) => ensure!(
-                distance.is_finite() && distance.abs() <= 8.0,
-                "walk distance must be finite and within 8 blocks"
-            ),
-            Self::Look { pitch, yaw } => ensure!(
-                (-90.0..=90.0).contains(pitch) && yaw.is_finite(),
-                "invalid view angles"
-            ),
-            Self::StopWalking
-            | Self::SetMovementProtocol(_)
-            | Self::Jump
-            | Self::SetAutoJump(_) => {}
-        }
-        Ok(())
-    }
-}
+pub use mcbe_rs_types::control::{ClientCommand, MovementProtocol};
 
 #[cfg(test)]
 mod tests {

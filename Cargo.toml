@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/mcbe-rs-core", "crates/mcbe-rs-cli", "crates/mcbe-rs-webui", "crates/mcbe-rs-api"]
+members = [
+    "crates/mcbe-rs-types",
+    "crates/mcbe-rs-core",
+    "crates/mcbe-rs-runtime",
+    "crates/mcbe-rs-api",
+    "crates/mcbe-rs-cli",
+    "apps/mcbe-rs-desktop/src-tauri",
+]
 resolver = "3"
 
 [workspace.package]
