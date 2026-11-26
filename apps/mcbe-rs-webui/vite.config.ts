@@ -13,6 +13,7 @@ export default defineConfig({
         ws: true,
       },
       "/status": apiTarget,
+      "/api-info": apiTarget,
       "/command": apiTarget,
       "/terrain": apiTarget,
       "/block-states": apiTarget,

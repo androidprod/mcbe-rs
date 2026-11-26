@@ -49,13 +49,18 @@ function httpOriginFromWsUrl(url: string): string {
 export function createWebSocketClient(options: WebSocketClientOptions = {}): McbeClient {
   const wsUrl = options.wsUrl ?? defaultWsUrl();
   const httpBase = options.httpBase ?? (options.wsUrl ? httpOriginFromWsUrl(options.wsUrl) : "");
+  const lifetime = new AbortController();
   let token = options.token;
   let tokenRequest: Promise<string> | null = null;
 
   async function getToken(): Promise<string> {
+    if (lifetime.signal.aborted) throw new Error("WebSocket client disposed");
     if (token) return token;
     if (!tokenRequest) {
-      tokenRequest = fetch(`${httpBase}/session-token`, { cache: "no-store" })
+      tokenRequest = fetch(`${httpBase}/session-token`, {
+        cache: "no-store",
+        signal: lifetime.signal,
+      })
         .then(async (res) => {
           if (!res.ok) throw new Error(`API token request failed (HTTP ${res.status})`);
           const payload = (await res.json()) as { token?: unknown };
@@ -65,9 +70,8 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
           token = payload.token;
           return token;
         })
-        .catch((error: unknown) => {
+        .finally(() => {
           tokenRequest = null;
-          throw error;
         });
     }
     return tokenRequest;
@@ -83,6 +87,22 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
 
+  function rejectPending(message: string) {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(message));
+    }
+    pending.clear();
+  }
+
+  function scheduleReconnect() {
+    if (disposed || reconnectTimer !== null) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, 1000);
+  }
+
   async function connect() {
     if (disposed || typeof WebSocket === "undefined") return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -94,10 +114,15 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
       const tokenHex = Array.from(new TextEncoder().encode(apiToken), (byte) =>
         byte.toString(16).padStart(2, "0"),
       ).join("");
-      const socket = new WebSocket(wsUrl, [`mcbe-rs-auth.${tokenHex}`]);
+      const socket = new WebSocket(wsUrl, ["mcbe-rs-v1", `mcbe-rs-auth.${tokenHex}`]);
       ws = socket;
+      let opened = false;
+      socket.onopen = () => {
+        opened = true;
+      };
 
       socket.onmessage = (ev) => {
+        if (disposed || ws !== socket) return;
         try {
           const data = JSON.parse(String(ev.data)) as Record<string, unknown>;
           if ("event" in data && data.event) {
@@ -124,50 +149,61 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
       };
 
       socket.onclose = () => {
-        if (ws === socket) ws = null;
-        for (const [id, entry] of pending) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error("WebSocket disconnected"));
-          pending.delete(id);
-        }
-        if (!disposed) {
-          reconnectTimer = setTimeout(() => void connect(), 1000);
-        }
+        if (ws !== socket) return;
+        ws = null;
+        if (!opened && !options.token && token === apiToken) token = undefined;
+        rejectPending("WebSocket disconnected");
+        scheduleReconnect();
       };
-      socket.onerror = () => socket.close();
     } catch {
-      if (!disposed) {
-        reconnectTimer = setTimeout(() => void connect(), 1000);
-      }
+      scheduleReconnect();
     }
   }
 
-  connect();
+  void connect();
+
+  async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
+    const apiToken = await getToken();
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", `Bearer ${apiToken}`);
+    const res = await fetch(`${httpBase}${path}`, { ...init, headers, signal: lifetime.signal });
+    if (res.status === 401 && !options.token && token === apiToken) token = undefined;
+    const json = await res.json().catch(() => undefined);
+    if (!res.ok) {
+      throw new Error(typeof json?.error === "string" ? json.error : `HTTP ${res.status}`);
+    }
+    if (json === undefined) throw new Error(`Invalid JSON from ${path}`);
+    return json;
+  }
 
   async function callHttp(path: string, init?: RequestInit): Promise<unknown> {
-    const apiToken = await getToken();
-    const headers: Record<string, string> = {
-      ...(init?.headers as Record<string, string> | undefined),
-    };
-    headers.Authorization = `Bearer ${apiToken}`;
-    const res = await fetch(`${httpBase}${path}`, { ...init, headers });
-    const json = (await res.json()) as CommandResult;
-    if (!res.ok || json.error) {
-      throw new Error(json.error ?? `HTTP ${res.status}`);
+    const json = (await requestJson(path, init)) as CommandResult | null;
+    if (typeof json?.error === "string") throw new Error(json.error);
+    if (!json || typeof json !== "object" || !("result" in json)) {
+      throw new Error(`Invalid API response from ${path}`);
     }
     return json.result;
   }
 
   async function sendCommand(cmd: Command): Promise<unknown> {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (disposed) throw new Error("WebSocket client disposed");
+    const socket = ws;
+    if (socket && socket.readyState === WebSocket.OPEN) {
       const id = nextId++;
+      const timeout = cmd.op === "connect" || cmd.op === "reconnect" ? 45_000 : 10_000;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error(`Command ${cmd.op} timed out`));
-        }, 10_000);
+        }, timeout);
         pending.set(id, { resolve, reject, timer });
-        ws!.send(JSON.stringify({ id, ...cmd }));
+        try {
+          socket.send(JSON.stringify({ id, ...cmd }));
+        } catch (error) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(error);
+        }
       });
     }
     if (cmd.op === "status") {
@@ -175,6 +211,10 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     }
     if (cmd.op === "terrain") {
       return callHttp("/terrain");
+    }
+    if (cmd.op === "block_state") {
+      const json = await requestJson(`/block-states/${cmd.runtime_id}`);
+      return json && typeof json === "object" && "result" in json ? json.result : json;
     }
     return callHttp("/command", {
       method: "POST",
@@ -194,7 +234,7 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     },
     async getBlockState(id: number) {
       try {
-        return (await callHttp(`/block-states/${id}`)) as BlockStatePayload;
+        return (await sendCommand({ op: "block_state", runtime_id: id })) as BlockStatePayload;
       } catch {
         return null;
       }
@@ -206,10 +246,16 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
       };
     },
     dispose() {
+      if (disposed) return;
       disposed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (ws) ws.close();
+      lifetime.abort();
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      rejectPending("WebSocket client disposed");
+      listeners.clear();
+      const socket = ws;
       ws = null;
+      socket?.close();
     },
   };
 }

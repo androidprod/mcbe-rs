@@ -6,7 +6,7 @@ use mcbe_rs_core::{
     ConnectOptions, Session, chat::ChatText, control::ClientCommand, state::SessionPhase,
 };
 use mcbe_rs_types::chat::TextMessageDto;
-use mcbe_rs_types::command::Command;
+use mcbe_rs_types::command::{Command, OPERATIONS};
 use mcbe_rs_types::events::SessionEventDto;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
@@ -24,6 +24,7 @@ type Request = (Command, oneshot::Sender<Result<Value>>);
 #[derive(Debug)]
 pub enum Failure {
     Input,
+    NotFound,
     Login,
     Unavailable,
 }
@@ -32,6 +33,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Input => "invalid command",
+            Self::NotFound => "not found",
             Self::Login => "Bedrock connection failed",
             Self::Unavailable => "bot controller unavailable",
         })
@@ -54,6 +56,20 @@ impl Controller {
     }
 
     pub async fn call(&self, cmd: Command) -> Result<Value> {
+        let cmd = match cmd {
+            Command::Ping => return Ok(json!({"pong":true})),
+            Command::ApiInfo => return Ok(json!({
+                "version": 1,
+                "bedrock_protocol": mcbe_rs_core::PROTOCOL_VERSION,
+                "operations": OPERATIONS,
+                "websocket": "/ws",
+                "command_endpoint": "/command"
+            })),
+            Command::BlockState { runtime_id } => {
+                return block_state_record(runtime_id).context("unregistered block hash").context(Failure::NotFound);
+            }
+            other => other,
+        };
         let (reply, result) = oneshot::channel();
         self.tx
             .try_send((cmd, reply))
@@ -70,21 +86,24 @@ impl Controller {
     }
 }
 
-pub fn block_state_json(id: u32) -> std::result::Result<Value, Value> {
-    let Some(state) = mcbe_rs_core::registry::state(id) else {
-        return Err(json!({
-            "error": "unregistered block hash",
-            "registry_size": mcbe_rs_core::registry::state_count()
-        }));
-    };
-    Ok(json!({
-        "result": {
-            "id": id,
-            "name": state.name,
-            "properties": state.properties,
-            "boxes": mcbe_rs_core::registry::boxes(state.shape)
-        }
+fn block_state_record(id: u32) -> Option<Value> {
+    let state = mcbe_rs_core::registry::state(id)?;
+    Some(json!({
+        "id": id,
+        "name": state.name,
+        "properties": state.properties,
+        "boxes": mcbe_rs_core::registry::boxes(state.shape)
     }))
+}
+
+pub fn block_state_json(id: u32) -> std::result::Result<Value, Value> {
+    block_state_record(id)
+        .map(|block| json!({"result": block}))
+        .ok_or_else(|| json!({
+            "error": "unregistered block hash",
+            "code": "not_found",
+            "registry_size": mcbe_rs_core::registry::state_count()
+        }))
 }
 
 fn to_event_dto(event: &SessionEvent) -> Option<SessionEventDto> {
@@ -95,6 +114,7 @@ fn to_event_dto(event: &SessionEvent) -> Option<SessionEventDto> {
             text: msg.text.clone(),
             localize: msg.localize,
             filtered: msg.filtered,
+            parameters: if msg.filtered { Vec::new() } else { msg.parameters.clone() },
         })),
         SessionEvent::StatusChanged(status) => {
             Some(SessionEventDto::StatusChanged { status: *status })
@@ -141,6 +161,27 @@ async fn login_to(server: SocketAddr, login: &Login) -> Result<Session> {
     }
 }
 
+fn terrain_anchor(coordinate: f32) -> i32 {
+    // Keep the same sampled window for an eight-block band around its centre.
+    // In particular, crossing an integer boundary or jumping need not remesh.
+    let block = coordinate.floor() as i32;
+    block.saturating_add(4).div_euclid(8) * 8
+}
+
+#[cfg(test)]
+mod terrain_tests {
+    use super::terrain_anchor;
+
+    #[test]
+    fn terrain_origin_stays_fixed_within_a_band_at_negative_and_positive_coords() {
+        assert_eq!(terrain_anchor(-4.0), 0);
+        assert_eq!(terrain_anchor(0.0), 0);
+        assert_eq!(terrain_anchor(3.99), 0);
+        assert_eq!(terrain_anchor(-4.01), -8);
+        assert_eq!(terrain_anchor(4.0), 8);
+    }
+}
+
 async fn operate(
     cmd: Command,
     session: &mut Option<Session>,
@@ -169,10 +210,12 @@ async fn operate(
             let terrain = feet
                 .filter(|(x, y, z)| x.is_finite() && y.is_finite() && z.is_finite())
                 .map(|(x, feet, z)| {
-                    use mcbe_rs_core::physics::{BlockCollision, CollisionWorld};
+                    use mcbe_rs_core::physics::BlockCollision;
                     const SAMPLE_RADIUS: i32 = 16;
                     const SAMPLE_HEIGHT: i32 = 32;
-                    let y = (feet - 0.01).floor() as i32;
+                    let y = terrain_anchor(feet);
+                    let cx = terrain_anchor(x);
+                    let cz = terrain_anchor(z);
                     let bottom = y.saturating_sub(SAMPLE_HEIGHT / 2);
                     let mut palette = std::collections::BTreeMap::new();
                     let width = (SAMPLE_RADIUS * 2 + 1) as usize;
@@ -183,9 +226,9 @@ async fn operate(
                                 .map(|dz| {
                                     (-SAMPLE_RADIUS..=SAMPLE_RADIUS)
                                         .map(|dx| {
-                                            let bx = (x.floor() as i32).saturating_add(dx);
+                                            let bx = cx.saturating_add(dx);
                                             let by = bottom.saturating_add(dy);
-                                            let bz = (z.floor() as i32).saturating_add(dz);
+                                            let bz = cz.saturating_add(dz);
                                             let ids = s.blocks().runtime_ids(bx, by, bz);
                                             let mut visible = None;
                                             if s.blocks().uses_hashed_ids() {
@@ -208,6 +251,8 @@ async fn operate(
                                                     }
                                                 }
                                             }
+                                            let collision = s.blocks().collision_for_ids(ids.as_deref().unwrap_or_default());
+                                            let known_ids = ids.as_ref().is_some_and(|ids| !ids.is_empty());
                                             cells.push(ids);
                                             if matches!(
                                                 visible,
@@ -223,7 +268,7 @@ async fn operate(
                                             if visible == Some("minecraft:grass_block") {
                                                 return 'b';
                                             }
-                                            match s.blocks().block(bx, by, bz) {
+                                            match collision {
                                                 BlockCollision::Solid => '#',
                                                 BlockCollision::DirtPath => '=',
                                                 BlockCollision::TopSlab => '^',
@@ -233,10 +278,7 @@ async fn operate(
                                                 BlockCollision::Passable => '+',
                                                 BlockCollision::Shape(_) => 's',
                                                 BlockCollision::Unknown
-                                                    if s.blocks().uses_hashed_ids()
-                                                        && s.blocks()
-                                                            .runtime_ids(bx, by, bz)
-                                                            .is_some_and(|ids| !ids.is_empty()) =>
+                                                    if s.blocks().uses_hashed_ids() && known_ids =>
                                                 {
                                                     'u'
                                                 }
@@ -254,20 +296,35 @@ async fn operate(
                         "layers": layers,
                         "bottom": bottom,
                         "origin": [
-                            (x.floor() as i32).saturating_sub(SAMPLE_RADIUS),
+                            cx.saturating_sub(SAMPLE_RADIUS),
                             bottom,
-                            (z.floor() as i32).saturating_sub(SAMPLE_RADIUS)
+                            cz.saturating_sub(SAMPLE_RADIUS)
                         ],
                         "cells": cells,
                         "palette": palette,
                         "registry_size": mcbe_rs_core::registry::state_count(),
                         "player": [
-                            SAMPLE_RADIUS as f32 + x - x.floor(),
+                            x - cx.saturating_sub(SAMPLE_RADIUS) as f32,
                             feet - bottom as f32,
-                            SAMPLE_RADIUS as f32 + z - z.floor()
+                            z - cz.saturating_sub(SAMPLE_RADIUS) as f32
                         ]
                     })
                 });
+            let actors = feet.map_or_else(Vec::new, |(x, y, z)| {
+                s.remote_actors()
+                    .filter(|actor| {
+                        let (ax, ay, az) = actor.feet;
+                        (ax - x).abs() <= 24.0 && (ay - y).abs() <= 24.0 && (az - z).abs() <= 24.0
+                    })
+                    .take(128)
+                    .map(|actor| json!({
+                        "runtime_id": actor.runtime_id.to_string(),
+                        "kind": actor.kind.as_str(),
+                        "feet": actor.feet,
+                        "yaw": actor.yaw
+                    }))
+                    .collect()
+            });
             Ok(json!({
                 "connected": true,
                 "phase": format!("{:?}", snap.phase),
@@ -277,6 +334,9 @@ async fn operate(
                 "predicted_feet": s.simulated_position().map(|p| p.feet),
                 "terrain": terrain,
                 "walking_blocked": s.walking_blocked(),
+                "drive_unavailable": s.drive_unavailable_reason(),
+                "can_mine": s.supports_mining(),
+                "actors": actors,
                 "rotation": s.view_rotation()
             }))
         }
@@ -365,6 +425,15 @@ async fn operate(
                     walk.validate().context(Failure::Input)?;
                     s.apply(walk)?;
                 }
+                Command::Drive { x, z, pitch, yaw } => {
+                    s.drive(x, z, pitch, yaw).context(Failure::Input)?;
+                    return Ok(json!({
+                        "eye": s.simulated_position().map(|motion| motion.eye_position())
+                            .or_else(|| s.player().map(|player| player.position)),
+                        "grounded": s.simulated_position().map(|motion| motion.on_ground),
+                        "blocked": s.walking_blocked()
+                    }));
+                }
                 Command::Look { pitch, yaw } => {
                     let look = ClientCommand::Look { pitch, yaw };
                     look.validate().context(Failure::Input)?;
@@ -375,6 +444,13 @@ async fn operate(
                     s.apply(ClientCommand::SetAutoJump(enabled))?;
                 }
                 Command::Stop => s.apply(ClientCommand::StopWalking)?,
+                Command::Mine { phase, position, face } => {
+                    s.mine(phase, position, face).context(Failure::Input)?;
+                }
+                Command::Attack { runtime_id } => {
+                    let id = runtime_id.parse::<u64>().context(Failure::Input)?;
+                    s.attack(id).await?;
+                }
                 Command::Chat { text } => {
                     s.send_chat(&ChatText::new(text).context(Failure::Input)?)
                         .await?

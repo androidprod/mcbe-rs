@@ -1,4 +1,5 @@
 /target/
 *.log
 node_modules
-
+/apps/mcbe-rs-webui/public/vanilla-packs/
+/apps/mcbe-rs-webui/dist/vanilla-packs/

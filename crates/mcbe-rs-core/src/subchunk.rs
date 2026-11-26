@@ -230,10 +230,15 @@ impl CollisionWorld for BlockWorld {
         if !self.hashed_ids {
             return BlockCollision::Unknown;
         }
-        let Some(ids) = self.runtime_ids(x, y, z) else {
-            return BlockCollision::Unknown;
-        };
-        if ids.is_empty() {
+        self.runtime_ids(x, y, z)
+            .map_or(BlockCollision::Unknown, |ids| self.collision_for_ids(&ids))
+    }
+}
+
+impl BlockWorld {
+    /// Classify layers already looked up by the caller, using this world's ID scheme.
+    pub fn collision_for_ids(&self, ids: &[u32]) -> BlockCollision {
+        if !self.hashed_ids || ids.is_empty() {
             return BlockCollision::Unknown;
         }
         let mut unknown = false;
@@ -241,7 +246,7 @@ impl CollisionWorld for BlockWorld {
         let mut path = false;
         let mut passable = false;
         let mut slab = None;
-        for id in ids {
+        for &id in ids {
             if let Some(state) = crate::registry::state(id) {
                 let geometry = crate::registry::boxes(state.shape);
                 match (state.name.as_str(), geometry) {

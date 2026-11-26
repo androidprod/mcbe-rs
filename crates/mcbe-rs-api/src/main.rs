@@ -2,16 +2,16 @@ use anyhow::{Context, Result, bail, ensure};
 use mcbe_rs_api::{Controller, Login, mcp, web};
 use std::net::SocketAddr;
 
-const USAGE: &str = "Usage:\n  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online)\n  mcbe-rs-api mcp\n\nOptions:\n  -h, --help    Print help information\n\nEnvironment variables:\n  On Unix the API token is generated beside account.json. Override with MCBE_API_TOKEN or MCBE_API_TOKEN_FILE. Other platforms require MCBE_API_TOKEN.\n  MCBE_WEBUI_ORIGIN optionally allows browser token access from exact origin(s), comma-separated, for reverse-proxy deployments.\n  MCBE_API_BIND defaults to 127.0.0.1:8787.";
+const USAGE: &str = include_str!("api-reference.txt");
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args
+    if args.first().is_some_and(|arg| arg == "help") || args
         .iter()
-        .any(|arg| arg == "--help" || arg == "-h" || arg == "help")
+        .any(|arg| arg == "--help" || arg == "-h")
     {
-        println!("{USAGE}");
+        print!("{USAGE}");
         return Ok(());
     }
     let address: SocketAddr = std::env::var("MCBE_API_BIND")
@@ -45,4 +45,16 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn help_lists_all_api_operations() {
+        for op in mcbe_rs_types::command::OPERATIONS {
+            assert!(super::USAGE.contains(&format!(r#""op":"{op}""#)), "missing {op}");
+        }
+        assert!(super::USAGE.contains("Authorization: Bearer"));
+        assert!(super::USAGE.contains("events_lagged"));
+    }
 }

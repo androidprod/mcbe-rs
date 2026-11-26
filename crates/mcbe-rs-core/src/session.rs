@@ -1,5 +1,6 @@
 //! Logged-in session ownership, packet processing and movement.
 
+use crate::actors::{Actors, RemoteActor};
 use crate::chat::ChatIdentity;
 use crate::control::ClientCommand;
 use crate::events::EventCursor;
@@ -7,18 +8,27 @@ use crate::lifecycle::Lifecycle;
 use crate::state::{DisconnectInfo, PlayerSnapshot, SessionPhase, SessionSnapshot, SessionStatus};
 use crate::world_init::WorldInit;
 use crate::{Protocol, events::SessionUpdate, physics, subchunk};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bedrock::network::tokio::Connection;
-use bedrock::protocol::v662::enums::{GameType, InputMode};
-use bedrock::protocol::v662::types::ActorRuntimeID;
+use bedrock::protocol::v662::enums::{GameType, InputMode, PlayerActionType};
+use bedrock::protocol::v662::types::{ActorRuntimeID, BlockPos, InventoryTransactionData};
 use bedrock::protocol::v827::enums::PredictionType;
 use bedrock::protocol::v2168::enums::PlayerPositionMode;
 use bedrock::protocol::v2168::enums::{NewInteractionModel, PlayerAuthInputData};
 use bedrock::protocol::v2168::packets::MovePlayerPacket;
 use bedrock::protocol::v2168::packets::ResourcePackClientResponsePacket;
+use bedrock::protocol::v2168::types::{NetworkItemStackDescriptorV2, PlayerBlockActionData};
+use bedrock::protocol::v898::packets::{AnimatePacketAction, SwingSource};
 use bedrock::protocol::v2193::packets::SubChunkRequestResult;
 use bedrock::protocol::v2193::packets::{ClientPlayMode, PlayerAuthInputPacket};
+use bedrock::protocol::v2193::packets::InventoryTransactionPacket;
+use bedrock::protocol::v2225::{packets::AnimatePacket, types::ItemUseOnEntityTransactionData};
+use mcbe_rs_types::command::MinePhase;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+// Nominal flat-ground walking speed in blocks per 20 Hz movement tick.
+const DRIVE_STEP: f32 = 4.317 / 20.0;
 
 /// A logged-in session. Packets received alongside login success are retained.
 pub struct Session {
@@ -34,13 +44,18 @@ pub struct Session {
     walk_distance_z: Option<f32>,
     walk_goal_z: Option<f32>,
     walk_x: bool,
+    drive: Option<((f32, f32), Instant)>,
     look: Option<(f32, f32)>,
     walk_blocked: bool,
     movement_protocol: MovementProtocol,
     /// Whether auto-jump is enabled (walking into a solid block jumps up onto it).
     auto_jump: bool,
-    /// A single jump requested by [`ClientCommand::Jump`], consumed on the next tick.
-    jump_pending: bool,
+    /// Remaining 20 Hz ticks in which a single jump request can be consumed.
+    jump_pending: u8,
+    actors: Actors,
+    mining_target: Option<([i32; 3], u8)>,
+    mining_expires_at: u64,
+    block_actions: Vec<PlayerBlockActionData<Protocol>>,
     teleport_ack: Option<PlayerSnapshot>,
     events: EventCursor,
     lifecycle: Lifecycle,
@@ -76,11 +91,16 @@ impl Session {
             walk_distance_z: None,
             walk_goal_z: None,
             walk_x: false,
+            drive: None,
             look: None,
             walk_blocked: false,
             movement_protocol: MovementProtocol::PlayerAuthInput,
             auto_jump: true,
-            jump_pending: false,
+            jump_pending: 0,
+            actors: Actors::default(),
+            mining_target: None,
+            mining_expires_at: 0,
+            block_actions: Vec::new(),
             teleport_ack: None,
             events: EventCursor::new(SessionSnapshot {
                 status: SessionStatus::Active,
@@ -167,20 +187,20 @@ impl Session {
         command.validate()?;
         match command {
             ClientCommand::WalkZ(distance) | ClientCommand::WalkX(distance) => {
+                self.drive = None;
                 self.walk_x = matches!(command, ClientCommand::WalkX(_));
                 self.walk_distance_z = Some(distance);
                 self.walk_goal_z = None;
                 self.walk_blocked = false;
             }
             ClientCommand::StopWalking => {
+                self.drive = None;
                 self.walk_distance_z = None;
                 self.walk_goal_z = None;
                 self.walk_blocked = false;
             }
             ClientCommand::Jump => {
-                // A single jump attempt; consumed whether or not the player is
-                // currently able to jump (for example, mid-air jumps are ignored).
-                self.jump_pending = true;
+                self.jump_pending = 3;
             }
             ClientCommand::SetAutoJump(enabled) => {
                 self.auto_jump = enabled;
@@ -191,6 +211,8 @@ impl Session {
             ClientCommand::SetMovementProtocol(protocol) => {
                 if protocol == MovementProtocol::MovePlayer {
                     self.teleport_ack = None;
+                    self.mining_target = None;
+                    self.block_actions.clear();
                 }
                 self.movement_protocol = protocol;
             }
@@ -250,9 +272,130 @@ impl Session {
         self.motion
     }
 
+    /// Iterate over tracked server entities without including the local player.
+    pub fn remote_actors(&self) -> impl Iterator<Item = &RemoteActor> {
+        self.actors.iter()
+    }
+
+    fn interaction_eye(&self) -> Result<(f32, f32, f32)> {
+        self.lifecycle.ensure_active()?;
+        ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
+        self.motion.map(|motion| motion.eye_position())
+            .or_else(|| self.player().map(|player| player.position))
+            .context("player position is unavailable")
+    }
+
+    /// Queue an empty-hand mining action for the next PlayerAuthInput tick.
+    pub fn mine(&mut self, phase: MinePhase, position: [i32; 3], face: u8) -> Result<()> {
+        let target = (position, face);
+        if phase == MinePhase::Abort && self.mining_target != Some(target) {
+            return Ok(());
+        }
+        let eye = self.interaction_eye()?;
+        ensure!(self.supports_mining(), "mining requires survival/adventure PlayerAuthInput");
+        ensure!(face < 6, "invalid block face");
+        ensure!(self.block_actions.len() < 16, "mining command queue is full");
+        if phase != MinePhase::Abort {
+            let [x, y, z] = position;
+            let center = (x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+            ensure!(distance_squared(eye, center) <= 36.0, "block is out of reach");
+        }
+        let action = match phase {
+            MinePhase::Start => {
+                ensure!(self.mining_target.is_none(), "abort the current mining target first");
+                self.mining_target = Some(target);
+                self.mining_expires_at = self.client_tick.saturating_add(700);
+                PlayerActionType::StartDestroyBlock
+            }
+            MinePhase::Abort | MinePhase::Finish => {
+                ensure!(self.mining_target == Some(target), "mining target has changed");
+                self.mining_target = None;
+                if phase == MinePhase::Abort { PlayerActionType::AbortDestroyBlock }
+                else { PlayerActionType::PredictDestroyBlock }
+            }
+        };
+        self.block_actions.push(block_action(action, target));
+        Ok(())
+    }
+
+    /// Whether the current movement mode can carry mining requests.
+    pub fn supports_mining(&self) -> bool {
+        self.standing_mode && self.movement_protocol == MovementProtocol::PlayerAuthInput
+    }
+
+    /// Send a main-hand swing and attack transaction against a tracked actor.
+    pub async fn attack(&mut self, runtime_id: u64) -> Result<()> {
+        let eye = self.interaction_eye()?;
+        let actor = self.actors.get(runtime_id).context("actor is no longer tracked")?;
+        let target = (actor.feet.0, actor.feet.1 + 0.75, actor.feet.2);
+        ensure!(distance_squared(eye, target) <= 36.0, "actor is out of reach");
+        let player = self.player().context("player is unavailable")?;
+        let packets = [
+            Protocol::AnimatePacket(Box::new(AnimatePacket {
+                action: AnimatePacketAction::Swing,
+                target_runtime_id: ActorRuntimeID(player.runtime_id),
+                data: 0.0,
+                swing_source: Some(SwingSource::Attack),
+                hand: 0,
+            })),
+            Protocol::InventoryTransactionPacket(Box::new(InventoryTransactionPacket {
+                legacy_request_id: 0,
+                legacy_set_item_slots: None,
+                actions: Vec::new(),
+                data: InventoryTransactionData::ItemUseOnEntity(ItemUseOnEntityTransactionData {
+                    actor_runtime_id: runtime_id,
+                    action_type: 1, // attack
+                    hotbar_slot: 0,
+                    hand: 0,
+                    held_item: NetworkItemStackDescriptorV2 {
+                        id: 0,
+                        stack_size: 0,
+                        aux_value: 0,
+                        net_id: None,
+                        block_runtime_id: 0,
+                        user_data_buffer: Vec::new(),
+                    },
+                    player_position: eye,
+                    click_position: (0.0, 0.75, 0.0),
+                }),
+            })),
+        ];
+        if let Err(error) = self.connection.send(&packets).await {
+            self.lifecycle.fail();
+            return Err(error).context("sending actor attack");
+        }
+        Ok(())
+    }
+
     /// The requested walk cannot advance, but stationary input may continue.
     pub fn walking_blocked(&self) -> bool {
         self.walk_blocked
+    }
+
+    /// Explain when standing-mode driving cannot operate on this server.
+    pub fn drive_unavailable_reason(&self) -> Option<&'static str> {
+        if !self.world_init.initialized {
+            Some("initializing")
+        } else if !self.blocks.uses_hashed_ids() {
+            Some("numeric_block_ids")
+        } else if !self.standing_mode {
+            Some("game_mode")
+        } else {
+            None
+        }
+    }
+
+    /// Replace the continuous movement intent. It expires if the UI stops refreshing it.
+    pub fn drive(&mut self, x: f32, z: f32, pitch: f32, yaw: f32) -> Result<()> {
+        ensure!((-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&z), "invalid move axes");
+        self.apply(ClientCommand::Look { pitch, yaw })?;
+        self.walk_distance_z = None;
+        self.walk_goal_z = None;
+        self.drive = (x != 0.0 || z != 0.0).then(|| ((x, z), Instant::now()));
+        if self.drive.is_none() {
+            self.walk_blocked = false;
+        }
+        Ok(())
     }
 
     /// Send one standing, server-authoritative movement input at 20 Hz.
@@ -317,6 +460,9 @@ impl Session {
             current.feet.2
         };
         let rotation = self.look.unwrap_or(player.rotation);
+        if self.drive.is_some_and(|(_, received)| received.elapsed() > Duration::from_millis(400)) {
+            self.drive = None;
+        }
         if self.walk_goal_z.is_none()
             && let Some(distance) = self.walk_distance_z
         {
@@ -325,14 +471,16 @@ impl Session {
         // A single jump happens this tick: either an explicit request or
         // auto-jump when walking into a solid block while standing on the
         // ground. The server is authoritative for the jump itself.
-        let mut jump_now = self.jump_pending;
-        self.jump_pending = false;
+        let requested_jump = self.jump_pending > 0;
+        self.jump_pending = self.jump_pending.saturating_sub(1);
+        let mut jump_now = requested_jump && current.on_ground;
+        let move_yaw = self.drive.map_or(rotation.1, |((x, z), _)| (-x).atan2(z).to_degrees());
         if !jump_now
             && self.auto_jump
             && current.on_ground
-            && self.walk_goal_z.is_some()
+            && (self.walk_goal_z.is_some() || self.drive.is_some())
             && matches!(
-                block_ahead(&self.blocks, current.feet, rotation.1),
+                block_ahead(&self.blocks, current.feet, move_yaw),
                 Some(physics::BlockCollision::Solid)
             )
         {
@@ -343,6 +491,11 @@ impl Session {
             base.velocity_y = physics::JUMP_VELOCITY;
         }
         let mut proposed = base;
+        if let Some(((x, z), _)) = self.drive {
+            let (dx, dz) = drive_displacement(x, z);
+            proposed.feet.0 += dx;
+            proposed.feet.2 += dz;
+        }
         if let Some(goal) = self.walk_goal_z {
             let remaining = goal - coord;
             if remaining.abs() > 0.0001 {
@@ -357,26 +510,47 @@ impl Session {
         // `before` is the state at the start of the tick (used for pos_delta);
         // `next` is the predicted state after the tick.
         let (next, moving, before) = if jump_now && current.on_ground {
-            // Leaving the ground is not predicted by the conservative standing
-            // model; step vertically once and let the server correct the result.
-            match base.step(&self.blocks) {
-                Ok(()) => (base, false, current),
-                Err(_) => return Ok(false),
+            match choose_standing_step(base, proposed, &self.blocks) {
+                Some((next, moving)) => (next, moving, current),
+                None => {
+                    self.walk_blocked = true;
+                    return Ok(false);
+                }
             }
         } else {
             let Some((next, moving)) = choose_standing_step(base, proposed, &self.blocks) else {
+                self.walk_blocked = self.drive.is_some() || self.walk_goal_z.is_some();
                 return Ok(false);
             };
             (next, moving, current)
         };
-        self.walk_blocked = !moving
-            && self
-                .walk_goal_z
-                .is_some_and(|goal| (goal - coord).abs() > 0.0001);
+        self.walk_blocked = !moving && !jump_now
+            && (self.drive.is_some() || self.walk_goal_z.is_some_and(|goal| (goal - coord).abs() > 0.0001));
         let packet = match self.movement_protocol {
-            MovementProtocol::PlayerAuthInput => Protocol::PlayerAuthInputPacket(Box::new(
-                standing_input(rotation, before, next, self.client_tick, moving, jump_now),
-            )),
+            MovementProtocol::PlayerAuthInput => {
+                let mut input = standing_input(rotation, before, next, self.client_tick, moving, jump_now);
+                if let Some(((x, z), _)) = self.drive {
+                    drive_input(&mut input, x, z, self.walk_blocked);
+                }
+                let actions = if let Some(target) = self.mining_target
+                    && self.block_actions.is_empty()
+                {
+                    let action = if self.client_tick >= self.mining_expires_at {
+                        self.mining_target = None;
+                        PlayerActionType::AbortDestroyBlock
+                    } else {
+                        PlayerActionType::ContinueDestroyBlock
+                    };
+                    vec![block_action(action, target)]
+                } else {
+                    std::mem::take(&mut self.block_actions)
+                };
+                if !actions.is_empty() {
+                    input.input_data.push(PlayerAuthInputData::PerformBlockActions);
+                    input.player_block_actions = Some(actions);
+                }
+                Protocol::PlayerAuthInputPacket(Box::new(input))
+            }
             MovementProtocol::MovePlayer => {
                 Protocol::MovePlayerPacket(Box::new(MovePlayerPacket {
                     player_runtime_id: ActorRuntimeID(player.runtime_id),
@@ -402,6 +576,9 @@ impl Session {
         }
         self.client_tick = self.client_tick.saturating_add(1);
         self.motion = Some(next);
+        if jump_now {
+            self.jump_pending = 0;
+        }
         Ok(true)
     }
 
@@ -480,12 +657,16 @@ impl Session {
             self.motion = None;
             self.walk_goal_z = None;
             self.walk_distance_z = None;
+            self.drive = None;
             self.walk_blocked = false;
-            self.jump_pending = false;
+            self.jump_pending = 0;
+            self.mining_target = None;
+            self.block_actions.clear();
             self.teleport_ack = None;
             self.last_correction_tick = None;
         }
         self.world_init = world_init;
+        self.actors.observe(packet, self.world_init.player.map(|player| player.runtime_id));
         match packet {
             Protocol::SetActorMotionPacket(packet) => {
                 if let Some(player) = self.world_init.player
@@ -511,6 +692,7 @@ impl Session {
                     .update(p.x, p.y, p.z, update.layer, update.block_runtime_id);
             }
             Protocol::StartGamePacket(start) => {
+                self.drive = None;
                 self.teleport_ack = None;
                 self.blocks.start_game(start.block_network_ids_are_hashes);
                 self.motion = None;
@@ -526,9 +708,12 @@ impl Session {
                 };
                 self.walk_goal_z = None;
                 self.walk_blocked = false;
-                self.jump_pending = false;
+                self.jump_pending = 0;
+                self.mining_target = None;
+                self.block_actions.clear();
             }
             Protocol::ChangeDimensionPacket(change) => {
+                self.drive = None;
                 self.blocks.reset_chunks();
                 self.world_init.requested_center = None;
                 self.teleport_ack = None;
@@ -539,7 +724,9 @@ impl Session {
                 self.walk_goal_z = None;
                 self.walk_distance_z = None;
                 self.walk_blocked = false;
-                self.jump_pending = false;
+                self.jump_pending = 0;
+                self.mining_target = None;
+                self.block_actions.clear();
             }
             Protocol::RespawnPacket(respawn)
                 if !self.world_init.initialized
@@ -552,7 +739,9 @@ impl Session {
                 self.walk_goal_z = None;
                 self.walk_distance_z = None;
                 self.walk_blocked = false;
-                self.jump_pending = false;
+                self.jump_pending = 0;
+                self.mining_target = None;
+                self.block_actions.clear();
                 if let Some(player) = &mut self.world_init.player {
                     self.teleport_ack = None;
                     player.position = respawn.position;
@@ -564,6 +753,8 @@ impl Session {
                     GameType::Survival | GameType::Adventure
                 );
                 self.motion = None;
+                self.mining_target = None;
+                self.block_actions.clear();
             }
             Protocol::MovePlayerPacket(movement)
                 if self
@@ -571,11 +762,12 @@ impl Session {
                     .player
                     .is_some_and(|player| player.runtime_id == movement.player_runtime_id.0) =>
             {
-                self.motion = Some(physics::VerticalMotion::from_eye_position(
-                    movement.position,
-                ));
+                let mut motion = physics::VerticalMotion::from_eye_position(movement.position);
+                motion.on_ground = movement.on_ground;
+                self.motion = Some(motion);
                 self.client_tick = self.client_tick.max(movement.tick);
                 if matches!(movement.position_mode, PlayerPositionMode::Teleport) {
+                    self.drive = None;
                     self.teleport_ack = self
                         .world_init
                         .player
@@ -583,7 +775,9 @@ impl Session {
                     self.walk_goal_z = None;
                     self.walk_distance_z = None;
                     self.walk_blocked = false;
-                    self.jump_pending = false;
+                    self.jump_pending = 0;
+                    self.mining_target = None;
+                    self.block_actions.clear();
                 }
             }
             Protocol::CorrectPlayerMovePredictionPacket(correction)
@@ -596,9 +790,9 @@ impl Session {
                 if let Some(player) = &mut self.world_init.player {
                     player.position = correction.position;
                 }
-                self.motion = Some(physics::VerticalMotion::from_eye_position(
-                    correction.position,
-                ));
+                let mut motion = physics::VerticalMotion::from_eye_position(correction.position);
+                motion.on_ground = correction.on_ground;
+                self.motion = Some(motion);
                 self.client_tick = self.client_tick.max(correction.tick);
             }
             Protocol::SubChunkPacket(response) if !response.cache_enabled => {
@@ -718,14 +912,69 @@ fn choose_standing_step(
             return standing_step(lifted, world).map(|next| (next, false));
         }
     }
-    if (proposed.feet.2 != current.feet.2 || proposed.feet.0 != current.feet.0)
-        && let Some(next) = standing_step(proposed, world)
+    let x_changed = proposed.feet.0 != current.feet.0;
+    let z_changed = proposed.feet.2 != current.feet.2;
+    if (x_changed || z_changed)
+        && let Some(next) = walk_step(current, proposed, world)
     {
         return Some((next, true));
+    }
+    if x_changed && z_changed {
+        let mut along_x = current;
+        along_x.feet.0 = proposed.feet.0;
+        let mut along_z = current;
+        along_z.feet.2 = proposed.feet.2;
+        let candidates = if (proposed.feet.0 - x).abs() >= (proposed.feet.2 - z).abs() {
+            [along_x, along_z]
+        } else {
+            [along_z, along_x]
+        };
+        for candidate in candidates {
+            if let Some(next) = walk_step(current, candidate, world) {
+                return Some((next, true));
+            }
+        }
     }
     // A wall or unknown destination must not stop normal stationary input
     // when the player's current position is still completely known.
     standing_step(current, world).map(|next| (next, false))
+}
+
+fn walk_step(
+    current: physics::VerticalMotion,
+    mut proposed: physics::VerticalMotion,
+    world: &impl physics::CollisionWorld,
+) -> Option<physics::VerticalMotion> {
+    if let Some(next) = standing_step(proposed, world) {
+        return Some(next);
+    }
+    if !current.on_ground || current.velocity_y > 0.0 {
+        return None;
+    }
+    // A partial block can be stepped onto, but a full block still requires a jump.
+    const STEP_HEIGHT: f32 = 0.6;
+    let (x, y, z) = proposed.feet;
+    let mut step_top = y;
+    for bx in (x - 0.3).floor() as i32..=(x + 0.3).floor() as i32 {
+        for bz in (z - 0.3).floor() as i32..=(z + 0.3).floor() as i32 {
+            for by in y.floor() as i32..=(y + STEP_HEIGHT).floor() as i32 {
+                match world.block(bx, by, bz) {
+                    physics::BlockCollision::Air | physics::BlockCollision::Passable => {}
+                    block => block.intervals(x - bx as f32, z - bz as f32, |_, top| {
+                        let top = by as f32 + top;
+                        if top <= y + STEP_HEIGHT {
+                            step_top = step_top.max(top);
+                        }
+                    })?,
+                }
+            }
+        }
+    }
+    if step_top - y <= 0.0001 {
+        return None;
+    }
+    proposed.feet.1 = step_top;
+    standing_step(proposed, world).filter(|next| next.on_ground)
 }
 
 fn standing_step(
@@ -742,7 +991,7 @@ fn standing_step(
         let x1 = (x + 0.3).floor() as i32;
         let z0 = (z - 0.3).floor() as i32;
         let z1 = (z + 0.3).floor() as i32;
-        let y0 = feet_y.floor() as i32;
+        let y0 = (feet_y + 0.0001).floor() as i32;
         let y1 = (feet_y + 1.8 - 0.0001).floor() as i32;
         let mut passable = false;
         for x in x0..=x1 {
@@ -757,7 +1006,7 @@ fn standing_step(
                                 position.0 - x as f32,
                                 position.2 - z as f32,
                                 |lo, hi| {
-                                    overlaps |= feet_y < y as f32 + hi
+                                    overlaps |= feet_y + 0.0001 < y as f32 + hi
                                         && feet_y + 1.8 - 0.0001 > y as f32 + lo;
                                 },
                             )?;
@@ -830,6 +1079,51 @@ fn teleport_input(player: PlayerSnapshot, tick: u64) -> PlayerAuthInputPacket<Pr
     input
 }
 
+fn distance_squared(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)
+}
+
+fn block_action(
+    action_type: PlayerActionType,
+    ([x, y, z], face): ([i32; 3], u8),
+) -> PlayerBlockActionData<Protocol> {
+    PlayerBlockActionData {
+        action_type,
+        position: BlockPos { x, y, z },
+        facing: i32::from(face),
+    }
+}
+
+fn drive_displacement(x: f32, z: f32) -> (f32, f32) {
+    let scale = DRIVE_STEP / x.hypot(z).max(1.0);
+    (x * scale, z * scale)
+}
+
+fn world_to_move_input(yaw: f32, x: f32, z: f32) -> (f32, f32) {
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    // Bedrock's packet X is positive to the player's left, negative to the right.
+    // At yaw zero, forward is world +Z and left is world +X.
+    (cos * x + sin * z, -sin * x + cos * z)
+}
+
+fn drive_input(input: &mut PlayerAuthInputPacket<Protocol>, x: f32, z: f32, blocked: bool) {
+    let norm = x.hypot(z).max(1.0);
+    let (left, forward) = world_to_move_input(input.player_rotation.1, x / norm, z / norm);
+    input.move_vector = (left, forward);
+    input.analog_move_vector = (left, forward);
+    input.raw_move_vector = (left, forward);
+    input.input_data.retain(|flag| !matches!(
+        flag,
+        PlayerAuthInputData::Up | PlayerAuthInputData::Down
+            | PlayerAuthInputData::Left | PlayerAuthInputData::Right
+    ));
+    if forward > 0.2 { input.input_data.push(PlayerAuthInputData::Up); }
+    if forward < -0.2 { input.input_data.push(PlayerAuthInputData::Down); }
+    if left > 0.2 { input.input_data.push(PlayerAuthInputData::Left); }
+    if left < -0.2 { input.input_data.push(PlayerAuthInputData::Right); }
+    if blocked { input.input_data.push(PlayerAuthInputData::HorizontalCollision); }
+}
+
 fn standing_input(
     rotation: (f32, f32),
     before: physics::VerticalMotion,
@@ -843,12 +1137,8 @@ fn standing_input(
     let pitch = rotation.0.to_radians();
     let dx = after.feet.0 - before.feet.0;
     let length = dx.hypot(dz);
-    let (right, forward) = if moving && length > 0.0 {
-        // At yaw zero the player faces +Z; screen-right is -X.
-        (
-            (-yaw.cos() * dx - yaw.sin() * dz) / length,
-            (-yaw.sin() * dx + yaw.cos() * dz) / length,
-        )
+    let (left, forward) = if moving && length > 0.0 {
+        world_to_move_input(rotation.1, dx / length, dz / length)
     } else {
         (0.0, 0.0)
     };
@@ -857,6 +1147,8 @@ fn standing_input(
         input_data.push(PlayerAuthInputData::VerticalCollision);
     }
     if jumping {
+        input_data.push(PlayerAuthInputData::JumpDown);
+        input_data.push(PlayerAuthInputData::Jumping);
         input_data.push(PlayerAuthInputData::StartJumping);
     }
     if forward > 0.2 {
@@ -865,16 +1157,16 @@ fn standing_input(
     if forward < -0.2 {
         input_data.push(PlayerAuthInputData::Down);
     }
-    if right > 0.2 {
-        input_data.push(PlayerAuthInputData::Right);
-    }
-    if right < -0.2 {
+    if left > 0.2 {
         input_data.push(PlayerAuthInputData::Left);
+    }
+    if left < -0.2 {
+        input_data.push(PlayerAuthInputData::Right);
     }
     PlayerAuthInputPacket {
         player_rotation: rotation,
         player_position: after.eye_position(),
-        move_vector: (right, forward),
+        move_vector: (left, forward),
         player_head_rotation: rotation.1,
         input_data,
         input_mode: InputMode::Mouse,
@@ -892,13 +1184,13 @@ fn standing_input(
         player_block_actions: None,
         vehicle_rotation: None,
         client_predicted_vehicle: None,
-        analog_move_vector: (right, forward),
+        analog_move_vector: (left, forward),
         camera_orientation: (
             -yaw.sin() * pitch.cos(),
             -pitch.sin(),
             yaw.cos() * pitch.cos(),
         ),
-        raw_move_vector: (right, forward),
+        raw_move_vector: (left, forward),
     }
 }
 
@@ -1244,6 +1536,100 @@ mod tests {
             world_template_version: "0.0.0".into(),
             resource_packs: vec![],
         }))
+    }
+
+    #[test]
+    fn grounded_drive_steps_onto_a_bottom_slab_but_not_a_full_wall() {
+        struct Edge(BlockCollision);
+        impl CollisionWorld for Edge {
+            fn block(&self, _x: i32, y: i32, z: i32) -> BlockCollision {
+                match (y, z) {
+                    (0, _) => BlockCollision::Solid,
+                    (1, 1) => self.0,
+                    _ => BlockCollision::Air,
+                }
+            }
+        }
+        let mut current = VerticalMotion::from_eye_position((0.5, 2.62, 0.69));
+        current.feet.1 = 1.0;
+        current.on_ground = true;
+        let mut proposed = current;
+        proposed.feet.2 += DRIVE_STEP;
+        let slab = walk_step(current, proposed, &Edge(BlockCollision::BottomSlab)).unwrap();
+        assert_eq!(slab.feet.1, 1.5);
+        assert!(walk_step(current, proposed, &Edge(BlockCollision::Solid)).is_none());
+    }
+
+    #[test]
+    fn drive_covers_the_same_distance_straight_and_diagonally() {
+        let (x, z) = drive_displacement(0.0, 1.0);
+        assert!((x.hypot(z) * 20.0 - 4.317).abs() < 1e-5);
+        let (dx, dz) = drive_displacement(1.0, 1.0);
+        assert!((dx.hypot(dz) - z).abs() < 1e-6);
+        assert!((dx - z / std::f32::consts::SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strafe_packet_uses_positive_x_for_left_at_each_cardinal_heading() {
+        let state = VerticalMotion::from_eye_position((0.5, 70.62, 151.5));
+        for (yaw, right_x, right_z) in [
+            (0.0, -1.0, 0.0),
+            (90.0, 0.0, -1.0),
+            (180.0, 1.0, 0.0),
+            (270.0, 0.0, 1.0),
+        ] {
+            let mut input = standing_input((0.0, yaw), state, state, 27, false, false);
+            for (x, z, expected_x, expected_flag) in [
+                (right_x, right_z, -1.0, PlayerAuthInputData::Right),
+                (-right_x, -right_z, 1.0, PlayerAuthInputData::Left),
+            ] {
+                drive_input(&mut input, x, z, false);
+                assert!((input.move_vector.0 - expected_x).abs() < 1e-6);
+                assert!(input.move_vector.1.abs() < 1e-6);
+                assert_eq!(input.analog_move_vector, input.move_vector);
+                assert_eq!(input.raw_move_vector, input.move_vector);
+                assert_eq!(input.input_data, [expected_flag]);
+            }
+        }
+
+        let mut right_of_state = state;
+        right_of_state.feet.0 -= 0.1;
+        let walk = standing_input((0.0, 0.0), state, right_of_state, 27, true, false);
+        assert_eq!(walk.move_vector, (-1.0, 0.0));
+        assert!(walk.input_data.contains(&PlayerAuthInputData::Right));
+    }
+
+    #[test]
+    fn drive_keeps_diagonal_keys_when_movement_hits_a_wall() {
+        let state = VerticalMotion::from_eye_position((0.5, 70.62, 151.5));
+        let mut input = standing_input((0.0, 0.0), state, state, 27, false, false);
+        drive_input(&mut input, -1.0, 1.0, true);
+        assert!(input.move_vector.0 < -0.7 && input.move_vector.1 > 0.7);
+        assert!(input.input_data.contains(&PlayerAuthInputData::Right));
+        assert!(input.input_data.contains(&PlayerAuthInputData::Up));
+        assert!(input.input_data.contains(&PlayerAuthInputData::HorizontalCollision));
+    }
+
+    #[test]
+    fn jump_and_mining_actions_round_trip_in_a_movement_tick() {
+        let before = VerticalMotion::from_eye_position((0.5, 70.62, 151.5));
+        let after = VerticalMotion::from_eye_position((0.5, 70.95, 151.5));
+        let mut input = standing_input((0.0, 0.0), before, after, 27, false, true);
+        input.input_data.push(PlayerAuthInputData::PerformBlockActions);
+        input.player_block_actions = Some(vec![block_action(
+            PlayerActionType::StartDestroyBlock,
+            ([0, 67, 151], 1),
+        )]);
+        let mut encoded = Vec::new();
+        input.serialize(&mut encoded).unwrap();
+        let decoded =
+            PlayerAuthInputPacket::<Protocol>::deserialize(&mut encoded.as_slice()).unwrap();
+        assert!(decoded.input_data.contains(&PlayerAuthInputData::StartJumping));
+        assert!(decoded.input_data.contains(&PlayerAuthInputData::JumpDown));
+        let actions = decoded.player_block_actions.unwrap();
+        assert!(matches!(actions[0].action_type, PlayerActionType::StartDestroyBlock));
+        assert_eq!(actions[0].position.y, 67);
+        assert_eq!(actions[0].facing, 1);
     }
 
     #[test]

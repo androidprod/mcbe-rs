@@ -33,6 +33,7 @@ export interface TextMessageDto {
   text: string;
   localize: boolean;
   filtered: boolean;
+  parameters?: string[];
 }
 
 export type SessionEventDto =
@@ -42,6 +43,7 @@ export type SessionEventDto =
   | { type: "phase_changed"; phase: SessionPhase }
   | { type: "player_changed"; player: PlayerSnapshot | null }
   | { type: "world_reset" }
+  | { type: "events_lagged"; skipped: number }
   | { type: "sub_chunks_received"; loaded_sub_chunks: number };
 
 export interface TerrainPaletteEntry {
@@ -71,26 +73,47 @@ export interface StatusPayload {
   server_eye?: [number, number, number] | null;
   predicted_feet?: [number, number, number] | null;
   walking_blocked?: boolean;
+  drive_unavailable?: "initializing" | "numeric_block_ids" | "game_mode" | null;
+  can_mine?: boolean;
+  actors?: RemoteActorPayload[];
   last_error?: string | null;
   terrain?: TerrainPayload | null;
 }
 
+export interface RemoteActorPayload {
+  runtime_id: string;
+  kind: string;
+  feet: [number, number, number];
+  yaw: number;
+}
+
+export interface DrivePayload {
+  eye: [number, number, number] | null;
+  grounded: boolean | null;
+  blocked: boolean;
+}
+
 export type Command =
-  | { op: "status" | "connect" | "disconnect" | "reconnect" | "clear_account" | "terrain" | "stop" | "jump" }
+  | { op: "api_info" | "ping" | "status" | "connect" | "disconnect" | "reconnect" | "clear_account" | "terrain" | "stop" | "jump" }
+  | { op: "block_state"; runtime_id: number }
   | { op: "walk" | "walk_x"; distance: number }
+  | { op: "drive"; x: number; z: number; pitch: number; yaw: number }
   | { op: "look"; pitch: number; yaw: number }
   | { op: "set_auto_jump"; enabled: boolean }
+  | { op: "mine"; phase: "start" | "abort" | "finish"; position: [number, number, number]; face: number }
+  | { op: "attack"; runtime_id: string }
   | { op: "chat"; text: string };
 
 export interface CommandResult<T = unknown> {
   result?: T;
   error?: string;
-  id?: number;
+  id?: number | string;
+  code?: string;
 }
 
 export interface BlockStatePayload {
   id: number;
   name: string;
   properties: Record<string, unknown>;
-  boxes: number[][];
+  boxes: number[][] | null;
 }

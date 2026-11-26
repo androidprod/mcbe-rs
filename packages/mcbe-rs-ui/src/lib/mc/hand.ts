@@ -71,22 +71,13 @@ export class FirstPersonHand {
   }
 
   setBlock(id: BlockId) {
-    if (this.currentBlockId === id && this.blockMesh) return;
+    if (this.currentBlockId === id && (id === 0 || this.blockMesh)) return;
     this.currentBlockId = id;
 
     // Start equip dip animation
     this.equipProgress = 0;
 
-    if (this.blockMesh) {
-      this.itemGroup.remove(this.blockMesh);
-      this.blockMesh.geometry.dispose();
-      if (Array.isArray(this.blockMesh.material)) {
-        for (const m of this.blockMesh.material) m.dispose();
-      } else {
-        this.blockMesh.material.dispose();
-      }
-      this.blockMesh = null;
-    }
+    this.disposeBlock();
 
     if (id === 0) {
       // Empty hand -> show arm
@@ -114,7 +105,7 @@ export class FirstPersonHand {
       def.textures[1], // side
     ];
 
-    const materials = texNames.map((texName) => {
+    const materials: THREE.MeshLambertMaterial[] = texNames.map((texName) => {
       const [r, g, b] = def.color;
       const material = new THREE.MeshLambertMaterial({
         color: new THREE.Color(r / 255, g / 255, b / 255),
@@ -125,6 +116,10 @@ export class FirstPersonHand {
       });
       const path = texName.split("/").map(encodeURIComponent).join("/");
       loader.load(`/mc-textures/blocks/${path}.png`, (tex) => {
+        if (this.blockMesh?.material !== materials) {
+          tex.dispose();
+          return;
+        }
         tex.magFilter = THREE.NearestFilter;
         tex.minFilter = THREE.NearestFilter;
         tex.colorSpace = THREE.SRGBColorSpace;
@@ -202,15 +197,26 @@ export class FirstPersonHand {
     renderer.autoClear = true;
   }
 
-  dispose() {
-    if (this.blockMesh) {
-      this.blockMesh.geometry.dispose();
-      this.itemGroup.remove(this.blockMesh);
+  private disposeBlock() {
+    const mesh = this.blockMesh;
+    if (!mesh) return;
+    this.blockMesh = null;
+    this.itemGroup.remove(mesh);
+    mesh.geometry.dispose();
+    const materials = mesh.material as THREE.MeshLambertMaterial[];
+    for (const material of materials) {
+      material.map?.dispose();
+      material.dispose();
     }
+  }
+
+  dispose() {
+    this.disposeBlock();
     if (this.armMesh) {
       this.armMesh.geometry.dispose();
       (this.armMesh.material as THREE.Material).dispose();
       this.itemGroup.remove(this.armMesh);
+      this.armMesh = null;
     }
   }
 }

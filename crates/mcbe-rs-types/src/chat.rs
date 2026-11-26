@@ -29,4 +29,7 @@ pub struct TextMessageDto {
     pub text: String,
     pub localize: bool,
     pub filtered: bool,
+    /// Omitted when filtered text is present; the original parameters may not be filtered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<String>,
 }

@@ -118,7 +118,7 @@ impl VerticalMotion {
                             block => block
                                 .intervals(x - block_x as f32, z - block_z as f32, |_, hi| {
                                     let top = block_y as f32 + hi;
-                                    if next_y <= top && top <= y {
+                                    if next_y <= top && top <= y + 0.0001 {
                                         landing = Some(landing.map_or(top, |prev| prev.max(top)));
                                     }
                                 })

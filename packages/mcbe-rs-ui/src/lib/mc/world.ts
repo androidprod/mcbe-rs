@@ -1,4 +1,5 @@
 import { AIR, type BlockId, BLOCKS, blockByName, symbolToBlock } from "./blocks";
+import { FULL_BLOCK, type CollisionBox } from "./physics";
 
 /** The bot's decoded surroundings, as returned by `/api/status`. */
 export type OnlineTerrain = {
@@ -7,7 +8,7 @@ export type OnlineTerrain = {
   /** Runtime block ids per cell, indexed `(y * width + z) * width + x`. */
   cells?: (number[] | null)[] | null;
   /** Runtime id to block name/properties/boxes. */
-  palette?: Record<string, { name?: string }> | null;
+  palette?: Record<string, { name?: string; boxes?: number[][] }> | null;
   /** Player position relative to `origin`, supplied by the bot API. */
   player?: [number, number, number];
 };
@@ -15,6 +16,11 @@ export type OnlineTerrain = {
 export const WORLD_W = 64;
 export const WORLD_D = 64;
 export const WORLD_H = 48;
+const FULL_RENDER_BOUNDS = [0, 0, 0, WORLD_W, WORLD_H, WORLD_D] as const;
+const EMPTY_COLLISION: readonly CollisionBox[] = [];
+const BOTTOM_SLAB: readonly CollisionBox[] = [[0, 0, 0, 1, 0.5, 1]];
+const TOP_SLAB: readonly CollisionBox[] = [[0, 0.5, 0, 1, 1, 1]];
+const DIRT_PATH: readonly CollisionBox[] = [[0, 0, 0, 1, 15 / 16, 1]];
 
 function hash2(x: number, z: number): number {
   let n = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263);
@@ -33,14 +39,16 @@ export class VoxelWorld {
   readonly sizeX = WORLD_W;
   readonly sizeY = WORLD_H;
   readonly sizeZ = WORLD_D;
-  private cells: Uint8Array;
+  private cells = new Uint8Array(WORLD_W * WORLD_H * WORLD_D);
+  private terrainBuffer = new Uint8Array(WORLD_W * WORLD_H * WORLD_D);
+  private collisionOverrides = new Map<number, readonly CollisionBox[]>();
+  renderBounds: readonly [number, number, number, number, number, number] = FULL_RENDER_BOUNDS;
 
   /** Local coordinates where the current online snapshot is displayed. */
   readonly botOrigin: [number, number, number];
   private onlineSpawn: { x: number; y: number; z: number } | null = null;
 
   constructor() {
-    this.cells = new Uint8Array(WORLD_W * WORLD_H * WORLD_D);
     this.generate();
     this.botOrigin = [Math.floor((WORLD_W - 33) / 2), 8, Math.floor((WORLD_D - 33) / 2)];
   }
@@ -107,7 +115,15 @@ export class VoxelWorld {
     return BLOCKS[id]?.solid ?? false;
   }
 
+  collisionBoxes(x: number, y: number, z: number): readonly CollisionBox[] {
+    if (!this.inBounds(x, y, z)) return EMPTY_COLLISION;
+    return this.collisionOverrides.get(this.index(x, y, z)) ??
+      (this.isSolid(x, y, z) ? FULL_BLOCK : EMPTY_COLLISION);
+  }
+
   generate(): void {
+    this.collisionOverrides.clear();
+    this.renderBounds = FULL_RENDER_BOUNDS;
     this.cells.fill(0);
     for (let z = 0; z < WORLD_D; z++) {
       for (let x = 0; x < WORLD_W; x++) {
@@ -142,16 +158,21 @@ export class VoxelWorld {
    * cross-section. The target column is cleared first so blocks the bot sees
    * as air do not leave generated terrain behind.
    */
-  applyOnlineTerrain(terrain: OnlineTerrain): void {
+  applyOnlineTerrain(terrain: OnlineTerrain): boolean {
     const { layers, cells, palette } = terrain;
     const [ox, oy, oz] = this.botOrigin;
     const depth = layers[0]?.length ?? 0;
     const width = layers[0]?.[0]?.length ?? 0;
-    if (!width || !depth) return;
+    if (!width || !depth) return false;
+    this.renderBounds = [ox, oy, oz, Math.min(WORLD_W, ox + width),
+      Math.min(WORLD_H, oy + layers.length), Math.min(WORLD_D, oz + depth)];
 
     // Online mode is a separate world snapshot. Never leave generated local
     // blocks outside the server-provided cross-section.
-    this.cells.fill(AIR);
+    const next = this.terrainBuffer;
+    next.fill(AIR);
+    this.collisionOverrides.clear();
+    const shapes = new Map<number, readonly CollisionBox[]>();
     this.onlineSpawn = terrain.player
       ? {
           x: ox + terrain.player[0],
@@ -170,8 +191,6 @@ export class VoxelWorld {
           const py = oy + y;
           const pz = oz + z;
           if (!this.inBounds(px, py, pz)) continue;
-          this.cells[this.index(px, py, pz)] = AIR;
-
           let id = AIR;
           const cell = cells?.[(y * width + z) * width + x];
           if (cell && palette) {
@@ -183,11 +202,39 @@ export class VoxelWorld {
               }
             }
           }
-          if (id === AIR) id = symbolToBlock(row[x] ?? " ");
-          if (id !== AIR) this.cells[this.index(px, py, pz)] = id;
+          const symbol = row[x] ?? " ";
+          if (id === AIR) id = symbolToBlock(symbol);
+          const index = this.index(px, py, pz);
+          next[index] = id;
+          if (symbol === "-") this.collisionOverrides.set(index, BOTTOM_SLAB);
+          else if (symbol === "^") this.collisionOverrides.set(index, TOP_SLAB);
+          else if (symbol === "=") this.collisionOverrides.set(index, DIRT_PATH);
+          else if (symbol === "s" && cell && palette) {
+            for (const runtimeId of cell) {
+              let boxes = shapes.get(runtimeId);
+              if (!boxes) {
+                const source = palette[String(runtimeId)]?.boxes;
+                if (!source?.length) continue;
+                boxes = source.filter((box): box is [number, number, number, number, number, number] =>
+                  box.length === 6 && box.every(Number.isFinite));
+                shapes.set(runtimeId, boxes);
+              }
+              if (boxes.length) {
+                this.collisionOverrides.set(index, boxes);
+                break;
+              }
+            }
+          } else if (BLOCKS[id].solid && ".+gu?".includes(symbol)) {
+            // Visual proxies must not make passable cells into invisible walls.
+            this.collisionOverrides.set(index, EMPTY_COLLISION);
+          }
         }
       }
     }
+    if (!next.some((id, index) => id !== this.cells[index])) return false;
+    this.terrainBuffer = this.cells;
+    this.cells = next;
+    return true;
   }
 
   resetOnlineTerrain(): void {

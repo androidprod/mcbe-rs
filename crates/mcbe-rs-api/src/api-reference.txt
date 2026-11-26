@@ -1,0 +1,104 @@
+mcbe-rs-api — HTTP and WebSocket control for one Bedrock session
+
+USAGE
+  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online)
+  mcbe-rs-api mcp
+  mcbe-rs-api -h | --help
+
+  serve starts disconnected; call connect to log in to the configured NetherNet
+  server. --online uses the local account cache. mcp is a stdio bridge to a
+  running API. All API connections control the same session.
+
+CONNECTION AND AUTHENTICATION
+  MCBE_API_BIND defaults to 127.0.0.1:8787 and only accepts loopback addresses.
+  Set MCBE_API_TOKEN or MCBE_API_TOKEN_FILE; on Unix a private token file is
+  created beside account.json by default. Non-Unix requires MCBE_API_TOKEN.
+
+  HTTP and native WebSocket: Authorization: Bearer <token>
+  Browser WebSocket: offer these Sec-WebSocket-Protocol values:
+    mcbe-rs-v1, mcbe-rs-auth.<UTF-8 token bytes encoded as hex>
+  mcbe-rs-v1 is optional and is not a credential. For older browsers/clients
+  offering only the auth subprotocol, the server selects that subprotocol.
+  No token-in-URL support. Hex is not encryption.
+
+  To use the API from another machine, forward the loopback port over SSH:
+    ssh -N -L 8787:127.0.0.1:8787 <user>@<api-host>
+  Then connect to ws://127.0.0.1:8787/ws and still provide the API token.
+  Alternatively use an authenticated TLS reverse proxy (wss://) that forwards
+  WebSocket upgrade, Authorization and subprotocol headers. Do not expose the
+  token bootstrap endpoint on that proxy. Set MCBE_API_DISABLE_SESSION_TOKEN=1
+  for an externally forwarded API; the bundled UI's automatic token retrieval
+  requires this endpoint. MCBE_WEBUI_ORIGIN optionally allows exact origins
+  (comma-separated) for a trusted local WebUI deployment with bootstrap enabled.
+  All token holders have full control, including clear_account. Keep the token
+  out of URLs and logs; redact both auth headers at the proxy.
+
+HTTP
+  POST /command             JSON command object (see OPERATIONS); no request id
+  GET  /api-info            Same result as api_info
+  GET  /status              Same result as status
+  GET  /terrain             Same result as terrain
+  GET  /block-states/{id}   Same result as block_state; id is a V2225 block hash
+  Success: {"result":...}   Command error: {"code":"...","error":"..."}
+  Authentication failures are HTTP 401. Command errors use HTTP 404 (not_found),
+  409 (session_error), 422 (invalid_input), 502 (login_failed), or 503
+  (unavailable). Malformed HTTP requests may be rejected before dispatch.
+
+WEBSOCKET
+  GET /ws, one UTF-8 JSON object per text message, max 8192 bytes incoming.
+  Optional id: integer or nonempty string (up to 128 UTF-8 bytes). Prefer
+  strings for large IDs. Keep IDs unique while requests are outstanding.
+    request: {"id":"ready","op":"ping"}
+    success: {"id":"ready","result":{"pong":true}}
+    error:   {"id":"ready","code":"invalid_command","error":"..."}
+    event:   {"event":{"type":"phase_changed","phase":"initialized"}}
+  A valid id is echoed in command replies, never in pushed events. If omitted,
+  the reply has no id. Malformed messages may return an uncorrelated
+  invalid_request. Commands from each socket are processed in order; slow
+  commands such as connect can delay later replies and events on that socket.
+  Client disconnects or missing replies do not roll back commands. Avoid
+  blindly retrying chat, jump, mining, attack, or other mutations.
+
+  Events are delivered automatically, with no history:
+    text_received       kind, source, text, localize, filtered; optional parameters
+    status_changed      status (active | disconnected | failed | closed)
+    disconnected        reason_code, message
+    phase_changed       phase (resource_packs | loading_world | initialized)
+    player_changed      player, possibly null
+    world_reset         no fields
+    sub_chunks_received loaded_sub_chunks
+    events_lagged       skipped (how many events were dropped)
+  Call status after opening/reopening a socket or receiving events_lagged.
+
+OPERATIONS
+  {"op":"api_info"}                        API version, Bedrock protocol and supported op names
+  {"op":"ping"}                            Transport check; no Bedrock login required
+  {"op":"status"}                          Connection, phase, terrain, position and nearby actors
+  {"op":"connect"}                         Log in to the configured server
+  {"op":"disconnect"}                      Close the current session
+  {"op":"reconnect"}                       Disconnect and log in again
+  {"op":"clear_account"}                   Disconnect and delete the default local account cache
+  {"op":"terrain"}                         Read the ready world's local block sample
+  {"op":"block_state","runtime_id":123}     Look up an unsigned 32-bit registered block hash
+  {"op":"walk","distance":1.5}             Move along world Z; signed distance in [-8,8] blocks
+  {"op":"walk_x","distance":-1}            Same along world X
+  {"op":"drive","x":1,"z":0,"pitch":0,"yaw":90}
+                                          Continuous world-axis input; x,z each in [-1,1].
+                                          Refresh about every 100 ms; expires after about
+                                          400 ms. Release with x=z=0 or send stop.
+                                          Returns eye position, grounded and blocked.
+  {"op":"look","pitch":0,"yaw":90}         Rotate in Bedrock degrees; pitch in [-90,90]
+  {"op":"stop"}                            Cancel drive or walk
+  {"op":"jump"}                            Queue one grounded jump
+  {"op":"set_auto_jump","enabled":true}     Set automatic obstacle jump
+  {"op":"mine","phase":"start","position":[0,64,0],"face":1}
+                                          phase: start | abort | finish; same target on each.
+                                          Block position is [x,y,z]. Face IDs: 0 bottom,
+                                          1 top, 2 north, 3 south, 4 west, 5 east.
+  {"op":"attack","runtime_id":"1234"}      Main-hand attack on a tracked nearby actor.
+                                          Use the decimal-string ID from status.actors.
+  {"op":"chat","text":"Hello"}             Send plain chat after world initialization
+
+  accepted:true acknowledges a request, not a confirmed game-world change.
+  Movement and mining require supported modes and collision data. Inventory
+  control and block placement are not part of this API.

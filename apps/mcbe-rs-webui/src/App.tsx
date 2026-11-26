@@ -1,15 +1,15 @@
-import { useEffect, useMemo } from "react";
-import { createWebSocketClient } from "@mcbe-rs/client";
+import { useEffect, useState } from "react";
+import { createWebSocketClient, type McbeClient } from "@mcbe-rs/client";
 import { MinecraftGame } from "@mcbe-rs/ui";
 
 export function App() {
-  const client = useMemo(() => createWebSocketClient(), []);
+  const [client, setClient] = useState<McbeClient | null>(null);
 
   useEffect(() => {
-    return () => {
-      client.dispose?.();
-    };
-  }, [client]);
+    const connection = createWebSocketClient();
+    setClient(connection);
+    return () => connection.dispose?.();
+  }, []);
 
-  return <MinecraftGame client={client} />;
+  return client ? <MinecraftGame client={client} /> : null;
 }

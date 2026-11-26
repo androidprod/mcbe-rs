@@ -9,6 +9,7 @@ import * as THREE from "three";
 import type { McbeClient } from "@mcbe-rs/client";
 import type {
   Command,
+  DrivePayload,
   SessionEventDto,
   StatusPayload,
 } from "@mcbe-rs/api-types";
@@ -20,11 +21,14 @@ import {
 } from "../lib/mc/blocks";
 import { FirstPersonHand } from "../lib/mc/hand";
 import { PaperDollRenderer } from "../lib/mc/paperdoll";
-import { raycast, stepPlayer, type Hit, type PlayerBody } from "../lib/mc/physics";
+import { blockFace, movementDirection, raycast, stepPlayer, type PlayerBody } from "../lib/mc/physics";
+import { PracticeSlime } from "../lib/mc/practiceSlime";
+import { RemoteActors } from "../lib/mc/remoteActors";
 import { WorldRenderer } from "../lib/mc/renderer";
 import { sound } from "../lib/mc/sound";
 import { VoxelWorld } from "../lib/mc/world";
 import { createFacet, useFacetValue } from "../facet";
+import { formatMinecraftText, type Translations } from "../lib/mc/chatText";
 import {
   OreBadge,
   OreButton,
@@ -54,9 +58,17 @@ type Keys = {
   a: boolean;
   s: boolean;
   d: boolean;
-  space: boolean;
   shift: boolean;
   ctrl: boolean;
+};
+
+const RELEASED_KEYS: Keys = {
+  w: false,
+  a: false,
+  s: false,
+  d: false,
+  shift: false,
+  ctrl: false,
 };
 
 type ChatEntry = {
@@ -67,20 +79,22 @@ type ChatEntry = {
 };
 
 const SENS = 0.0022;
+const JUMP_BUFFER_MS = 120;
+// Approximate survival break times with an empty hand, in seconds. The
+// server still decides whether the block breaks and is the only world writer.
+const HAND_MINE_SECONDS = [0, 0.9, 0.75, 7.5, 10, 3, 3, 0.3, 0.75, 0.45, 10, -1, 3.75, 25, 0];
 
 function mcYawPitch(yawRad: number, pitchRad: number): { yaw: number; pitch: number } {
   const yaw = ((-yawRad * 180) / Math.PI + 180 + 360) % 360;
-  const pitch = (pitchRad * 180) / Math.PI;
+  const pitch = (-pitchRad * 180) / Math.PI;
   return { yaw, pitch };
 }
 
-function formatTime(): string {
-  return new Intl.DateTimeFormat("ja-JP", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(new Date());
-}
+const LOG_TIME = new Intl.DateTimeFormat("ja-JP", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
 
 export function MinecraftGame({
   client,
@@ -90,29 +104,18 @@ export function MinecraftGame({
   const viewportRef = useRef<HTMLDivElement>(null);
   const paperDollCanvasRef = useRef<HTMLCanvasElement>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
+  const translations = useRef<Translations>({});
 
-  const worldRef = useRef(new VoxelWorld());
+  const [world] = useState(() => new VoxelWorld());
   const bodyRef = useRef<PlayerBody | null>(null);
   const worldRendererRef = useRef<WorldRenderer | null>(null);
-  const handRef = useRef<FirstPersonHand | null>(null);
-  const paperDollRef = useRef<PaperDollRenderer | null>(null);
-  const keysRef = useRef<Keys>({
-    w: false,
-    a: false,
-    s: false,
-    d: false,
-    space: false,
-    shift: false,
-    ctrl: false,
-  });
+  const keysRef = useRef<Keys>({ ...RELEASED_KEYS });
 
   const lockedRef = useRef(false);
   const slotRef = useRef(0);
   const hotbarRef = useRef<BlockId[]>([...HOTBAR_BLOCKS]);
-  const lookSyncAt = useRef(0);
-  const walkSyncAt = useRef(0);
-  const jumpSyncAt = useRef(0);
-  const terrainSigRef = useRef("");
+  const jumpUntil = useRef(0);
+  const onlineTerrain = useRef<{ origin?: [number, number, number] } | null>(null);
 
   // Facets for high-frequency HUD telemetry (Ore UI @react-facet pattern)
   const statusFacet = useMemo(() => createFacet<StatusPayload | null>(null), []);
@@ -127,6 +130,7 @@ export function MinecraftGame({
   const coords = useFacetValue(coordsFacet);
 
   const [playing, setPlaying] = useState(false);
+  const [practice, setPractice] = useState(false);
   const [pauseOpen, setPauseOpen] = useState(false);
   const [invOpen, setInvOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -135,11 +139,31 @@ export function MinecraftGame({
   const [slot, setSlot] = useState(0);
   const [hotbarBlocks, setHotbarBlocks] = useState<BlockId[]>([...HOTBAR_BLOCKS]);
   const [chatInput, setChatInput] = useState("");
+  const [chatSending, setChatSending] = useState(false);
   const [chatLog, setChatLog] = useState<ChatEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [autoJump, setAutoJump] = useState(false);
   const [fov, setFov] = useState(75);
   const [sensitivity, setSensitivity] = useState(1.0);
+  const inputBlocked = pauseOpen || invOpen || settingsOpen || chatOpen;
+  const viewOptions = useRef({ fov, sensitivity, inputBlocked });
+
+  useEffect(() => {
+    viewOptions.current = { fov, sensitivity, inputBlocked };
+    if (inputBlocked) {
+      keysRef.current = { ...RELEASED_KEYS };
+      jumpUntil.current = 0;
+      if (lockedRef.current) document.exitPointerLock?.();
+    }
+  }, [fov, sensitivity, inputBlocked]);
+
+  useEffect(() => {
+    if (chatOpen) chatInputRef.current?.focus();
+  }, [chatOpen]);
+
+  useEffect(() => {
+    if (playing && !inputBlocked) viewportRef.current?.focus({ preventScroll: true });
+  }, [playing, inputBlocked]);
 
   const [draftConn, setDraftConn] = useState<ConnectionSettings>(
     () =>
@@ -161,7 +185,7 @@ export function MinecraftGame({
   const appendLog = useCallback((text: string, source?: string | null) => {
     setChatLog((prev) => [
       ...prev.slice(-40),
-      { id: Date.now() + Math.random(), time: formatTime(), text, source },
+      { id: Date.now() + Math.random(), time: LOG_TIME.format(), text, source },
     ]);
   }, []);
 
@@ -211,12 +235,18 @@ export function MinecraftGame({
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const language = new AbortController();
+    void fetch("/vanilla-packs/ja_JP.json", { signal: language.signal }).then(async (response) => {
+      if (!response.ok || !response.headers.get("content-type")?.includes("json")) return;
+      const data = await response.json() as Translations;
+      if (active && data && typeof data === "object") translations.current = data;
+    }).catch(() => { /* Built-in translations still cover common messages. */ });
 
     const unsub = client.subscribeEvents((event: SessionEventDto) => {
       if (!active) return;
       switch (event.type) {
         case "text_received":
-          appendLog(event.text, event.source);
+          appendLog(formatMinecraftText(event, translations.current), event.source);
           break;
         case "disconnected":
           appendLog(`Disconnected (code ${event.reason_code}): ${event.message ?? ""}`);
@@ -267,49 +297,11 @@ export function MinecraftGame({
 
     return () => {
       active = false;
+      language.abort();
       unsub();
       if (timer) clearTimeout(timer);
     };
   }, [appendLog, client, networkErrFacet, statusFacet]);
-
-  // Sync terrain from status payload into VoxelWorld
-  useEffect(() => {
-    if (!playing) return;
-    const terrain = status?.terrain;
-    if (!terrain || !Array.isArray(terrain.layers) || terrain.layers.length === 0) {
-      if (terrainSigRef.current) {
-        terrainSigRef.current = "";
-        worldRef.current.resetOnlineTerrain();
-        worldRendererRef.current?.markDirty();
-        const body = bodyRef.current;
-        if (body) {
-          body.pos = worldRef.current.spawnPoint();
-          body.vel = { x: 0, y: 0, z: 0 };
-        }
-      }
-      return;
-    }
-    const sig = `${terrain.origin?.join(",") ?? ""}:${terrain.layers.length}:${status?.loaded_sub_chunks ?? 0}`;
-    if (sig === terrainSigRef.current) return;
-    terrainSigRef.current = sig;
-    worldRef.current.applyOnlineTerrain({
-      layers: terrain.layers,
-      player: terrain.player,
-      cells: terrain.cells,
-      palette: terrain.palette,
-    });
-    worldRendererRef.current?.markDirty();
-    const body = bodyRef.current;
-    if (body) {
-      body.pos = worldRef.current.spawnPoint();
-      body.vel = { x: 0, y: 0, z: 0 };
-      const rotation = status?.rotation;
-      if (rotation) {
-        body.pitch = (rotation[0] * Math.PI) / 180;
-        body.yaw = ((180 - rotation[1]) * Math.PI) / 180;
-      }
-    }
-  }, [playing, status?.loaded_sub_chunks, status?.terrain]);
 
   // Three.js 3D Viewport & Game Loop
   useEffect(() => {
@@ -317,18 +309,8 @@ export function MinecraftGame({
     const host = viewportRef.current;
     if (!host) return;
 
-    const world = worldRef.current;
-    const initialTerrain = statusFacet.get()?.terrain;
-    if (initialTerrain?.layers?.length) {
-      world.applyOnlineTerrain({
-        layers: initialTerrain.layers,
-        player: initialTerrain.player,
-        cells: initialTerrain.cells,
-        palette: initialTerrain.palette,
-      });
-    } else {
-      world.generate();
-    }
+    world.resetOnlineTerrain();
+    onlineTerrain.current = null;
     const spawn = world.spawnPoint();
     const body: PlayerBody = {
       pos: { x: spawn.x, y: spawn.y, z: spawn.z },
@@ -338,11 +320,6 @@ export function MinecraftGame({
       onGround: false,
       sneaking: false,
     };
-    const initialRotation = statusFacet.get()?.rotation;
-    if (initialRotation) {
-      body.pitch = (initialRotation[0] * Math.PI) / 180;
-      body.yaw = ((180 - initialRotation[1]) * Math.PI) / 180;
-    }
     bodyRef.current = body;
 
     const scene = new THREE.Scene();
@@ -350,7 +327,7 @@ export function MinecraftGame({
     scene.fog = new THREE.Fog(0x78a7ff, 28, 72);
 
     const camera = new THREE.PerspectiveCamera(
-      fov,
+      viewOptions.current.fov,
       host.clientWidth / Math.max(1, host.clientHeight),
       0.05,
       150,
@@ -358,7 +335,7 @@ export function MinecraftGame({
     camera.rotation.order = "YXZ";
 
     const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setSize(host.clientWidth, host.clientHeight);
     host.appendChild(renderer.domElement);
 
@@ -372,16 +349,21 @@ export function MinecraftGame({
     worldRendererRef.current = worldRenderer;
     worldRenderer.rebuild(world);
     scene.add(worldRenderer.group);
+    const slime = practice ? new PracticeSlime(world) : null;
+    const remoteActors = practice ? null : new RemoteActors();
+    if (remoteActors) scene.add(remoteActors.group);
+    if (slime) {
+      slime.update(world, performance.now());
+      scene.add(slime.mesh);
+    }
 
     const hand = new FirstPersonHand();
     hand.resize(host.clientWidth, host.clientHeight);
-    handRef.current = hand;
     scene.add(camera);
 
     let paperDoll: PaperDollRenderer | null = null;
     if (paperDollCanvasRef.current) {
       paperDoll = new PaperDollRenderer(paperDollCanvasRef.current);
-      paperDollRef.current = paperDoll;
     }
 
     const onResize = () => {
@@ -399,44 +381,74 @@ export function MinecraftGame({
     document.addEventListener("pointerlockchange", onPointerLockChange);
 
     const onMouseMove = (e: MouseEvent) => {
-      if (!lockedRef.current) return;
+      const { sensitivity, inputBlocked } = viewOptions.current;
+      if (!lockedRef.current || inputBlocked) return;
       body.yaw -= e.movementX * SENS * sensitivity;
       body.pitch = Math.max(
         -Math.PI / 2 + 0.01,
         Math.min(Math.PI / 2 - 0.01, body.pitch - e.movementY * SENS * sensitivity),
       );
-      if (statusFacet.get()?.connected) {
-        const now = performance.now();
-        if (now - lookSyncAt.current >= 180) {
-          lookSyncAt.current = now;
-          const m = mcYawPitch(body.yaw, body.pitch);
-          void sendCommand({ op: "look", pitch: m.pitch, yaw: m.yaw });
-        }
-      }
     };
     window.addEventListener("mousemove", onMouseMove);
 
-    let currentHit: Hit | null = null;
-    let miningTarget: { x: number; y: number; z: number; elapsed: number } | null = null;
+    const reach = 5;
+    const getTarget = () => {
+      const block = raycast(world, body.pos, body.yaw, body.pitch, reach);
+      const remote = remoteActors?.target(body, reach);
+      if (remote && remote.distance < (block?.distance ?? Infinity)) {
+        return { block: null, mob: null, remoteId: remote.id };
+      }
+      const distance = slime?.hitDistance(body) ?? Infinity;
+      return distance <= reach && distance < (block?.distance ?? Infinity)
+        ? { block: null, mob: slime, remoteId: null }
+        : { block, mob: null, remoteId: null };
+    };
+    let miningTarget: { x: number; y: number; z: number; blockId: BlockId; elapsed: number } | null = null;
     let leftMouseDown = false;
+    type MineCommand = Extract<Command, { op: "mine" }>;
+    type MineWork = Pick<MineCommand, "position" | "face"> & { blockId: BlockId; elapsed: number; finished: boolean };
+    let onlineMining: MineWork | null = null;
+    let miningQueue = Promise.resolve(true);
+    const enqueueMine = (phase: MineCommand["phase"], { position, face }: MineWork) => {
+      miningQueue = miningQueue.then(() => sendCommand({ op: "mine", phase, position, face }));
+      return miningQueue;
+    };
+    const stopMining = () => {
+      if (onlineMining && !onlineMining.finished) void enqueueMine("abort", onlineMining);
+      onlineMining = null;
+    };
+    let swingUntil = 0;
+    const swing = (now: number) => {
+      hand.swing();
+      swingUntil = now + 240;
+    };
     const onMouseDown = (e: MouseEvent) => {
-      if (pauseOpen || invOpen || settingsOpen || chatOpen) return;
+      if (viewOptions.current.inputBlocked) return;
+      if (e.button !== 0 && e.button !== 2) return;
       if (!lockedRef.current) {
+        host.focus({ preventScroll: true });
         renderer.domElement.requestPointerLock?.();
         return;
       }
-      if (!currentHit) return;
+      const now = performance.now();
+      const { block, mob, remoteId } = getTarget();
       if (e.button === 0) {
-        leftMouseDown = true;
-        miningTarget = { x: currentHit.x, y: currentHit.y, z: currentHit.z, elapsed: 0 };
-      } else if (e.button === 2) {
+        swing(now);
+        if (practice) {
+          if (mob) mob.punch(now);
+          else leftMouseDown = true;
+        } else if (statusFacet.get()?.connected && onlineTerrain.current?.origin) {
+          if (remoteId) void sendCommand({ op: "attack", runtime_id: remoteId });
+          else if (statusFacet.get()?.can_mine) leftMouseDown = true;
+        }
+      } else if (practice && block && (block.nx || block.ny || block.nz)) {
         const blockId = hotbarRef.current[slotRef.current] ?? 1;
-        const nx = currentHit.x + currentHit.nx;
-        const ny = currentHit.y + currentHit.ny;
-        const nz = currentHit.z + currentHit.nz;
-        if (world.placeBlock(nx, ny, nz, blockId, body.pos)) {
+        const nx = block.x + block.nx;
+        const ny = block.y + block.ny;
+        const nz = block.z + block.nz;
+        if (!slime?.occupies(nx, ny, nz) && world.placeBlock(nx, ny, nz, blockId, body.pos)) {
           worldRenderer.markDirty();
-          hand.swing();
+          swing(now);
           sound.playPlace();
         }
       }
@@ -445,12 +457,16 @@ export function MinecraftGame({
       if (e.button === 0) {
         leftMouseDown = false;
         miningTarget = null;
+        stopMining();
         worldRenderer.setBreakProgress(null, null);
       }
     };
     const onWindowBlur = () => {
+      keysRef.current = { ...RELEASED_KEYS };
+      jumpUntil.current = 0;
       leftMouseDown = false;
       miningTarget = null;
+      stopMining();
       worldRenderer.setBreakProgress(null, null);
     };
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
@@ -462,71 +478,179 @@ export function MinecraftGame({
     let raf = 0;
     let last = performance.now();
     let lastCoordUpdate = 0;
+    let paperDollDt = 0;
+    let sentJump = 0;
+    let lastDriveAt = -Infinity;
+    let lastKeys = "";
+    let driving = false;
+    let running = true;
+    let driveSample: DrivePayload | null = null;
+    let physicsTime = 0;
 
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
-      const dt = Math.min(0.05, (now - last) / 1000);
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
       last = now;
 
       const keys = keysRef.current;
-      const blocked = pauseOpen || invOpen || settingsOpen || chatOpen;
-      const forward = blocked ? 0 : (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
-      const strafe = blocked ? 0 : (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
-      const jump = !blocked && keys.space;
+      const { inputBlocked: blocked, fov } = viewOptions.current;
+      const liveStatus = statusFacet.get();
+      const serverReady = !practice && !!onlineTerrain.current && !!liveStatus?.connected && !liveStatus.respawning;
+      const driveReady = serverReady && !liveStatus?.drive_unavailable;
+      const canMove = !blocked && (practice || driveReady);
+      const forward = canMove ? Number(keys.w) - Number(keys.s) : 0;
+      const strafe = canMove ? Number(keys.d) - Number(keys.a) : 0;
+      const jumpRequest = canMove && jumpUntil.current >= now ? jumpUntil.current : 0;
 
-      stepPlayer(
-        world,
-        body,
-        {
-          forward,
-          strafe,
-          jump,
-          sneak: !blocked && keys.shift,
-          sprint: !blocked && keys.ctrl,
-        },
-        dt,
-      );
+      if (practice || driveReady) {
+        const fixedStep = 1 / 120;
+        physicsTime += dt;
+        while (physicsTime >= fixedStep) {
+          const jumped = stepPlayer(world, body, {
+            forward,
+            strafe,
+            jump: jumpUntil.current !== 0 && jumpRequest !== 0,
+            sneak: practice && canMove && keys.shift,
+            sprint: practice && canMove && keys.ctrl,
+          }, fixedStep);
+          if (jumped) jumpUntil.current = 0;
+          physicsTime -= fixedStep;
+        }
+      } else {
+        physicsTime = 0;
+      }
 
-      if (statusFacet.get()?.connected && !blocked) {
-        if (now - walkSyncAt.current >= 220 && (forward !== 0 || strafe !== 0)) {
-          walkSyncAt.current = now;
-          if (Math.abs(forward) >= Math.abs(strafe)) {
-            void sendCommand({ op: "walk", distance: forward < 0 ? -1 : 1 });
-          } else {
-            void sendCommand({ op: "walk_x", distance: strafe < 0 ? -1 : 1 });
+      const moveKeys = `${forward}:${strafe}`;
+      if (driveReady && !driving && (moveKeys !== lastKeys || now - lastDriveAt >= 100)) {
+        const { x, z } = movementDirection(forward, strafe, body.yaw);
+        lastKeys = moveKeys;
+        lastDriveAt = now;
+        driving = true;
+        void client.sendCommand({ op: "drive", x, z, ...mcYawPitch(body.yaw, body.pitch) })
+          .then((sample) => {
+            if (running) driveSample = sample as DrivePayload;
+          })
+          .catch((err: unknown) => {
+            if (running) networkErrFacet.set(err instanceof Error ? err.message : "Movement sync failed");
+          })
+          .finally(() => { driving = false; });
+      }
+      if (driveReady && jumpRequest && sentJump !== jumpRequest) {
+        sentJump = jumpRequest;
+        void sendCommand({ op: "jump" });
+      }
+
+      const origin = onlineTerrain.current?.origin;
+      if (driveReady && origin && driveSample?.eye) {
+        const { eye, grounded, blocked: serverBlocked } = driveSample;
+        driveSample = null;
+        const [ox, oy, oz] = world.botOrigin;
+        const dx = eye[0] - origin[0] + ox - body.pos.x;
+        const dy = eye[1] - origin[1] + oy - body.pos.y;
+        const dz = eye[2] - origin[2] + oz - body.pos.z;
+        const idle = !forward && !strafe;
+        const horizontal = Math.hypot(dx, dz);
+        if (Math.hypot(horizontal, dy) > 3) {
+          body.pos = { x: body.pos.x + dx, y: body.pos.y + dy, z: body.pos.z + dz };
+          body.vel = { x: 0, y: 0, z: 0 };
+          body.onGround = grounded === true;
+        } else {
+          if (horizontal > (idle || serverBlocked ? 0.04 : 0.5)) {
+            body.pos.x += dx * 0.25;
+            body.pos.z += dz * 0.25;
+          }
+          // Do not pull a locally predicted takeoff back to the floor while
+          // its jump request is travelling to the server.
+          if (Math.abs(dy) > 0.1 && ((grounded && body.onGround) || Math.abs(dy) > 1.5)) {
+            body.pos.y += dy * 0.25;
           }
         }
-        if (jump && now - jumpSyncAt.current >= 200) {
-          jumpSyncAt.current = now;
-          void sendCommand({ op: "jump" });
-        }
+      } else if (!driveReady) {
+        driveSample = null;
       }
 
       camera.position.set(body.pos.x, body.pos.y, body.pos.z);
       camera.rotation.set(body.pitch, body.yaw, 0, "YXZ");
+      if (camera.fov !== fov) {
+        camera.fov = fov;
+        camera.updateProjectionMatrix();
+      }
 
-      currentHit = raycast(world, body.pos, body.yaw, body.pitch, 5);
+      slime?.update(world, now);
+      remoteActors?.update(serverReady ? liveStatus?.actors : undefined, origin, world.botOrigin, dt);
+      const { block: currentHit } = getTarget();
       worldRenderer.setHighlight(currentHit);
-      if (leftMouseDown && currentHit) {
+      if (blocked || !lockedRef.current) {
+        leftMouseDown = false;
+        miningTarget = null;
+      }
+      if (!practice) {
+        const blockId = currentHit ? world.get(currentHit.x, currentHit.y, currentHit.z) : 0;
+        const seconds = HAND_MINE_SECONDS[blockId] ?? -1;
+        const face = currentHit && blockFace(currentHit);
+        if (leftMouseDown && serverReady && liveStatus?.can_mine && origin && currentHit && face !== null && seconds >= 0) {
+          const [ox, oy, oz] = world.botOrigin;
+          const position: [number, number, number] = [
+            currentHit.x + origin[0] - ox, currentHit.y + origin[1] - oy, currentHit.z + origin[2] - oz,
+          ];
+          if (!onlineMining || onlineMining.blockId !== blockId ||
+            onlineMining.position.some((value, i) => value !== position[i])) {
+            stopMining();
+            const work: MineWork = { position, face, blockId, elapsed: 0, finished: false };
+            onlineMining = work;
+            void enqueueMine("start", work).then((ok) => {
+              if (!ok && onlineMining === work) {
+                onlineMining = null;
+                leftMouseDown = false;
+              }
+            });
+          }
+          if (!onlineMining.finished) {
+            onlineMining.elapsed += dt;
+            const progress = seconds === 0 ? 1 : Math.min(1, onlineMining.elapsed / seconds);
+            worldRenderer.setBreakProgress(currentHit, progress);
+            if (progress >= 1) {
+              onlineMining.finished = true;
+              const work = onlineMining;
+              void enqueueMine("finish", work).then((ok) => {
+                if (!ok) {
+                  if (onlineMining === work) {
+                    onlineMining = null;
+                    leftMouseDown = false;
+                  }
+                  void enqueueMine("abort", work);
+                }
+              });
+              swing(now);
+            }
+          } else {
+            worldRenderer.setBreakProgress(null, null);
+          }
+        } else {
+          stopMining();
+          worldRenderer.setBreakProgress(null, null);
+        }
+      } else if (leftMouseDown && currentHit) {
+        const blockId = world.get(currentHit.x, currentHit.y, currentHit.z);
         if (
           !miningTarget ||
           miningTarget.x !== currentHit.x ||
           miningTarget.y !== currentHit.y ||
-          miningTarget.z !== currentHit.z
+          miningTarget.z !== currentHit.z ||
+          miningTarget.blockId !== blockId
         ) {
-          miningTarget = { x: currentHit.x, y: currentHit.y, z: currentHit.z, elapsed: 0 };
+          miningTarget = { x: currentHit.x, y: currentHit.y, z: currentHit.z, blockId, elapsed: 0 };
         }
-        const blockId = world.get(currentHit.x, currentHit.y, currentHit.z);
         const breakTime = BLOCKS[blockId]?.breakTime ?? -1;
-        if (breakTime > 0 && miningTarget) {
+        if (breakTime >= 0) {
           miningTarget.elapsed += dt;
-          const progress = Math.min(1, miningTarget.elapsed / breakTime);
+          const progress = breakTime === 0 ? 1 : Math.min(1, miningTarget.elapsed / breakTime);
           worldRenderer.setBreakProgress(currentHit, progress);
           if (progress >= 1 && world.breakBlock(currentHit.x, currentHit.y, currentHit.z) !== null) {
             worldRenderer.markDirty();
             worldRenderer.setBreakProgress(null, null);
             miningTarget = null;
-            hand.swing();
+            swing(now);
             sound.playBreak();
           }
         } else {
@@ -542,23 +666,33 @@ export function MinecraftGame({
       worldRenderer.update(dt);
 
       const isMoving = Math.hypot(body.vel.x, body.vel.z) > 0.2;
-      const isSprinting = isMoving && !blocked && keys.ctrl;
+      const isSprinting = practice && isMoving && !blocked && keys.ctrl;
+      hand.setBlock(practice ? hotbarRef.current[slotRef.current] ?? 1 : 0);
       hand.update(dt, isMoving, isSprinting);
-      paperDoll?.update(dt, {
-        isMoving,
-        isSprinting,
-        isSneaking: body.sneaking,
-        isOnGround: body.onGround,
-        isSwinging: false,
-      });
+      if (paperDoll) {
+        paperDollDt += dt;
+        if (paperDollDt >= 1 / 30) {
+          paperDoll.update(paperDollDt, {
+            isMoving,
+            isSprinting,
+            isSneaking: body.sneaking,
+            isOnGround: body.onGround,
+            isSwinging: now < swingUntil,
+          });
+          paperDollDt = 0;
+        }
+      }
 
       if (now - lastCoordUpdate > 120) {
         lastCoordUpdate = now;
-        coordsFacet.set({
-          x: Math.round(body.pos.x * 10) / 10,
-          y: Math.round(body.pos.y * 10) / 10,
-          z: Math.round(body.pos.z * 10) / 10,
-        });
+        const [ox, oy, oz] = world.botOrigin;
+        const next = {
+          x: Math.round((body.pos.x + (origin ? origin[0] - ox : 0)) * 10) / 10,
+          y: Math.round((body.pos.y + (origin ? origin[1] - oy : 0)) * 10) / 10,
+          z: Math.round((body.pos.z + (origin ? origin[2] - oz : 0)) * 10) / 10,
+        };
+        const current = coordsFacet.get();
+        if (next.x !== current.x || next.y !== current.y || next.z !== current.z) coordsFacet.set(next);
       }
 
       renderer.render(scene, camera);
@@ -568,7 +702,12 @@ export function MinecraftGame({
     raf = requestAnimationFrame(frame);
 
     return () => {
+      running = false;
+      if (!practice && statusFacet.get()?.connected) {
+        void client.sendCommand({ op: "drive", x: 0, z: 0, ...mcYawPitch(body.yaw, body.pitch) }).catch(() => {});
+      }
       cancelAnimationFrame(raf);
+      stopMining();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("mousemove", onMouseMove);
       document.removeEventListener("pointerlockchange", onPointerLockChange);
@@ -576,27 +715,88 @@ export function MinecraftGame({
       renderer.domElement.removeEventListener("contextmenu", onContextMenu);
       window.removeEventListener("mouseup", onMouseUp);
       window.removeEventListener("blur", onWindowBlur);
+      if (document.pointerLockElement === renderer.domElement) document.exitPointerLock?.();
+      lockedRef.current = false;
+      keysRef.current = { ...RELEASED_KEYS };
+      bodyRef.current = null;
+      jumpUntil.current = 0;
       worldRenderer.dispose();
       if (worldRendererRef.current === worldRenderer) {
         worldRendererRef.current = null;
       }
       paperDoll?.dispose();
+      hand.dispose();
+      slime?.dispose();
+      remoteActors?.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === host) {
         host.removeChild(renderer.domElement);
       }
     };
   }, [
-    chatOpen,
+    client,
     coordsFacet,
-    fov,
-    invOpen,
-    pauseOpen,
+    networkErrFacet,
     playing,
+    practice,
     sendCommand,
-    sensitivity,
-    settingsOpen,
     statusFacet,
+    world,
+  ]);
+
+  // Status snapshots are centered on the server's latest position. Moving the
+  // snapshot origin must not move the camera in server-world coordinates.
+  useEffect(() => {
+    if (!playing || practice) return;
+    const body = bodyRef.current;
+    if (!body) return;
+    const terrain = status?.connected ? status.terrain : null;
+    const layers = terrain?.layers;
+    const previous = onlineTerrain.current;
+    if (!terrain || !layers?.[0]?.[0]?.length) {
+      if (previous) {
+        onlineTerrain.current = null;
+        world.resetOnlineTerrain();
+        worldRendererRef.current?.markDirty();
+        body.pos = world.spawnPoint();
+        body.vel = { x: 0, y: 0, z: 0 };
+        body.onGround = false;
+      }
+      return;
+    }
+
+    const changed = world.applyOnlineTerrain({
+      layers,
+      player: terrain.player,
+      cells: terrain.cells,
+      palette: terrain.palette,
+    });
+    if (changed) worldRendererRef.current?.markDirty();
+    if (previous?.origin && terrain.origin) {
+      body.pos.x += previous.origin[0] - terrain.origin[0];
+      body.pos.y += previous.origin[1] - terrain.origin[1];
+      body.pos.z += previous.origin[2] - terrain.origin[2];
+    }
+    onlineTerrain.current = { origin: terrain.origin };
+
+    if (!previous || status?.respawning) {
+      body.pos = world.spawnPoint();
+      body.vel = { x: 0, y: 0, z: 0 };
+      body.onGround = false;
+    }
+    if ((!previous || status?.respawning) && status?.rotation) {
+      body.pitch = (-status.rotation[0] * Math.PI) / 180;
+      body.yaw = ((180 - status.rotation[1]) * Math.PI) / 180;
+    }
+  }, [
+    client,
+    playing,
+    practice,
+    status?.connected,
+    status?.respawning,
+    status?.rotation,
+    status?.terrain,
+    world,
   ]);
 
   // Keyboard & Hotbar bindings
@@ -604,7 +804,10 @@ export function MinecraftGame({
     if (!playing) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      // Some IMEs report the composition-ending keystroke as keyCode 229.
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.code === "Escape") {
+        if (e.repeat) return;
         if (chatOpen) {
           setChatOpen(false);
           return;
@@ -617,35 +820,31 @@ export function MinecraftGame({
           setSettingsOpen(false);
           return;
         }
-        setPauseOpen((p) => {
-          const next = !p;
-          if (next) document.exitPointerLock?.();
-          return next;
-        });
+        setPauseOpen((p) => !p);
         return;
       }
 
-      if (chatOpen) return;
+      if (inputBlocked || e.metaKey || e.altKey) return;
+      if (
+        e.target instanceof HTMLElement &&
+        (e.target.isContentEditable || e.target.closest("button, input, select, textarea, a[href]"))
+      ) return;
 
-      if (e.code === "KeyT" || e.code === "Enter") {
+      if (!practice && (e.code === "KeyT" || e.code === "Enter")) {
+        if (e.ctrlKey) return;
         e.preventDefault();
-        document.exitPointerLock?.();
-        setChatOpen(true);
-        setTimeout(() => chatInputRef.current?.focus(), 0);
+        if (!e.repeat) setChatOpen(true);
         return;
       }
 
-      if (e.code === "KeyE") {
+      if (practice && e.code === "KeyE") {
+        if (e.ctrlKey) return;
         e.preventDefault();
-        setInvOpen((v) => {
-          const next = !v;
-          if (next) document.exitPointerLock?.();
-          return next;
-        });
+        if (!e.repeat) setInvOpen(true);
         return;
       }
 
-      if (e.code.startsWith("Digit")) {
+      if (practice && e.code.startsWith("Digit")) {
         const idx = Number(e.code.replace("Digit", "")) - 1;
         if (idx >= 0 && idx < 9) {
           slotRef.current = idx;
@@ -658,7 +857,10 @@ export function MinecraftGame({
       if (e.code === "KeyA") k.a = true;
       if (e.code === "KeyS") k.s = true;
       if (e.code === "KeyD") k.d = true;
-      if (e.code === "Space") k.space = true;
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (!e.repeat) jumpUntil.current = performance.now() + JUMP_BUFFER_MS;
+      }
       if (e.code === "ShiftLeft" || e.code === "ShiftRight") k.shift = true;
       if (e.code === "ControlLeft" || e.code === "ControlRight") k.ctrl = true;
     };
@@ -669,13 +871,12 @@ export function MinecraftGame({
       if (e.code === "KeyA") k.a = false;
       if (e.code === "KeyS") k.s = false;
       if (e.code === "KeyD") k.d = false;
-      if (e.code === "Space") k.space = false;
       if (e.code === "ShiftLeft" || e.code === "ShiftRight") k.shift = false;
       if (e.code === "ControlLeft" || e.code === "ControlRight") k.ctrl = false;
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (pauseOpen || invOpen || settingsOpen || chatOpen) return;
+      if (!practice || inputBlocked || e.deltaY === 0) return;
       const dir = e.deltaY > 0 ? 1 : -1;
       const next = (slotRef.current + dir + 9) % 9;
       slotRef.current = next;
@@ -690,7 +891,7 @@ export function MinecraftGame({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("wheel", onWheel);
     };
-  }, [chatOpen, invOpen, pauseOpen, playing, settingsOpen]);
+  }, [chatOpen, inputBlocked, invOpen, playing, practice, settingsOpen]);
 
   const badgeState: "online" | "offline" | "error" = networkError
     ? "error"
@@ -735,19 +936,34 @@ export function MinecraftGame({
                   disabled={busy}
                   onClick={() => {
                     if (status?.connected) {
+                      setPractice(false);
                       setPlaying(true);
                       return;
                     }
                     void sendCommand({ op: "connect" }).then((ok) => {
-                      if (ok) setPlaying(true);
+                      if (ok) {
+                        setPractice(false);
+                        setPlaying(true);
+                      }
                     });
                   }}
                 >
                   {status?.connected ? "サーバーのワールドに参加" : "サーバーへ接続して参加"}
                 </OreButton>
                 <OreButton
-                  size="md"
                   disabled={busy}
+                  onClick={() => {
+                    setPractice(true);
+                    setChatOpen(false);
+                    setInvOpen(false);
+                    setPlaying(true);
+                  }}
+                >
+                  ローカル練習ワールド
+                </OreButton>
+                <OreButton
+                  size="md"
+                  disabled={busy || status?.connected}
                   onClick={() => void sendCommand({ op: "connect" })}
                 >
                   {status?.connected ? "サーバー接続済み" : "接続のみ"}
@@ -779,22 +995,37 @@ export function MinecraftGame({
         <>
           <div className="ore-hud-top">
             <div className="ore-telemetry">
-              <OreBadge state={badgeState} label={badgeLabel} />
+              <OreBadge state={practice ? "offline" : badgeState} label={practice ? "ローカル練習" : badgeLabel} />
               <div>
                 XYZ: {coords.x.toFixed(1)} / {coords.y.toFixed(1)} / {coords.z.toFixed(1)}
               </div>
-              {status?.loaded_sub_chunks !== undefined && (
+              {!practice && status?.loaded_sub_chunks !== undefined && (
                 <div>SubChunks: {status.loaded_sub_chunks}</div>
+              )}
+              {practice ? (
+                <div>左クリック：殴る・長押しで掘る / 右クリック：設置</div>
+              ) : (
+                <div>
+                  {status?.drive_unavailable === "numeric_block_ids" && "このサーバーの数値ブロック ID では移動未対応 / "}
+                  {status?.drive_unavailable === "game_mode" && "このゲームモードでは移動未対応 / "}
+                  {status?.connected && (!status.terrain || status.drive_unavailable === "initializing") && "サーバー地形を受信中 / "}
+                  {status?.can_mine ? "左クリック：攻撃・長押しで素手採掘" : "左クリック：攻撃"}
+                  {" / 設置は未対応"}
+                </div>
               )}
             </div>
 
             <div style={{ display: "flex", gap: 8 }}>
-              <OreButton size="sm" onClick={() => setChatOpen((v) => !v)}>
-                Chat (T)
-              </OreButton>
-              <OreButton size="sm" onClick={() => setInvOpen((v) => !v)}>
-                Inv (E)
-              </OreButton>
+              {!practice && (
+                <OreButton size="sm" onClick={() => setChatOpen((v) => !v)}>
+                  Chat (T)
+                </OreButton>
+              )}
+              {practice && (
+                <OreButton size="sm" onClick={() => setInvOpen((v) => !v)}>
+                  Inv (E)
+                </OreButton>
+              )}
               <OreButton size="sm" onClick={() => setPauseOpen(true)}>
                 Menu (Esc)
               </OreButton>
@@ -805,7 +1036,7 @@ export function MinecraftGame({
           <div className="ore-crosshair" />
 
           {/* Chat Log & Input */}
-          {(chatLog.length > 0 || chatOpen) && (
+          {!practice && (chatLog.length > 0 || chatOpen) && (
             <div className="ore-chat-panel">
               {chatLog.length > 0 && (
                 <div className="ore-chat-log">
@@ -826,21 +1057,26 @@ export function MinecraftGame({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (!chatInput.trim()) return;
-                    void sendCommand({ op: "chat", text: chatInput });
-                    setChatOpen(false);
+                    const text = chatInput.trim();
+                    if (!text || chatSending) return;
+                    setChatSending(true);
+                    void sendCommand({ op: "chat", text }).finally(() => {
+                      setChatSending(false);
+                    });
                   }}
                   style={{ display: "flex", gap: 6 }}
                 >
                   <input
                     ref={chatInputRef}
                     className="ore-input"
+                    aria-label="チャットメッセージ"
                     value={chatInput}
+                    readOnly={chatSending}
                     onChange={(e) => setChatInput(e.target.value)}
                     placeholder="チャットメッセージを入力..."
                   />
-                  <OreButton type="submit" variant="primary" size="sm">
-                    送信
+                  <OreButton type="submit" variant="primary" size="sm" disabled={chatSending || !chatInput.trim()}>
+                    {chatSending ? "送信中…" : "送信"}
                   </OreButton>
                 </form>
               )}
@@ -848,31 +1084,34 @@ export function MinecraftGame({
           )}
 
           {/* Bottom XP Bar & Hotbar */}
-          <div className="ore-hud-bottom">
+          {practice && <div className="ore-hud-bottom">
             <div className="ore-xp-bar">
-              <div className="ore-xp-bar__fill" style={{ width: status?.connected ? "100%" : "25%" }} />
+              <div className="ore-xp-bar__fill" style={{ width: "25%" }} />
             </div>
             <div className="ore-hotbar">
               {hotbarBlocks.map((blockId, idx) => {
                 const block = BLOCKS[blockId];
+                const name = block?.name ?? `Block ${blockId}`;
                 return (
                   <button
                     key={`${blockId}-${idx}`}
                     type="button"
                     className="ore-hotbar-slot"
                     data-selected={slot === idx}
+                    aria-pressed={slot === idx}
+                    aria-label={`${idx + 1}: ${name}`}
                     onClick={() => {
                       slotRef.current = idx;
                       setSlot(idx);
                     }}
-                    title={block?.name ?? `Block ${blockId}`}
+                    title={name}
                   >
                     {block?.name?.slice(0, 5) ?? blockId}
                   </button>
                 );
               })}
             </div>
-          </div>
+          </div>}
         </>
       )}
 
@@ -881,28 +1120,33 @@ export function MinecraftGame({
         <OreButton variant="primary" onClick={() => setPauseOpen(false)}>
           ゲームに戻る
         </OreButton>
-        <div className="ore-grid-2">
-          <OreButton
-            disabled={busy}
-            onClick={() => void sendCommand({ op: status?.connected ? "reconnect" : "connect" })}
-          >
-            {status?.connected ? "再接続" : "サーバーに接続"}
-          </OreButton>
-          <OreButton
-            variant="danger"
-            disabled={busy || !status?.connected}
-            onClick={() => void sendCommand({ op: "disconnect" })}
-          >
-            切断
-          </OreButton>
-        </div>
+        {!practice && (
+          <div className="ore-grid-2">
+            <OreButton
+              disabled={busy}
+              onClick={() => void sendCommand({ op: status?.connected ? "reconnect" : "connect" })}
+            >
+              {status?.connected ? "再接続" : "サーバーに接続"}
+            </OreButton>
+            <OreButton
+              variant="danger"
+              disabled={busy || !status?.connected}
+              onClick={() => void sendCommand({ op: "disconnect" })}
+            >
+              切断
+            </OreButton>
+          </div>
+        )}
         <OreButton onClick={() => { setPauseOpen(false); setSettingsOpen(true); }}>
           設定 (Settings)
         </OreButton>
         <OreButton
           onClick={() => {
             setPauseOpen(false);
+            setChatOpen(false);
+            setInvOpen(false);
             setPlaying(false);
+            setPractice(false);
           }}
         >
           タイトル画面へ戻る
@@ -919,12 +1163,10 @@ export function MinecraftGame({
                 key={id}
                 size="sm"
                 onClick={() => {
-                  setHotbarBlocks((prev) => {
-                    const next = [...prev];
-                    next[slot] = id;
-                    hotbarRef.current = next;
-                    return next;
-                  });
+                  const next = [...hotbarRef.current];
+                  next[slotRef.current] = id;
+                  hotbarRef.current = next;
+                  setHotbarBlocks(next);
                   setInvOpen(false);
                 }}
               >
@@ -937,14 +1179,16 @@ export function MinecraftGame({
 
       {/* Settings & Connection Dialog */}
       <OreDialog open={settingsOpen} title="設定・接続構成" onClose={() => setSettingsOpen(false)}>
-        <OreToggle
-          checked={autoJump}
-          onChange={(enabled) => {
-            setAutoJump(enabled);
-            void sendCommand({ op: "set_auto_jump", enabled });
-          }}
-          label="オートジャンプ (Auto-Jump)"
-        />
+        {!practice && (
+          <OreToggle
+            checked={autoJump}
+            onChange={(enabled) => {
+              setAutoJump(enabled);
+              void sendCommand({ op: "set_auto_jump", enabled });
+            }}
+            label="オートジャンプ (Auto-Jump)"
+          />
+        )}
 
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
           <span>FOV: {fov}</span>

@@ -1,8 +1,8 @@
 //! Local HTTP commands and WebSocket request/reply + event push transport.
 
-use super::{Command, Controller};
+use super::{Command, Controller, Failure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -13,16 +13,25 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tower_http::services::ServeDir;
+
+const REQUEST_LIMIT: usize = 8192;
+const WS_PROTOCOL: &str = "mcbe-rs-v1";
+
+#[derive(Clone)]
+struct WsAuthProtocol(String);
 
 pub fn router(controller: Controller, token: String) -> Router {
     let api_routes = Router::new()
         .route("/command", post(command))
         .route("/status", get(status))
+        .route("/api-info", get(api_info))
         .route("/terrain", get(terrain))
         .route("/block-states/{id}", get(block_state))
         .route("/ws", get(upgrade))
-        .layer(DefaultBodyLimit::max(8192))
+        .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .layer(middleware::from_fn_with_state(
             format!("Bearer {token}"),
             authorize,
@@ -82,6 +91,8 @@ async fn serve_embedded(uri: axum::http::Uri) -> Response {
 }
 
 fn attach_static_assets(router: Router, token: String) -> Router {
+    let disable_session_token = std::env::var("MCBE_API_DISABLE_SESSION_TOKEN")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let trusted_web_origins = std::env::var("MCBE_WEBUI_ORIGIN").unwrap_or_default();
     let textures = std::env::var_os("MCBE_TEXTURE_DIR")
         .map(std::path::PathBuf::from)
@@ -160,10 +171,10 @@ fn attach_static_assets(router: Router, token: String) -> Router {
                         origin == Some(format!("http://{host}").as_str())
                             || origin == Some(format!("https://{host}").as_str())
                     });
-                    if !browser_same_origin
+                    if disable_session_token || (!browser_same_origin
                         && !explicitly_trusted
                         && !proxy_same_origin
-                        && !host_same_origin
+                        && !host_same_origin)
                     {
                         return (
                             StatusCode::FORBIDDEN,
@@ -207,37 +218,41 @@ async fn block_state(
     }
 }
 
+fn protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+}
+
+fn websocket_token<'a>(headers: &'a HeaderMap, token: &str) -> Option<&'a str> {
+    protocols(headers).find(|part| {
+        let Some(hex) = part.strip_prefix("mcbe-rs-auth.") else { return false };
+        !token.is_empty()
+            && hex.len() == token.len() * 2
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && hex.as_bytes().chunks_exact(2).zip(token.as_bytes()).all(|(pair, expected)| {
+                std::str::from_utf8(pair).ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok()) == Some(*expected)
+            })
+    })
+}
+
 async fn authorize(
     State(expected): State<String>,
     headers: HeaderMap,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let bearer_ok = headers.get(AUTHORIZATION).map(|h| h.as_bytes()) == Some(expected.as_bytes());
     let token = expected.strip_prefix("Bearer ").unwrap_or_default();
-    let ws_ok = headers
-        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(',').any(|part| {
-                let Some(hex) = part.trim().strip_prefix("mcbe-rs-auth.") else {
-                    return false;
-                };
-                hex.len() == token.len() * 2
-                    && hex
-                        .as_bytes()
-                        .chunks_exact(2)
-                        .zip(token.as_bytes())
-                        .all(|(pair, expected)| {
-                            matches!(
-                                u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16),
-                                Ok(byte) if byte == *expected
-                            )
-                        })
-            })
-        });
-    if !bearer_ok && !ws_ok {
+    let ws_auth = if req.uri().path() == "/ws" { websocket_token(&headers, token) } else { None };
+    if !bearer_ok && ws_auth.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(protocol) = ws_auth {
+        req.extensions_mut().insert(WsAuthProtocol(protocol.to_owned()));
     }
     next.run(req).await
 }
@@ -249,19 +264,24 @@ async fn command(
     match bot.call(cmd).await {
         Ok(value) => (StatusCode::OK, Json(json!({"result":value}))),
         Err(error) => {
-            let status = match error.downcast_ref::<super::Failure>() {
-                Some(super::Failure::Input) => StatusCode::UNPROCESSABLE_ENTITY,
-                Some(super::Failure::Login) => StatusCode::BAD_GATEWAY,
-                Some(super::Failure::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
-                None => StatusCode::CONFLICT,
+            let (status, code) = match error.downcast_ref::<Failure>() {
+                Some(Failure::Input) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input"),
+                Some(Failure::NotFound) => (StatusCode::NOT_FOUND, "not_found"),
+                Some(Failure::Login) => (StatusCode::BAD_GATEWAY, "login_failed"),
+                Some(Failure::Unavailable) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                None => (StatusCode::CONFLICT, "session_error"),
             };
-            (status, Json(json!({"error":format!("{error:#}")})))
+            (status, Json(json!({"error":format!("{error:#}"), "code":code})))
         }
     }
 }
 
 async fn status(bot: State<Controller>) -> (StatusCode, Json<Value>) {
     command(bot, Json(Command::Status)).await
+}
+
+async fn api_info(bot: State<Controller>) -> (StatusCode, Json<Value>) {
+    command(bot, Json(Command::ApiInfo)).await
 }
 
 async fn terrain(bot: State<Controller>) -> (StatusCode, Json<Value>) {
@@ -272,16 +292,44 @@ async fn upgrade(
     ws: WebSocketUpgrade,
     State(bot): State<Controller>,
     headers: HeaderMap,
+    auth: Option<Extension<WsAuthProtocol>>,
 ) -> Response {
-    let protocols = headers
-        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(',').map(str::trim).map(str::to_owned).collect::<Vec<_>>())
-        .unwrap_or_default();
-    ws.protocols(protocols)
-        .max_message_size(1024 * 1024)
-        .max_frame_size(1024 * 1024)
+    let selected = if protocols(&headers).any(|p| p == WS_PROTOCOL) {
+        Some(WS_PROTOCOL.to_owned())
+    } else {
+        auth.map(|Extension(auth)| auth.0)
+    };
+    ws.protocols(selected)
+        .max_message_size(REQUEST_LIMIT)
         .on_upgrade(move |socket| socket_loop(socket, bot))
+}
+
+fn ws_error(code: &str, error: impl std::fmt::Display, id: Option<Value>) -> Value {
+    let mut response = json!({"code":code,"error":error.to_string()});
+    if let Some(id) = id { response["id"] = id; }
+    response
+}
+
+fn parse_ws_command(text: &str) -> Result<(Option<Value>, Command), Value> {
+    let mut fields: serde_json::Map<String, Value> = serde_json::from_str(text)
+        .map_err(|_| ws_error("invalid_request", "expected a JSON command object", None))?;
+    let id = fields.remove("id");
+    if id.as_ref().is_some_and(|id| {
+        !(id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128))
+    }) {
+        return Err(ws_error("invalid_request", "id must be an integer or a nonempty string (up to 128 bytes)", None));
+    }
+    match serde_json::from_value::<Command>(Value::Object(fields)) {
+        Ok(cmd) => Ok((id, cmd)),
+        Err(error) => Err(ws_error("invalid_command", error, id)),
+    }
+}
+
+async fn send_ws(socket: &mut WebSocket, payload: Value) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Text(payload.to_string().into()))).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn socket_loop(mut socket: WebSocket, bot: Controller) {
@@ -291,54 +339,61 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller) {
             msg = socket.recv() => {
                 let Some(Ok(msg)) = msg else { break };
                 let response = match msg {
-                    Message::Text(text) => match serde_json::from_str::<Value>(&text) {
-                        Ok(mut val) => {
-                            let id = val.as_object_mut().and_then(|obj| obj.remove("id"));
-                            match serde_json::from_value::<Command>(val) {
-                                Ok(cmd) => {
-                                    let mut res = command(State(bot.clone()), Json(cmd)).await.1.0;
-                                    if let Some(id) = id
-                                        && let Some(obj) = res.as_object_mut()
-                                    {
-                                        obj.insert("id".to_string(), id);
-                                    }
-                                    res
-                                }
-                                Err(e) => {
-                                    let mut err = json!({"error": format!("invalid command JSON: {e}")});
-                                    if let Some(id) = id {
-                                        err["id"] = id;
-                                    }
-                                    err
-                                }
-                            }
+                    Message::Text(text) => match parse_ws_command(&text) {
+                        Ok((id, cmd)) => {
+                            let mut response = command(State(bot.clone()), Json(cmd)).await.1.0;
+                            if let Some(id) = id { response["id"] = id; }
+                            response
                         }
-                        Err(_) => json!({"error": "invalid command JSON"}),
+                        Err(error) => error,
                     },
-                    Message::Binary(_) => json!({"error": "expected a JSON text frame"}),
+                    Message::Binary(_) => ws_error("invalid_request", "expected a JSON text frame", None),
                     Message::Close(_) => break,
                     _ => continue,
                 };
-                if socket
-                    .send(Message::Text(response.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                if !send_ws(&mut socket, response).await { break; }
             }
             ev = events.recv() => {
-                if let Ok(event) = ev {
-                    let payload = json!({"event": event});
-                    if socket
-                        .send(Message::Text(payload.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                let payload = match ev {
+                    Ok(event) => json!({"event": event}),
+                    Err(RecvError::Lagged(skipped)) =>
+                        json!({"event": {"type": "events_lagged", "skipped": skipped}}),
+                    Err(RecvError::Closed) => break,
+                };
+                if !send_ws(&mut socket, payload).await { break; }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_separates_request_id_from_block_hash() {
+        let (id, command) = parse_ws_command(r#"{"id":"lookup-1","op":"block_state","runtime_id":123}"#).unwrap();
+        assert_eq!(id, Some(json!("lookup-1")));
+        assert!(matches!(command, Command::BlockState { runtime_id: 123 }));
+        assert!(matches!(parse_ws_command(r#"{"op":"ping"}"#).unwrap(), (None, Command::Ping)));
+    }
+
+    #[test]
+    fn websocket_errors_keep_valid_ids_and_reject_invalid_frames() {
+        let error = parse_ws_command(r#"{"id":9,"op":"no_such_operation"}"#).unwrap_err();
+        assert_eq!(error["id"], 9);
+        assert_eq!(error["code"], "invalid_command");
+        for text in ["[]", "}", r#"{"id":[],"op":"status"}"#] {
+            assert_eq!(parse_ws_command(text).unwrap_err()["code"], "invalid_request");
+        }
+    }
+
+    #[test]
+    fn websocket_subprotocol_requires_the_actual_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+            "other, mcbe-rs-v1, mcbe-rs-auth.616263".parse().unwrap());
+        assert_eq!(websocket_token(&headers, "abc"), Some("mcbe-rs-auth.616263"));
+        assert_eq!(websocket_token(&headers, "abd"), None);
     }
 }

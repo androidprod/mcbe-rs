@@ -7,7 +7,6 @@ import { ParticleManager } from "./particles";
 type Face = {
   dir: [number, number, number];
   corners: [number, number, number][];
-  shade: number;
   uvFace: 0 | 1 | 2;
 };
 
@@ -15,40 +14,37 @@ const FACES: Face[] = [
   {
     dir: [0, 1, 0],
     corners: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]],
-    shade: 1,
     uvFace: 0,
   },
   {
     dir: [0, -1, 0],
     corners: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
-    shade: 0.55,
     uvFace: 2,
   },
   {
     dir: [0, 0, 1],
     corners: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
-    shade: 0.8,
     uvFace: 1,
   },
   {
     dir: [0, 0, -1],
     corners: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]],
-    shade: 0.8,
     uvFace: 1,
   },
   {
     dir: [1, 0, 0],
     corners: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
-    shade: 0.7,
     uvFace: 1,
   },
   {
     dir: [-1, 0, 0],
     corners: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
-    shade: 0.7,
     uvFace: 1,
   },
 ];
+const HORIZONTAL_UVS = [[0, 1], [1, 1], [1, 0], [0, 0]] as const;
+// Side vertices are wound from the bottom edge to the top edge.
+const SIDE_UVS = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
 
 const textureCache = new Map<string, THREE.Texture | null>();
 const textureWaiters = new Map<string, Set<(texture: THREE.Texture) => void>>();
@@ -111,7 +107,7 @@ export class WorldRenderer {
   readonly group = new THREE.Group();
   readonly particles = new ParticleManager();
   private mesh: THREE.Mesh | null = null;
-  private materials: THREE.MeshLambertMaterial[] = [];
+  private readonly materials = new Map<BucketKey, THREE.MeshLambertMaterial>();
   private highlight: THREE.LineSegments;
   private crackMesh: THREE.Mesh;
   private crackMaterials: THREE.MeshBasicMaterial[] = [];
@@ -193,28 +189,27 @@ export class WorldRenderer {
     if (this.mesh) {
       this.group.remove(this.mesh);
       this.mesh.geometry.dispose();
-      for (const m of this.materials) m.dispose();
-      this.materials = [];
       this.mesh = null;
     }
 
     const buckets = new Map<
       BucketKey,
-      { positions: number[]; normals: number[]; uvs: number[]; colors: number[]; indices: number[]; vertex: number }
+      { positions: number[]; normals: number[]; uvs: number[]; indices: number[]; vertex: number }
     >();
 
     const ensure = (key: BucketKey) => {
       let b = buckets.get(key);
       if (!b) {
-        b = { positions: [], normals: [], uvs: [], colors: [], indices: [], vertex: 0 };
+        b = { positions: [], normals: [], uvs: [], indices: [], vertex: 0 };
         buckets.set(key, b);
       }
       return b;
     };
 
-    for (let y = 0; y < world.sizeY; y++) {
-      for (let z = 0; z < world.sizeZ; z++) {
-        for (let x = 0; x < world.sizeX; x++) {
+    const [minX, minY, minZ, maxX, maxY, maxZ] = world.renderBounds;
+    for (let y = minY; y < maxY; y++) {
+      for (let z = minZ; z < maxZ; z++) {
+        for (let x = minX; x < maxX; x++) {
           const id = world.get(x, y, z);
           if (id === AIR) continue;
           for (const face of FACES) {
@@ -223,15 +218,13 @@ export class WorldRenderer {
             if (BLOCKS[neighbor]?.solid && neighbor !== 9 && id !== 9) continue;
             const key: BucketKey = `${id}-${face.uvFace}`;
             const b = ensure(key);
-            const shade = face.shade;
-            const uvCorners: [number, number][] = [[0, 1], [1, 1], [1, 0], [0, 0]];
+            const uvCorners = face.uvFace === 1 ? SIDE_UVS : HORIZONTAL_UVS;
             const base = b.vertex;
             for (let i = 0; i < 4; i++) {
               const [cx, cy, cz] = face.corners[i]!;
               b.positions.push(x + cx, y + cy, z + cz);
               b.normals.push(dx, dy, dz);
               b.uvs.push(...uvCorners[i]!);
-              b.colors.push(shade, shade, shade);
             }
             b.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
             b.vertex += 4;
@@ -241,11 +234,16 @@ export class WorldRenderer {
     }
 
     const geometry = new THREE.BufferGeometry();
-    const allPos: number[] = [];
-    const allNorm: number[] = [];
-    const allUv: number[] = [];
-    const allCol: number[] = [];
-    const allIdx: number[] = [];
+    let vertices = 0;
+    let indexCount = 0;
+    for (const bucket of buckets.values()) {
+      vertices += bucket.vertex;
+      indexCount += bucket.indices.length;
+    }
+    const allPos = new Float32Array(vertices * 3);
+    const allNorm = new Float32Array(vertices * 3);
+    const allUv = new Float32Array(vertices * 2);
+    const allIdx = vertices <= 65_536 ? new Uint16Array(indexCount) : new Uint32Array(indexCount);
     const mats: THREE.MeshLambertMaterial[] = [];
     let vOffset = 0;
     let iOffset = 0;
@@ -256,25 +254,27 @@ export class WorldRenderer {
       const id = Number(idStr) as BlockId;
       const face = Number(faceStr) as 0 | 1 | 2;
       const start = iOffset;
-      for (const i of b.indices) allIdx.push(i + vOffset);
-      allPos.push(...b.positions);
-      allNorm.push(...b.normals);
-      allUv.push(...b.uvs);
-      allCol.push(...b.colors);
+      for (let i = 0; i < b.indices.length; i++) allIdx[iOffset + i] = b.indices[i] + vOffset;
+      allPos.set(b.positions, vOffset * 3);
+      allNorm.set(b.normals, vOffset * 3);
+      allUv.set(b.uvs, vOffset * 2);
       const count = b.indices.length;
       geometry.addGroup(start, count, mats.length);
-      mats.push(makeMaterial(id, face));
+      let material = this.materials.get(key);
+      if (!material) {
+        material = makeMaterial(id, face);
+        this.materials.set(key, material);
+      }
+      mats.push(material);
       vOffset += b.vertex;
       iOffset += count;
     }
 
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(allPos, 3));
-    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(allNorm, 3));
-    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(allUv, 2));
-    geometry.setAttribute("color", new THREE.Float32BufferAttribute(allCol, 3));
-    geometry.setIndex(allIdx);
+    geometry.setAttribute("position", new THREE.BufferAttribute(allPos, 3));
+    geometry.setAttribute("normal", new THREE.BufferAttribute(allNorm, 3));
+    geometry.setAttribute("uv", new THREE.BufferAttribute(allUv, 2));
+    geometry.setIndex(new THREE.BufferAttribute(allIdx, 1));
 
-    this.materials = mats;
     this.mesh = new THREE.Mesh(geometry, mats);
     this.group.add(this.mesh);
   }
@@ -310,8 +310,9 @@ export class WorldRenderer {
   dispose(): void {
     if (this.mesh) {
       this.mesh.geometry.dispose();
-      for (const m of this.materials) m.dispose();
     }
+    for (const material of this.materials.values()) material.dispose();
+    this.materials.clear();
     this.highlight.geometry.dispose();
     (this.highlight.material as THREE.Material).dispose();
 

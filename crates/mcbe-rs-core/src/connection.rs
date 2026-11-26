@@ -5,7 +5,6 @@
 use crate::chat::ChatIdentity;
 use crate::{GAME_VERSION, PROTOCOL_VERSION, Protocol, Session};
 use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bedrock::auth::{AuthData, AuthPayload, AuthType, ClientData, ConnectionRequest};
 use bedrock::network::login::{ClientIdentity, NetworkSettings};
 use bedrock::network::tokio::Connection;
@@ -24,7 +23,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-const SKIN_GEOMETRY: &str = r#"{"format_version":"1.12.0","minecraft:geometry":[{"description":{"identifier":"geometry.humanoid.custom","texture_width":64,"texture_height":64},"bones":[{"name":"root","pivot":[0,0,0],"cubes":[{"origin":[-4,0,-2],"size":[8,24,4],"uv":[0,0]}]}]}]}"#;
 
 /// Connection settings for a direct NetherNet HTTP-signaling server.
 #[derive(Clone, Debug)]
@@ -162,7 +160,7 @@ fn client_data(options: &ConnectOptions, player_name: &str) -> ClientData {
     data.self_signed_id = device_id.to_string();
     data.current_input_mode = 2;
     data.default_input_mode = 2;
-    data.skin_geometry = STANDARD.encode(SKIN_GEOMETRY);
+    crate::skin::apply_default(&mut data);
     data.max_view_distance = 16;
     data.memory_tier = 4;
     data

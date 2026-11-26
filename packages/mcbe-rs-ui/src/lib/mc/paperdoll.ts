@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { applySkinUV, type SkinPart } from "./skin";
 
 export type PaperDollState = {
   isMoving: boolean;
@@ -26,6 +27,9 @@ export class PaperDollRenderer {
   private swingPhase = 0;
   private opacity = 0;
   private targetOpacity = 0;
+  private disposed = false;
+  private skinTexture: THREE.Texture | null = null;
+  private readonly materials = new Set<THREE.Material>();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -35,7 +39,7 @@ export class PaperDollRenderer {
       antialias: false,
     });
     this.renderer.setSize(canvas.clientWidth || 70, canvas.clientHeight || 100, false);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(28, (canvas.clientWidth || 70) / (canvas.clientHeight || 100), 0.1, 20);
@@ -54,23 +58,13 @@ export class PaperDollRenderer {
     this.modelRoot.rotation.y = 0.28;
     this.scene.add(this.modelRoot);
 
-    // Build Steve Model
-    const skinMat = new THREE.MeshLambertMaterial({
-      color: 0xffffff,
-    });
-    const loader = new THREE.TextureLoader();
-    loader.load("/mc-textures/entity/steve.png", (tex) => {
-      tex.magFilter = THREE.NearestFilter;
-      tex.minFilter = THREE.NearestFilter;
-      skinMat.map = tex;
-      skinMat.needsUpdate = true;
-    });
-
-    // Steve Colors fallback if texture loading
+    // Render fallback colors until the skin atlas is ready.
+    const skinMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5 });
     const tealMat = new THREE.MeshLambertMaterial({ color: 0x00a8aa });
     const blueMat = new THREE.MeshLambertMaterial({ color: 0x2e357d });
     const skinColorMat = new THREE.MeshLambertMaterial({ color: 0xdb9a76 });
     const hairMat = new THREE.MeshLambertMaterial({ color: 0x4a3219 });
+    for (const material of [skinMat, tealMat, blueMat, skinColorMat, hairMat]) this.materials.add(material);
 
     // Head (0.4 x 0.4 x 0.4)
     this.head = new THREE.Group();
@@ -120,6 +114,54 @@ export class PaperDollRenderer {
     lLegMesh.position.y = -0.26;
     this.leftLeg.add(lLegMesh);
     this.modelRoot.add(this.leftLeg);
+
+    const hat = new THREE.Mesh(new THREE.BoxGeometry(0.41, 0.41, 0.41), skinMat);
+    hat.position.copy(headMesh.position);
+    hat.visible = false;
+    this.head.add(hat);
+
+    const overlay = (part: THREE.Mesh<THREE.BoxGeometry>, padding: number) => {
+      const { width, height, depth } = part.geometry.parameters;
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(width + padding, height + padding, depth + padding), skinMat);
+      mesh.position.copy(part.position);
+      mesh.visible = false;
+      part.parent?.add(mesh);
+      return mesh;
+    };
+    const parts: readonly (readonly [THREE.Mesh<THREE.BoxGeometry>, SkinPart, boolean?])[] = [
+      [headMesh, { size: [8, 8, 8], base: [0, 0] }],
+      [bodyMesh, { size: [8, 12, 4], base: [16, 16] }],
+      [rArmMesh, { size: [4, 12, 4], base: [40, 16] }],
+      [lArmMesh, { size: [4, 12, 4], base: [32, 48], legacyMirror: [40, 16] }],
+      [rLegMesh, { size: [4, 12, 4], base: [0, 16] }],
+      [lLegMesh, { size: [4, 12, 4], base: [16, 48], legacyMirror: [0, 16] }],
+      [hat, { size: [8, 8, 8], base: [32, 0] }],
+      [overlay(bodyMesh, 0.025), { size: [8, 12, 4], base: [16, 32] }, true],
+      [overlay(rArmMesh, 0.025), { size: [4, 12, 4], base: [40, 32] }, true],
+      [overlay(lArmMesh, 0.025), { size: [4, 12, 4], base: [48, 48] }, true],
+      [overlay(rLegMesh, 0.025), { size: [4, 12, 4], base: [0, 32] }, true],
+      [overlay(lLegMesh, 0.025), { size: [4, 12, 4], base: [0, 48] }, true],
+    ];
+
+    const loader = new THREE.TextureLoader();
+    const texture = loader.load("/mc-textures/entity/steve.png", (tex) => {
+      if (this.disposed) return;
+      const { width, height } = tex.image;
+      if (width !== height && width !== height * 2) return;
+      const legacy = width === height * 2;
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      skinMat.map = tex;
+      skinMat.needsUpdate = true;
+      for (const [mesh, part, modernOnly] of parts) {
+        if (legacy && modernOnly) continue;
+        applySkinUV(mesh.geometry, part, legacy);
+        mesh.material = skinMat;
+        mesh.visible = true;
+      }
+    });
+    this.skinTexture = texture;
   }
 
   update(dt: number, state: PaperDollState) {
@@ -171,6 +213,7 @@ export class PaperDollRenderer {
         this.swingPhase = 0;
       }
     } else {
+      this.swingPhase = 0;
       this.rightArm.rotation.y = 0;
     }
 
@@ -182,6 +225,12 @@ export class PaperDollRenderer {
   }
 
   dispose() {
+    this.disposed = true;
+    this.modelRoot.traverse((object) => {
+      if (object instanceof THREE.Mesh) object.geometry.dispose();
+    });
+    for (const material of this.materials) material.dispose();
+    this.skinTexture?.dispose();
     this.renderer.dispose();
   }
 }
