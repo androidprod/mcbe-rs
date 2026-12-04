@@ -14,21 +14,56 @@ import type {
   StatusPayload,
 } from "@mcbe-rs/api-types";
 import {
+  AIR,
   BLOCKS,
+  blockByName,
   HOTBAR_BLOCKS,
   INVENTORY_BLOCKS,
   type BlockId,
 } from "../lib/mc/blocks";
+import {
+  AIR_VISUAL,
+  computeToolBreakSeconds,
+  isCatalogBlockName,
+  resolveBlockVisual,
+} from "../lib/mc/blockVisuals";
 import { FirstPersonHand } from "../lib/mc/hand";
+import {
+  eventToBindCode,
+  formatBindCode,
+  HOTBAR_ACTIONS,
+  loadKeybindings,
+  saveKeybindings,
+  type Keybindings,
+} from "../lib/mc/keybinds";
+import { LocalAvatar } from "../lib/mc/localAvatar";
 import { PaperDollRenderer } from "../lib/mc/paperdoll";
-import { blockFace, movementDirection, raycast, stepPlayer, type PlayerBody } from "../lib/mc/physics";
+import {
+  blockClick,
+  blockFace,
+  lookDirection,
+  movementDirection,
+  raycast,
+  STANDING_EYE,
+  STANDING_HEIGHT,
+  SNEAKING_HEIGHT,
+  stepPlayer,
+  type PlayerBody,
+} from "../lib/mc/physics";
 import { PracticeSlime } from "../lib/mc/practiceSlime";
 import { RemoteActors } from "../lib/mc/remoteActors";
 import { WorldRenderer } from "../lib/mc/renderer";
 import { sound } from "../lib/mc/sound";
-import { VoxelWorld } from "../lib/mc/world";
+import { VoxelWorld, type OnlinePaletteEntry } from "../lib/mc/world";
 import { createFacet, useFacetValue } from "../facet";
 import { formatMinecraftText, type Translations } from "../lib/mc/chatText";
+import { BedrockDebugHud, type DebugPlayerState, type DebugTargetInfo } from "./BedrockDebugHud";
+import { KeybindsSettings } from "./KeybindsSettings";
+import { SurvivalHud } from "./SurvivalHud";
+import { ServerHotbar, formatItemLabel } from "./ServerHotbar";
+import { OnlineInventoryDialog } from "./OnlineInventoryDialog";
+import { TitlePanorama } from "./TitlePanorama";
+import { TouchControls } from "./TouchControls";
 import {
   OreBadge,
   OreButton,
@@ -54,40 +89,78 @@ export interface MinecraftGameProps {
 }
 
 type Keys = {
-  w: boolean;
-  a: boolean;
-  s: boolean;
-  d: boolean;
-  shift: boolean;
-  ctrl: boolean;
+  forward: boolean;
+  backward: boolean;
+  left: boolean;
+  right: boolean;
+  sneak: boolean;
+  sprint: boolean;
+  zoom: boolean;
 };
 
 const RELEASED_KEYS: Keys = {
-  w: false,
-  a: false,
-  s: false,
-  d: false,
-  shift: false,
-  ctrl: false,
+  forward: false,
+  backward: false,
+  left: false,
+  right: false,
+  sneak: false,
+  sprint: false,
+  zoom: false,
 };
+
+export type TouchMode = "auto" | "on" | "off";
+export type CameraPerspective = "first" | "third_back" | "third_front";
+
+type GameActionHandlers = {
+  startAttack: () => void;
+  endAttack: () => void;
+  triggerUse: () => void;
+  triggerPickBlock: () => void;
+  triggerDropItem: () => void;
+  applyLookDelta: (dx: number, dy: number) => void;
+};
+
+function detectTouchDevice(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0) ||
+    Boolean(window.matchMedia?.("(pointer: coarse)").matches)
+  );
+}
 
 type ChatEntry = {
   id: number;
   time: string;
   text: string;
   source?: string | null;
+  createdAt: number;
+};
+
+type ExternalMotion = {
+  feet: [number, number, number];
+  rotation: [number, number];
+  on_ground: boolean;
+  sprinting: boolean;
+  sneaking: boolean;
+  at: number;
 };
 
 const SENS = 0.0022;
 const JUMP_BUFFER_MS = 120;
-// Approximate survival break times with an empty hand, in seconds. The
-// server still decides whether the block breaks and is the only world writer.
-const HAND_MINE_SECONDS = [0, 0.9, 0.75, 7.5, 10, 3, 3, 0.3, 0.75, 0.45, 10, -1, 3.75, 25, 0];
+const DOUBLE_TAP_W_MS = 260;
 
 function mcYawPitch(yawRad: number, pitchRad: number): { yaw: number; pitch: number } {
   const yaw = ((-yawRad * 180) / Math.PI + 180 + 360) % 360;
   const pitch = (-pitchRad * 180) / Math.PI;
   return { yaw, pitch };
+}
+
+function compassLabel(yawRad: number): string {
+  const { yaw } = mcYawPitch(yawRad, 0);
+  if (yaw >= 315 || yaw < 45) return "南 (+Z)";
+  if (yaw >= 45 && yaw < 135) return "西 (-X)";
+  if (yaw >= 135 && yaw < 225) return "北 (-Z)";
+  return "東 (+X)";
 }
 
 const LOG_TIME = new Intl.DateTimeFormat("ja-JP", {
@@ -109,25 +182,81 @@ export function MinecraftGame({
   const [world] = useState(() => new VoxelWorld());
   const bodyRef = useRef<PlayerBody | null>(null);
   const worldRendererRef = useRef<WorldRenderer | null>(null);
+  const handRef = useRef<FirstPersonHand | null>(null);
   const keysRef = useRef<Keys>({ ...RELEASED_KEYS });
+  const sprintToggleRef = useRef(false);
+  const sneakToggleRef = useRef(false);
+  const lastForwardPressRef = useRef(0);
+  const touchMoveRef = useRef<{ forward: number; strafe: number }>({ forward: 0, strafe: 0 });
+  const touchJumpHeldRef = useRef(false);
+  const touchSneakRef = useRef(false);
+  const touchSprintRef = useRef(false);
+  const gameActionsRef = useRef<GameActionHandlers | null>(null);
 
   const lockedRef = useRef(false);
   const slotRef = useRef(0);
+  const requestedServerSlot = useRef<{ slot: number; until: number } | null>(null);
   const hotbarRef = useRef<BlockId[]>([...HOTBAR_BLOCKS]);
   const jumpUntil = useRef(0);
   const onlineTerrain = useRef<{ origin?: [number, number, number] } | null>(null);
+
+  const lastLocalSwingAt = useRef(0);
+  const externalSwingUntil = useRef(0);
+  const externalMotionRef = useRef<ExternalMotion | null>(null);
+  const worldTimeRef = useRef<{ baseTicks: number; receivedAt: number } | null>(null);
+  const blockStateCacheRef = useRef<Map<number, { blockId: BlockId; entry: OnlinePaletteEntry }>>(new Map());
+  const lastHealthRef = useRef<number | null>(null);
+  const lastLevelRef = useRef<number | null>(null);
 
   // Facets for high-frequency HUD telemetry (Ore UI @react-facet pattern)
   const statusFacet = useMemo(() => createFacet<StatusPayload | null>(null), []);
   const networkErrFacet = useMemo(() => createFacet<string>(""), []);
   const coordsFacet = useMemo(
-    () => createFacet<{ x: number; y: number; z: number }>({ x: 0, y: 0, z: 0 }),
+    () =>
+      createFacet<{ x: number; y: number; z: number; facing: string; target: string | null }>({
+        x: 0,
+        y: 0,
+        z: 0,
+        facing: "南 (+Z)",
+        target: null,
+      }),
+    [],
+  );
+  const debugFacet = useMemo(
+    () =>
+      createFacet<{ player: DebugPlayerState; target: DebugTargetInfo }>({
+        player: {
+          x: 0,
+          y: 0,
+          z: 0,
+          feetY: 0,
+          yawDeg: 0,
+          pitchDeg: 0,
+          facingLabel: "南 (+Z)",
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          onGround: true,
+          sneaking: false,
+          sprinting: false,
+          inLiquid: null,
+          climbing: false,
+          eyeHeight: STANDING_EYE,
+          hitboxHeight: STANDING_HEIGHT,
+          fps: 60,
+          cameraMode: "first",
+          worldTicks: 6000,
+          practice: true,
+        },
+        target: { block: null, entity: null },
+      }),
     [],
   );
 
   const status = useFacetValue(statusFacet);
   const networkError = useFacetValue(networkErrFacet);
   const coords = useFacetValue(coordsFacet);
+  const debugTelemetry = useFacetValue(debugFacet);
 
   const [playing, setPlaying] = useState(false);
   const [practice, setPractice] = useState(false);
@@ -136,26 +265,83 @@ export function MinecraftGame({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
 
+  const [debugHudOpen, setDebugHudOpen] = useState(false);
+  const [hudHidden, setHudHidden] = useState(false);
+  const [cameraMode, setCameraMode] = useState<CameraPerspective>("first");
+  const [touchMode, setTouchMode] = useState<TouchMode>("auto");
+  const [touchScale, setTouchScale] = useState(1.0);
+  const [toggleSneakMode, setToggleSneakMode] = useState(false);
+  const [toggleSprintMode, setToggleSprintMode] = useState(false);
+  const [touchSneaking, setTouchSneaking] = useState(false);
+  const [touchSprinting, setTouchSprinting] = useState(false);
+  const [practiceAir, setPracticeAir] = useState(300);
+
+  const [keybindings, setKeybindings] = useState<Keybindings>(() => loadKeybindings());
+  const keybindingsRef = useRef(keybindings);
+  useEffect(() => {
+    keybindingsRef.current = keybindings;
+    saveKeybindings(keybindings);
+  }, [keybindings]);
+
+  const touchActive = useMemo(
+    () => (touchMode === "on" ? true : touchMode === "off" ? false : detectTouchDevice()),
+    [touchMode],
+  );
+  const touchActiveRef = useRef(touchActive);
+  useEffect(() => {
+    touchActiveRef.current = touchActive;
+  }, [touchActive]);
+
   const [slot, setSlot] = useState(0);
   const [hotbarBlocks, setHotbarBlocks] = useState<BlockId[]>([...HOTBAR_BLOCKS]);
   const [chatInput, setChatInput] = useState("");
   const [chatSending, setChatSending] = useState(false);
   const [chatLog, setChatLog] = useState<ChatEntry[]>([]);
+  const [actionBar, setActionBar] = useState<string>("");
+  const [heldLabel, setHeldLabel] = useState<string>("");
+  const [damageFlash, setDamageFlash] = useState(false);
+  const [submerged, setSubmerged] = useState<"water" | "lava" | null>(null);
+  const [aiSyncing, setAiSyncing] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
   const [busy, setBusy] = useState(false);
-  const [autoJump, setAutoJump] = useState(false);
+  const [autoJump, setAutoJump] = useState(true);
+  const [showCoords, setShowCoords] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(() => sound.getEnabled());
+  const [soundVolume, setSoundVolume] = useState(() => sound.getVolume());
   const [fov, setFov] = useState(75);
   const [sensitivity, setSensitivity] = useState(1.0);
   const inputBlocked = pauseOpen || invOpen || settingsOpen || chatOpen;
-  const viewOptions = useRef({ fov, sensitivity, inputBlocked });
+  const viewOptions = useRef({
+    fov,
+    sensitivity,
+    inputBlocked,
+    cameraMode,
+    debugHudOpen,
+    toggleSneakMode,
+    toggleSprintMode,
+  });
 
   useEffect(() => {
-    viewOptions.current = { fov, sensitivity, inputBlocked };
+    viewOptions.current = {
+      fov,
+      sensitivity,
+      inputBlocked,
+      cameraMode,
+      debugHudOpen,
+      toggleSneakMode,
+      toggleSprintMode,
+    };
     if (inputBlocked) {
       keysRef.current = { ...RELEASED_KEYS };
+      sprintToggleRef.current = false;
+      sneakToggleRef.current = false;
+      touchMoveRef.current = { forward: 0, strafe: 0 };
+      touchJumpHeldRef.current = false;
       jumpUntil.current = 0;
       if (lockedRef.current) document.exitPointerLock?.();
     }
-  }, [fov, sensitivity, inputBlocked]);
+  }, [fov, sensitivity, inputBlocked, cameraMode, debugHudOpen, toggleSneakMode, toggleSprintMode]);
 
   useEffect(() => {
     if (chatOpen) chatInputRef.current?.focus();
@@ -164,6 +350,24 @@ export function MinecraftGame({
   useEffect(() => {
     if (playing && !inputBlocked) viewportRef.current?.focus({ preventScroll: true });
   }, [playing, inputBlocked]);
+
+  useEffect(() => {
+    if (!playing) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [playing]);
+
+  useEffect(() => {
+    if (!actionBar) return;
+    const timer = setTimeout(() => setActionBar(""), 3500);
+    return () => clearTimeout(timer);
+  }, [actionBar]);
+
+  useEffect(() => {
+    if (!heldLabel) return;
+    const timer = setTimeout(() => setHeldLabel(""), 2200);
+    return () => clearTimeout(timer);
+  }, [heldLabel]);
 
   const [draftConn, setDraftConn] = useState<ConnectionSettings>(
     () =>
@@ -184,9 +388,13 @@ export function MinecraftGame({
 
   const appendLog = useCallback((text: string, source?: string | null) => {
     setChatLog((prev) => [
-      ...prev.slice(-40),
-      { id: Date.now() + Math.random(), time: LOG_TIME.format(), text, source },
+      ...prev.slice(-60),
+      { id: Date.now() + Math.random(), time: LOG_TIME.format(), text, source, createdAt: Date.now() },
     ]);
+  }, []);
+
+  const showHeldToast = useCallback((label: string) => {
+    if (label) setHeldLabel(label);
   }, []);
 
   const sendCommand = useCallback(
@@ -204,6 +412,8 @@ export function MinecraftGame({
           appendLog(`You: ${cmd.text}`);
         } else if (cmd.op === "disconnect") {
           statusFacet.set({ connected: false, loaded_sub_chunks: 0, terrain: null });
+          externalMotionRef.current = null;
+          worldTimeRef.current = null;
         } else if (cmd.op === "connect" || cmd.op === "reconnect") {
           statusFacet.set({
             connected: true,
@@ -231,6 +441,59 @@ export function MinecraftGame({
     [appendLog, client, networkErrFacet, statusFacet],
   );
 
+  const selectHotbar = useCallback((nextSlot: number) => {
+    sound.playSlotSwitch();
+    if (practice) {
+      slotRef.current = nextSlot;
+      setSlot(nextSlot);
+      const b = BLOCKS[hotbarRef.current[nextSlot] ?? 1];
+      if (b) showHeldToast(b.nameJa);
+      return;
+    }
+    const live = statusFacet.get();
+    if (!live?.connected || !live.inventory || live.respawning) return;
+    const item = live.inventory.slots[nextSlot];
+    if (item) showHeldToast(formatItemLabel(item));
+    const request = { slot: nextSlot, until: performance.now() + 1_000 };
+    requestedServerSlot.current = request;
+    void sendCommand({ op: "select_hotbar", slot: nextSlot }).then((ok) => {
+      if (!ok && requestedServerSlot.current === request) requestedServerSlot.current = null;
+    });
+  }, [practice, sendCommand, showHeldToast, statusFacet]);
+
+  useEffect(() => {
+    if (!status?.connected || !status.inventory || status.inventory.selected === requestedServerSlot.current?.slot) {
+      requestedServerSlot.current = null;
+    }
+  }, [status?.connected, status?.inventory]);
+
+  // Monitor vitals for hurt flash & level up sound
+  useEffect(() => {
+    if (!playing || practice) {
+      lastHealthRef.current = null;
+      lastLevelRef.current = null;
+      return;
+    }
+    const hp = status?.vitals?.health ?? null;
+    if (hp !== null && lastHealthRef.current !== null && hp < lastHealthRef.current) {
+      sound.playHurt();
+      setDamageFlash(true);
+      const t = setTimeout(() => setDamageFlash(false), 260);
+      lastHealthRef.current = hp;
+      return () => clearTimeout(t);
+    }
+    if (hp !== null) lastHealthRef.current = hp;
+  }, [playing, practice, status?.vitals?.health]);
+
+  useEffect(() => {
+    if (!playing || practice) return;
+    const lv = status?.vitals?.level ?? null;
+    if (lv !== null && lastLevelRef.current !== null && lv > lastLevelRef.current) {
+      sound.playLevelUp();
+    }
+    if (lv !== null) lastLevelRef.current = lv;
+  }, [playing, practice, status?.vitals?.level]);
+
   // Subscribe to real-time session events + periodic status polling
   useEffect(() => {
     let active = true;
@@ -242,21 +505,37 @@ export function MinecraftGame({
       if (active && data && typeof data === "object") translations.current = data;
     }).catch(() => { /* Built-in translations still cover common messages. */ });
 
+    const refreshObservation = () => {
+      const fetchObs = client.getObservation ? client.getObservation() : client.getStatus();
+      void fetchObs.then((obs) => {
+        if (!active) return;
+        statusFacet.set((prev) => prev ? { ...prev, ...obs, terrain: obs.terrain ?? prev.terrain } : obs);
+      }).catch(() => {});
+    };
+
     const unsub = client.subscribeEvents((event: SessionEventDto) => {
       if (!active) return;
       switch (event.type) {
-        case "text_received":
-          appendLog(formatMinecraftText(event, translations.current), event.source);
+        case "text_received": {
+          const formatted = formatMinecraftText(event, translations.current);
+          if (event.kind === "tip" || event.kind === "popup" || event.kind === "jukebox_popup") {
+            setActionBar(formatted);
+          } else {
+            appendLog(formatted, event.source);
+          }
           break;
+        }
         case "disconnected":
           appendLog(`Disconnected (code ${event.reason_code}): ${event.message ?? ""}`);
           statusFacet.set((prev) => prev ? { ...prev, connected: false, terrain: null } : prev);
+          externalMotionRef.current = null;
           break;
         case "status_changed":
           if (event.status !== "active") {
             statusFacet.set((prev) =>
               prev ? { ...prev, connected: false, terrain: null } : prev,
             );
+            externalMotionRef.current = null;
           }
           break;
         case "phase_changed":
@@ -271,7 +550,101 @@ export function MinecraftGame({
           statusFacet.set((prev) =>
             prev ? { ...prev, terrain: null, loaded_sub_chunks: 0 } : prev,
           );
+          externalMotionRef.current = null;
+          worldTimeRef.current = null;
           break;
+        case "time_updated":
+          worldTimeRef.current = { baseTicks: event.time, receivedAt: performance.now() };
+          statusFacet.set((prev) => (prev ? { ...prev, last_server_time: event.time } : prev));
+          break;
+        case "vitals_changed":
+          statusFacet.set((prev) => (prev ? { ...prev, vitals: event.vitals } : prev));
+          break;
+        case "respawning_changed":
+          statusFacet.set((prev) => (prev ? { ...prev, respawning: event.respawning } : prev));
+          break;
+        case "inventory_content_received":
+        case "inventory_updated":
+          refreshObservation();
+          break;
+        case "motion_updated":
+          externalMotionRef.current = {
+            feet: event.feet,
+            rotation: event.rotation,
+            on_ground: event.on_ground,
+            sprinting: event.sprinting,
+            sneaking: event.sneaking,
+            at: performance.now(),
+          };
+          break;
+        case "local_swing":
+          if (performance.now() - lastLocalSwingAt.current > 180) {
+            handRef.current?.swing();
+            externalSwingUntil.current = performance.now() + 240;
+            sound.playHit();
+          }
+          break;
+        case "block_updated": {
+          if (event.layer !== 0) break;
+          const origin = onlineTerrain.current?.origin;
+          const renderer = worldRendererRef.current;
+          if (!origin || !renderer) break;
+          const layer = event.layer ?? 0;
+          const applyBlockState = (blockId: BlockId, entry: OnlinePaletteEntry) => {
+            const [ox, oy, oz] = world.botOrigin;
+            const lx = event.x - origin[0] + ox;
+            const ly = event.y - origin[1] + oy;
+            const lz = event.z - origin[2] + oz;
+            const prevVisual = world.visualAt(lx, ly, lz);
+            const prev = world.applyOnlineBlockUpdate(
+              event.x,
+              event.y,
+              event.z,
+              blockId,
+              origin,
+              event.runtime_id,
+              entry,
+              layer,
+            );
+            if (prev !== null) {
+              renderer.markDirty();
+              if (layer === 0) {
+                const nextVisual = world.visualAt(lx, ly, lz);
+                if (nextVisual.name === "air" && prevVisual.name !== "air") {
+                  renderer.particles.spawnBreakParticles(
+                    lx,
+                    ly,
+                    lz,
+                    prev,
+                    prevVisual.tint ?? [155, 155, 155],
+                  );
+                  sound.playBreak(prevVisual.sound);
+                } else if (nextVisual.name !== "air" && prevVisual.name === "air") {
+                  renderer.particles.spawnPlaceParticles(lx, ly, lz);
+                  sound.playPlace(nextVisual.sound);
+                }
+              }
+            }
+          };
+          const cached = blockStateCacheRef.current.get(event.runtime_id);
+          if (cached !== undefined) {
+            applyBlockState(cached.blockId, cached.entry);
+          } else {
+            void client.getBlockState(event.runtime_id).then((state) => {
+              if (!active || !state) return;
+              const blockId = state.name === "minecraft:air" ? AIR : blockByName(state.name);
+              const entry: OnlinePaletteEntry = {
+                name: state.name,
+                properties: state.properties,
+                boxes: state.boxes,
+                break_seconds: state.break_seconds,
+              };
+              blockStateCacheRef.current.set(event.runtime_id, { blockId, entry });
+              applyBlockState(blockId, entry);
+            });
+          }
+          break;
+        }
       }
     });
 
@@ -280,6 +653,9 @@ export function MinecraftGame({
         const next = await client.getStatus();
         if (!active) return;
         statusFacet.set(next);
+        if (typeof next.last_server_time === "number" && !worldTimeRef.current) {
+          worldTimeRef.current = { baseTicks: next.last_server_time, receivedAt: performance.now() };
+        }
         networkErrFacet.set("");
       } catch (err) {
         if (!active) return;
@@ -301,7 +677,7 @@ export function MinecraftGame({
       unsub();
       if (timer) clearTimeout(timer);
     };
-  }, [appendLog, client, networkErrFacet, statusFacet]);
+  }, [appendLog, client, networkErrFacet, statusFacet, world]);
 
   // Three.js 3D Viewport & Game Loop
   useEffect(() => {
@@ -358,8 +734,12 @@ export function MinecraftGame({
     }
 
     const hand = new FirstPersonHand();
+    handRef.current = hand;
     hand.resize(host.clientWidth, host.clientHeight);
     scene.add(camera);
+
+    const localAvatar = new LocalAvatar();
+    scene.add(localAvatar.group);
 
     let paperDoll: PaperDollRenderer | null = null;
     if (paperDollCanvasRef.current) {
@@ -380,14 +760,20 @@ export function MinecraftGame({
     };
     document.addEventListener("pointerlockchange", onPointerLockChange);
 
-    const onMouseMove = (e: MouseEvent) => {
+    let lastMouseMoveAt = -Infinity;
+    const applyLookDelta = (dx: number, dy: number) => {
       const { sensitivity, inputBlocked } = viewOptions.current;
-      if (!lockedRef.current || inputBlocked) return;
-      body.yaw -= e.movementX * SENS * sensitivity;
+      if (inputBlocked) return;
+      lastMouseMoveAt = performance.now();
+      body.yaw -= dx * SENS * sensitivity;
       body.pitch = Math.max(
         -Math.PI / 2 + 0.01,
-        Math.min(Math.PI / 2 - 0.01, body.pitch - e.movementY * SENS * sensitivity),
+        Math.min(Math.PI / 2 - 0.01, body.pitch - dy * SENS * sensitivity),
       );
+    };
+    const onMouseMove = (e: MouseEvent) => {
+      if (!lockedRef.current || viewOptions.current.inputBlocked) return;
+      applyLookDelta(e.movementX, e.movementY);
     };
     window.addEventListener("mousemove", onMouseMove);
 
@@ -406,7 +792,7 @@ export function MinecraftGame({
     let miningTarget: { x: number; y: number; z: number; blockId: BlockId; elapsed: number } | null = null;
     let leftMouseDown = false;
     type MineCommand = Extract<Command, { op: "mine" }>;
-    type MineWork = Pick<MineCommand, "position" | "face"> & { blockId: BlockId; elapsed: number; finished: boolean };
+    type MineWork = Pick<MineCommand, "position" | "face"> & { blockKey: string; elapsed: number; finished: boolean };
     let onlineMining: MineWork | null = null;
     let miningQueue = Promise.resolve(true);
     const enqueueMine = (phase: MineCommand["phase"], { position, face }: MineWork) => {
@@ -419,55 +805,207 @@ export function MinecraftGame({
     };
     let swingUntil = 0;
     const swing = (now: number) => {
+      lastLocalSwingAt.current = now;
       hand.swing();
       swingUntil = now + 240;
     };
-    const onMouseDown = (e: MouseEvent) => {
+
+    const startAttack = () => {
       if (viewOptions.current.inputBlocked) return;
-      if (e.button !== 0 && e.button !== 2) return;
-      if (!lockedRef.current) {
-        host.focus({ preventScroll: true });
-        renderer.domElement.requestPointerLock?.();
-        return;
-      }
       const now = performance.now();
-      const { block, mob, remoteId } = getTarget();
-      if (e.button === 0) {
-        swing(now);
-        if (practice) {
-          if (mob) mob.punch(now);
-          else leftMouseDown = true;
-        } else if (statusFacet.get()?.connected && onlineTerrain.current?.origin) {
-          if (remoteId) void sendCommand({ op: "attack", runtime_id: remoteId });
-          else if (statusFacet.get()?.can_mine) leftMouseDown = true;
+      const { mob, remoteId } = getTarget();
+      swing(now);
+      if (practice) {
+        if (mob) {
+          mob.punch(now);
+          sound.playHit();
+        } else {
+          leftMouseDown = true;
+          sound.playHit();
         }
-      } else if (practice && block && (block.nx || block.ny || block.nz)) {
+      } else if (statusFacet.get()?.connected && onlineTerrain.current?.origin) {
+        if (remoteId) {
+          void sendCommand({ op: "attack", runtime_id: remoteId });
+          remoteActors?.hurt(remoteId, now);
+          sound.playHit();
+        } else if (statusFacet.get()?.can_mine) {
+          leftMouseDown = true;
+          sound.playHit();
+        }
+      }
+    };
+
+    const endAttack = () => {
+      leftMouseDown = false;
+      miningTarget = null;
+      stopMining();
+      worldRenderer.setBreakProgress(null, null);
+    };
+
+    const triggerUse = () => {
+      if (viewOptions.current.inputBlocked) return;
+      const now = performance.now();
+      const { block, remoteId } = getTarget();
+      if (practice && block && (block.nx || block.ny || block.nz)) {
         const blockId = hotbarRef.current[slotRef.current] ?? 1;
         const nx = block.x + block.nx;
         const ny = block.y + block.ny;
         const nz = block.z + block.nz;
         if (!slime?.occupies(nx, ny, nz) && world.placeBlock(nx, ny, nz, blockId, body.pos)) {
           worldRenderer.markDirty();
+          worldRenderer.particles.spawnPlaceParticles(nx, ny, nz);
           swing(now);
-          sound.playPlace();
+          sound.playPlace(BLOCKS[blockId]?.soundType ?? "grass");
         }
+        return;
+      }
+      if (practice) return;
+      const origin = onlineTerrain.current?.origin;
+      const live = statusFacet.get();
+      const curSlot = live?.inventory?.selected;
+      if (!live?.connected || live.respawning || curSlot == null) return;
+      const requested = requestedServerSlot.current;
+      if (requested && requested.until > now && requested.slot !== curSlot) return;
+
+      if (remoteId) {
+        void sendCommand({ op: "interact_actor", runtime_id: remoteId });
+        swing(now);
+        return;
+      }
+      const equipped = live.inventory?.slots[curSlot];
+      const placeTargetName = equipped?.block_name ?? equipped?.name;
+      const isPlaceableBlock = Boolean(
+        equipped &&
+          (equipped.block_name ||
+            blockByName(placeTargetName ?? undefined) !== AIR ||
+            isCatalogBlockName(placeTargetName)),
+      );
+      if (block && origin && live.can_mine && isPlaceableBlock) {
+        const face = blockFace(block);
+        if (face === null) return;
+        const [ox, oy, oz] = world.botOrigin;
+        void sendCommand({
+          op: "place_block",
+          position: [block.x + origin[0] - ox, block.y + origin[1] - oy, block.z + origin[2] - oz],
+          face,
+          click: blockClick(block, body.pos, body.yaw, body.pitch),
+          slot: curSlot,
+        });
+        swing(now);
+        sound.playPlace(resolveBlockVisual(placeTargetName).sound);
+      } else if (block && origin) {
+        const face = blockFace(block);
+        if (face === null) return;
+        const [ox, oy, oz] = world.botOrigin;
+        void sendCommand({
+          op: "use_item",
+          slot: curSlot,
+          position: [block.x + origin[0] - ox, block.y + origin[1] - oy, block.z + origin[2] - oz],
+          face,
+          click: blockClick(block, body.pos, body.yaw, body.pitch),
+        });
+        swing(now);
+      } else if (equipped) {
+        void sendCommand({ op: "use_item", slot: curSlot });
+        swing(now);
+      }
+    };
+
+    const triggerPickBlock = () => {
+      if (viewOptions.current.inputBlocked) return;
+      const { block } = getTarget();
+      if (!block) return;
+      const visual = world.visualAt(block.x, block.y, block.z);
+      if (visual.name === "air") return;
+      if (practice) {
+        const pickedId = visual.blockId !== AIR ? visual.blockId : blockByName(visual.name);
+        if (pickedId !== AIR && BLOCKS[pickedId]) {
+          const next = [...hotbarRef.current];
+          next[slotRef.current] = pickedId;
+          hotbarRef.current = next;
+          setHotbarBlocks(next);
+          showHeldToast(BLOCKS[pickedId].nameJa);
+          sound.playSlotSwitch();
+        }
+        return;
+      }
+      const liveInv = statusFacet.get()?.inventory;
+      if (!liveInv) return;
+      const targetFull = `minecraft:${visual.name}`;
+      const matchSlot = liveInv.slots.findIndex(
+        (item, idx) =>
+          idx < 9 &&
+          item &&
+          (item.block_name === targetFull ||
+            item.name === targetFull ||
+            item.block_name === visual.name ||
+            item.name === visual.name),
+      );
+      if (matchSlot >= 0) {
+        selectHotbar(matchSlot);
+      } else {
+        setActionBar(`スポイト: ${visual.name} はホットバーにありません`);
+      }
+    };
+
+    const triggerDropItem = () => {
+      if (viewOptions.current.inputBlocked) return;
+      if (practice) {
+        const cur = hotbarRef.current[slotRef.current];
+        const def = BLOCKS[cur ?? 1];
+        setActionBar(`練習モード: ${def?.nameJa ?? "アイテム"}`);
+        return;
+      }
+      const live = statusFacet.get();
+      const item = live?.inventory?.slots[live.inventory.selected];
+      if (!item) return;
+      setActionBar(`Drop (${formatBindCode(keybindingsRef.current.dropItem)}): インベントリ保護中のため E 画面から整理してください`);
+    };
+
+    gameActionsRef.current = {
+      startAttack,
+      endAttack,
+      triggerUse,
+      triggerPickBlock,
+      triggerDropItem,
+      applyLookDelta,
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (viewOptions.current.inputBlocked) return;
+      const code = eventToBindCode({ button: e.button });
+      if (!code) return;
+      const kb = keybindingsRef.current;
+      if (!lockedRef.current && !touchActiveRef.current) {
+        if (code === kb.attack || code === kb.use || code === kb.pickBlock) {
+          host.focus({ preventScroll: true });
+          renderer.domElement.requestPointerLock?.();
+        }
+        return;
+      }
+      if (code === kb.attack) {
+        startAttack();
+      } else if (code === kb.use) {
+        triggerUse();
+      } else if (code === kb.pickBlock) {
+        e.preventDefault();
+        triggerPickBlock();
       }
     };
     const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 0) {
-        leftMouseDown = false;
-        miningTarget = null;
-        stopMining();
-        worldRenderer.setBreakProgress(null, null);
+      const code = eventToBindCode({ button: e.button });
+      if (code === keybindingsRef.current.attack) {
+        endAttack();
       }
     };
     const onWindowBlur = () => {
       keysRef.current = { ...RELEASED_KEYS };
+      sprintToggleRef.current = false;
+      sneakToggleRef.current = false;
+      touchMoveRef.current = { forward: 0, strafe: 0 };
+      touchJumpHeldRef.current = false;
       jumpUntil.current = 0;
-      leftMouseDown = false;
-      miningTarget = null;
-      stopMining();
-      worldRenderer.setBreakProgress(null, null);
+      endAttack();
     };
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
     renderer.domElement.addEventListener("mousedown", onMouseDown);
@@ -478,57 +1016,152 @@ export function MinecraftGame({
     let raf = 0;
     let last = performance.now();
     let lastCoordUpdate = 0;
+    let lastDebugUpdate = 0;
     let paperDollDt = 0;
+    let airTickAccum = 0;
+    let practiceAirTicks = 300;
+    let fpsSmooth = 60;
     let sentJump = 0;
     let lastDriveAt = -Infinity;
     let lastKeys = "";
     let driving = false;
+    let wasUserActive = false;
     let running = true;
     let driveSample: DrivePayload | null = null;
     let physicsTime = 0;
+    let stepDistance = 0;
+    let mineTickAccum = 0;
+    let currentFov = viewOptions.current.fov;
+    let sneakDrop = 0;
+    let lastLiquid: "water" | "lava" | null = null;
+    let lastAiBadge = false;
 
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
       last = now;
+      if (dt > 0.001) {
+        fpsSmooth += (Math.min(240, 1 / dt) - fpsSmooth) * 0.12;
+      }
 
       const keys = keysRef.current;
-      const { inputBlocked: blocked, fov } = viewOptions.current;
+      const {
+        inputBlocked: blocked,
+        fov: baseFov,
+        cameraMode: activeCamera,
+        debugHudOpen: debugOpen,
+        toggleSneakMode: sneakToggleEnabled,
+        toggleSprintMode: sprintToggleEnabled,
+      } = viewOptions.current;
       const liveStatus = statusFacet.get();
       const serverReady = !practice && !!onlineTerrain.current && !!liveStatus?.connected && !liveStatus.respawning;
       const driveReady = serverReady && !liveStatus?.drive_unavailable;
       const canMove = !blocked && (practice || driveReady);
-      const forward = canMove ? Number(keys.w) - Number(keys.s) : 0;
-      const strafe = canMove ? Number(keys.d) - Number(keys.a) : 0;
-      const jumpRequest = canMove && jumpUntil.current >= now ? jumpUntil.current : 0;
+      const tMove = touchMoveRef.current;
+      const kbForward = Number(keys.forward) - Number(keys.backward);
+      const kbStrafe = Number(keys.right) - Number(keys.left);
+      const forward = canMove ? Math.max(-1, Math.min(1, kbForward + tMove.forward)) : 0;
+      const strafe = canMove ? Math.max(-1, Math.min(1, kbStrafe + tMove.strafe)) : 0;
+      const sneaking =
+        canMove &&
+        ((sneakToggleEnabled ? sneakToggleRef.current : keys.sneak) || touchSneakRef.current);
+      const sprinting =
+        canMove &&
+        !sneaking &&
+        forward > 0 &&
+        ((sprintToggleEnabled ? sprintToggleRef.current : keys.sprint || sprintToggleRef.current) ||
+          touchSprintRef.current);
+      if (forward <= 0 && !sprintToggleEnabled) sprintToggleRef.current = false;
+      if (canMove && touchJumpHeldRef.current && body.onGround) {
+        jumpUntil.current = now + JUMP_BUFFER_MS;
+      }
+      const jumpHeldInWaterOrClimb = Boolean(
+        canMove &&
+          (body.inLiquid || body.climbing) &&
+          (touchJumpHeldRef.current || jumpUntil.current >= now),
+      );
+      const jumpRequest =
+        canMove && (touchJumpHeldRef.current || jumpUntil.current >= now)
+          ? Math.max(jumpUntil.current, touchJumpHeldRef.current ? now : 0)
+          : 0;
+
+      const userMoving = forward !== 0 || strafe !== 0;
+      const userLooking = (lockedRef.current || touchActiveRef.current) && now - lastMouseMoveAt < 250;
+      const userControlling = userMoving || userLooking || sneaking || Boolean(jumpRequest);
 
       if (practice || driveReady) {
-        const fixedStep = 1 / 120;
-        physicsTime += dt;
-        while (physicsTime >= fixedStep) {
-          const jumped = stepPlayer(world, body, {
-            forward,
-            strafe,
-            jump: jumpUntil.current !== 0 && jumpRequest !== 0,
-            sneak: practice && canMove && keys.shift,
-            sprint: practice && canMove && keys.ctrl,
-          }, fixedStep);
-          if (jumped) jumpUntil.current = 0;
-          physicsTime -= fixedStep;
+        if (practice || userControlling || wasUserActive) {
+          const fixedStep = 1 / 120;
+          physicsTime += dt;
+          while (physicsTime >= fixedStep) {
+            const jumped = stepPlayer(world, body, {
+              forward,
+              strafe,
+              jump: jumpHeldInWaterOrClimb || (jumpUntil.current !== 0 && jumpRequest !== 0),
+              sneak: sneaking,
+              sprint: sprinting,
+            }, fixedStep);
+            if (jumped) jumpUntil.current = 0;
+            physicsTime -= fixedStep;
+          }
+        } else {
+          physicsTime = 0;
+          // Mirror external AI / API motion smoothly when WebUI user is idle
+          const ext = externalMotionRef.current;
+          const origin = onlineTerrain.current?.origin;
+          const [ox, oy, oz] = world.botOrigin;
+          if (ext && origin) {
+            const tx = ext.feet[0] - origin[0] + ox;
+            const ty = ext.feet[1] - origin[1] + oy + 1.62;
+            const tz = ext.feet[2] - origin[2] + oz;
+            const lerpAlpha = 1 - Math.exp(-16 * dt);
+            if (Math.hypot(tx - body.pos.x, ty - body.pos.y, tz - body.pos.z) > 4) {
+              body.pos = { x: tx, y: ty, z: tz };
+            } else {
+              body.pos.x += (tx - body.pos.x) * lerpAlpha;
+              body.pos.y += (ty - body.pos.y) * lerpAlpha;
+              body.pos.z += (tz - body.pos.z) * lerpAlpha;
+            }
+            const targetPitch = (-ext.rotation[0] * Math.PI) / 180;
+            const targetYaw = ((180 - ext.rotation[1]) * Math.PI) / 180;
+            const yawDiff = Math.atan2(Math.sin(targetYaw - body.yaw), Math.cos(targetYaw - body.yaw));
+            body.yaw += yawDiff * lerpAlpha;
+            body.pitch += (targetPitch - body.pitch) * lerpAlpha;
+            body.onGround = ext.on_ground;
+            body.sneaking = ext.sneaking;
+            const aiActive = now - ext.at < 1200;
+            if (aiActive !== lastAiBadge) {
+              lastAiBadge = aiActive;
+              setAiSyncing(aiActive);
+            }
+          }
         }
       } else {
         physicsTime = 0;
       }
 
-      const moveKeys = `${forward}:${strafe}`;
-      if (driveReady && !driving && (moveKeys !== lastKeys || now - lastDriveAt >= 100)) {
+      const moveKeys = `${forward}:${strafe}:${sprinting ? 1 : 0}:${sneaking ? 1 : 0}`;
+      const shouldSendStop = !userControlling && wasUserActive;
+      if (driveReady && !driving && (userControlling ? (moveKeys !== lastKeys || now - lastDriveAt >= 100) : shouldSendStop)) {
         const { x, z } = movementDirection(forward, strafe, body.yaw);
         lastKeys = moveKeys;
         lastDriveAt = now;
+        wasUserActive = userControlling;
         driving = true;
-        void client.sendCommand({ op: "drive", x, z, ...mcYawPitch(body.yaw, body.pitch) })
+        if (lastAiBadge) {
+          lastAiBadge = false;
+          setAiSyncing(false);
+        }
+        void client.sendCommand({
+          op: "drive",
+          x: userMoving ? x : 0,
+          z: userMoving ? z : 0,
+          ...mcYawPitch(body.yaw, body.pitch),
+          sprint: sprinting,
+          sneak: sneaking,
+        })
           .then((sample) => {
-            if (running) driveSample = sample as DrivePayload;
+            if (running && userControlling) driveSample = sample as DrivePayload;
           })
           .catch((err: unknown) => {
             if (running) networkErrFacet.set(err instanceof Error ? err.message : "Movement sync failed");
@@ -559,8 +1192,6 @@ export function MinecraftGame({
             body.pos.x += dx * 0.25;
             body.pos.z += dz * 0.25;
           }
-          // Do not pull a locally predicted takeoff back to the floor while
-          // its jump request is travelling to the server.
           if (Math.abs(dy) > 0.1 && ((grounded && body.onGround) || Math.abs(dy) > 1.5)) {
             body.pos.y += dy * 0.25;
           }
@@ -569,34 +1200,138 @@ export function MinecraftGame({
         driveSample = null;
       }
 
-      camera.position.set(body.pos.x, body.pos.y, body.pos.z);
-      camera.rotation.set(body.pitch, body.yaw, 0, "YXZ");
-      if (camera.fov !== fov) {
-        camera.fov = fov;
+      // Smooth sprint/zoom FOV & F5 3rd-person camera boom with block collision clipping
+      const effectiveSprinting = practice
+        ? sprinting
+        : userControlling
+          ? sprinting
+          : Boolean(externalMotionRef.current?.sprinting);
+      const effectiveSneaking = practice
+        ? (body.sneaking || sneaking)
+        : userControlling
+          ? (body.sneaking || sneaking)
+          : Boolean(externalMotionRef.current?.sneaking);
+      const targetFov = keys.zoom ? Math.min(35, baseFov * 0.45) : baseFov + (effectiveSprinting ? 8 : 0);
+      currentFov += (targetFov - currentFov) * Math.min(1, dt * 14);
+      const externalDrop = !userControlling && !practice && effectiveSneaking ? 0.35 : 0;
+      sneakDrop += (externalDrop - sneakDrop) * Math.min(1, dt * 14);
+
+      const eyeY = body.pos.y - sneakDrop;
+      const eyeHeight = body.eyeHeight ?? STANDING_EYE;
+      const feetY = eyeY - eyeHeight;
+      if (activeCamera === "first") {
+        camera.position.set(body.pos.x, eyeY, body.pos.z);
+        camera.rotation.set(body.pitch, body.yaw, 0, "YXZ");
+      } else {
+        const dirSign = activeCamera === "third_front" ? 1 : -1;
+        const look = lookDirection(body.yaw, body.pitch);
+        const camDirYaw = body.yaw + (activeCamera === "third_front" ? Math.PI : 0);
+        const camDirPitch = activeCamera === "third_front" ? -body.pitch : body.pitch;
+        const hitBack = raycast(
+          world,
+          { x: body.pos.x, y: eyeY, z: body.pos.z },
+          camDirYaw,
+          -camDirPitch,
+          3.8,
+        );
+        const boomDist = hitBack ? Math.max(0.45, hitBack.distance - 0.25) : 3.6;
+        camera.position.set(
+          body.pos.x + look.x * dirSign * boomDist,
+          eyeY + look.y * dirSign * boomDist + 0.12,
+          body.pos.z + look.z * dirSign * boomDist,
+        );
+        camera.lookAt(body.pos.x, eyeY, body.pos.z);
+      }
+      if (Math.abs(camera.fov - currentFov) > 0.05) {
+        camera.fov = currentFov;
         camera.updateProjectionMatrix();
+      }
+
+      // Dynamic Sky & Underwater fog
+      const timeInfo = worldTimeRef.current;
+      if (!practice && timeInfo) {
+        const ticks = timeInfo.baseTicks + ((now - timeInfo.receivedAt) / 1000) * 20;
+        worldRenderer.setWorldTime(ticks);
+      } else {
+        worldRenderer.setWorldTime(6000);
+      }
+      const liquid = world.isLiquidAt(body.pos.x, eyeY, body.pos.z);
+      if (liquid !== lastLiquid) {
+        lastLiquid = liquid;
+        worldRenderer.setUnderwater(liquid);
+        setSubmerged(liquid);
+      }
+      airTickAccum += dt;
+      if (airTickAccum >= 0.05) {
+        const steps = Math.floor(airTickAccum / 0.05);
+        airTickAccum -= steps * 0.05;
+        const nextAir =
+          liquid === "water"
+            ? Math.max(0, practiceAirTicks - steps)
+            : Math.min(300, practiceAirTicks + steps * 4);
+        if (nextAir !== practiceAirTicks) {
+          practiceAirTicks = nextAir;
+          setPracticeAir(nextAir);
+        }
+      }
+      const sky = worldRenderer.computeSky(camera.position);
+      (scene.background as THREE.Color).copy(sky.skyColor);
+      if (scene.fog instanceof THREE.Fog) {
+        scene.fog.color.copy(sky.fogColor);
+        scene.fog.near = sky.fogNear;
+        scene.fog.far = sky.fogFar;
+      }
+      hemi.intensity = sky.hemiIntensity;
+      sun.intensity = sky.sunIntensity;
+      sun.position.copy(sky.sunPosition);
+
+      // Footsteps (using full 1480-block visual sound)
+      const horizSpeed = userControlling || practice
+        ? Math.hypot(body.vel.x, body.vel.z)
+        : 0;
+      if (body.onGround && !effectiveSneaking && horizSpeed > 0.6) {
+        stepDistance += horizSpeed * dt;
+        if (stepDistance >= 2.15) {
+          stepDistance = 0;
+          const underVisual = world.visualAt(
+            Math.floor(body.pos.x),
+            Math.floor(feetY - 0.1),
+            Math.floor(body.pos.z),
+          );
+          sound.playStep(underVisual.sound);
+        }
+      } else {
+        stepDistance = 0;
       }
 
       slime?.update(world, now);
       remoteActors?.update(serverReady ? liveStatus?.actors : undefined, origin, world.botOrigin, dt);
       const { block: currentHit } = getTarget();
       worldRenderer.setHighlight(currentHit);
-      if (blocked || !lockedRef.current) {
+      if (blocked || (!lockedRef.current && !touchActiveRef.current)) {
         leftMouseDown = false;
         miningTarget = null;
       }
+      const inventory = liveStatus?.inventory;
+      const equipped = inventory?.slots[inventory.selected];
       if (!practice) {
-        const blockId = currentHit ? world.get(currentHit.x, currentHit.y, currentHit.z) : 0;
-        const seconds = HAND_MINE_SECONDS[blockId] ?? -1;
+        const visual = currentHit ? world.visualAt(currentHit.x, currentHit.y, currentHit.z) : AIR_VISUAL;
+        const blockId = visual.blockId;
+        const seconds = computeToolBreakSeconds(
+          visual.breakSeconds,
+          visual.name,
+          equipped?.name ?? equipped?.block_name,
+        );
         const face = currentHit && blockFace(currentHit);
-        if (leftMouseDown && serverReady && liveStatus?.can_mine && origin && currentHit && face !== null && seconds >= 0) {
+        if (leftMouseDown && serverReady && liveStatus?.can_mine && origin && currentHit && face !== null && seconds >= 0 && visual.name !== "air") {
           const [ox, oy, oz] = world.botOrigin;
           const position: [number, number, number] = [
             currentHit.x + origin[0] - ox, currentHit.y + origin[1] - oy, currentHit.z + origin[2] - oz,
           ];
-          if (!onlineMining || onlineMining.blockId !== blockId ||
+          if (!onlineMining || onlineMining.blockKey !== visual.name ||
             onlineMining.position.some((value, i) => value !== position[i])) {
             stopMining();
-            const work: MineWork = { position, face, blockId, elapsed: 0, finished: false };
+            const work: MineWork = { position, face, blockKey: visual.name, elapsed: 0, finished: false };
             onlineMining = work;
             void enqueueMine("start", work).then((ok) => {
               if (!ok && onlineMining === work) {
@@ -607,11 +1342,24 @@ export function MinecraftGame({
           }
           if (!onlineMining.finished) {
             onlineMining.elapsed += dt;
+            mineTickAccum += dt;
+            if (mineTickAccum >= 0.18) {
+              mineTickAccum = 0;
+              sound.playMiningTick(visual.sound);
+            }
             const progress = seconds === 0 ? 1 : Math.min(1, onlineMining.elapsed / seconds);
             worldRenderer.setBreakProgress(currentHit, progress);
             if (progress >= 1) {
               onlineMining.finished = true;
               const work = onlineMining;
+              worldRenderer.particles.spawnBreakParticles(
+                currentHit.x,
+                currentHit.y,
+                currentHit.z,
+                blockId,
+                visual.tint ?? [155, 155, 155],
+              );
+              sound.playBreak(visual.sound);
               void enqueueMine("finish", work).then((ok) => {
                 if (!ok) {
                   if (onlineMining === work) {
@@ -644,14 +1392,20 @@ export function MinecraftGame({
         const breakTime = BLOCKS[blockId]?.breakTime ?? -1;
         if (breakTime >= 0) {
           miningTarget.elapsed += dt;
+          mineTickAccum += dt;
+          if (mineTickAccum >= 0.18) {
+            mineTickAccum = 0;
+            sound.playMiningTick(BLOCKS[blockId]?.soundType ?? "stone");
+          }
           const progress = breakTime === 0 ? 1 : Math.min(1, miningTarget.elapsed / breakTime);
           worldRenderer.setBreakProgress(currentHit, progress);
           if (progress >= 1 && world.breakBlock(currentHit.x, currentHit.y, currentHit.z) !== null) {
             worldRenderer.markDirty();
             worldRenderer.setBreakProgress(null, null);
+            worldRenderer.particles.spawnBreakParticles(currentHit.x, currentHit.y, currentHit.z, blockId);
             miningTarget = null;
             swing(now);
-            sound.playBreak();
+            sound.playBreak(BLOCKS[blockId]?.soundType ?? "grass");
           }
         } else {
           worldRenderer.setBreakProgress(null, null);
@@ -665,45 +1419,155 @@ export function MinecraftGame({
       worldRenderer.rebuild(world);
       worldRenderer.update(dt);
 
-      const isMoving = Math.hypot(body.vel.x, body.vel.z) > 0.2;
-      const isSprinting = practice && isMoving && !blocked && keys.ctrl;
-      hand.setBlock(practice ? hotbarRef.current[slotRef.current] ?? 1 : 0);
-      hand.update(dt, isMoving, isSprinting);
+      const isMoving = userControlling || practice
+        ? Math.hypot(body.vel.x, body.vel.z) > 0.2
+        : Boolean(externalMotionRef.current && now - externalMotionRef.current.at < 350);
+      if (practice) {
+        hand.setBlock(hotbarRef.current[slotRef.current] ?? 1);
+      } else {
+        hand.setHeldItem(equipped?.name, equipped?.block_name);
+      }
+      hand.update(dt, isMoving, effectiveSprinting);
+
+      const swingingNow = now < swingUntil || now < externalSwingUntil.current;
+      localAvatar.update(dt, {
+        visible: activeCamera !== "first",
+        feetX: body.pos.x,
+        feetY,
+        feetZ: body.pos.z,
+        yaw: body.yaw,
+        pitch: body.pitch,
+        isMoving,
+        isSprinting: effectiveSprinting,
+        isSneaking: effectiveSneaking,
+        isSwinging: swingingNow,
+      });
       if (paperDoll) {
         paperDollDt += dt;
         if (paperDollDt >= 1 / 30) {
           paperDoll.update(paperDollDt, {
             isMoving,
-            isSprinting,
-            isSneaking: body.sneaking,
+            isSprinting: effectiveSprinting,
+            isSneaking: effectiveSneaking,
             isOnGround: body.onGround,
-            isSwinging: now < swingUntil,
+            isSwinging: swingingNow,
           });
           paperDollDt = 0;
         }
       }
 
+      const [ox, oy, oz] = world.botOrigin;
+      const worldX = body.pos.x + (origin ? origin[0] - ox : 0);
+      const worldY = eyeY + (origin ? origin[1] - oy : 0);
+      const worldZ = body.pos.z + (origin ? origin[2] - oz : 0);
+      const worldFeetY = feetY + (origin ? origin[1] - oy : 0);
+
       if (now - lastCoordUpdate > 120) {
         lastCoordUpdate = now;
-        const [ox, oy, oz] = world.botOrigin;
+        const targetVisual = currentHit ? world.visualAt(currentHit.x, currentHit.y, currentHit.z) : null;
+        const targetLabel =
+          currentHit && targetVisual && targetVisual.name !== "air"
+            ? `${targetVisual.name} (${currentHit.x + (origin ? origin[0] - ox : 0)}, ${currentHit.y + (origin ? origin[1] - oy : 0)}, ${currentHit.z + (origin ? origin[2] - oz : 0)})`
+            : null;
         const next = {
-          x: Math.round((body.pos.x + (origin ? origin[0] - ox : 0)) * 10) / 10,
-          y: Math.round((body.pos.y + (origin ? origin[1] - oy : 0)) * 10) / 10,
-          z: Math.round((body.pos.z + (origin ? origin[2] - oz : 0)) * 10) / 10,
+          x: Math.round(worldX * 10) / 10,
+          y: Math.round(worldY * 10) / 10,
+          z: Math.round(worldZ * 10) / 10,
+          facing: compassLabel(body.yaw),
+          target: targetLabel,
         };
         const current = coordsFacet.get();
-        if (next.x !== current.x || next.y !== current.y || next.z !== current.z) coordsFacet.set(next);
+        if (
+          next.x !== current.x ||
+          next.y !== current.y ||
+          next.z !== current.z ||
+          next.facing !== current.facing ||
+          next.target !== current.target
+        ) {
+          coordsFacet.set(next);
+        }
+      }
+
+      if (debugOpen && now - lastDebugUpdate > 85) {
+        lastDebugUpdate = now;
+        const { mob, remoteId } = getTarget();
+        const rotDeg = mcYawPitch(body.yaw, body.pitch);
+        const liveTicks =
+          worldTimeRef.current && !practice
+            ? worldTimeRef.current.baseTicks +
+              Math.floor((now - worldTimeRef.current.receivedAt) / 50)
+            : 6000;
+        let blockInfo: DebugTargetInfo["block"] = null;
+        let entityInfo: DebugTargetInfo["entity"] = null;
+        if (currentHit) {
+          const v = world.visualAt(currentHit.x, currentHit.y, currentHit.z);
+          if (v.name !== "air") {
+            const pEntry = world.paletteEntryAt(currentHit.x, currentHit.y, currentHit.z);
+            blockInfo = {
+              x: currentHit.x + (origin ? origin[0] - ox : 0),
+              y: currentHit.y + (origin ? origin[1] - oy : 0),
+              z: currentHit.z + (origin ? origin[2] - oz : 0),
+              face: blockFace(currentHit),
+              distance: currentHit.distance,
+              visual: v,
+              properties: pEntry?.properties ?? null,
+              waterlogged: world.isWaterloggedAt(currentHit.x, currentHit.y, currentHit.z),
+              effectiveBreakSeconds: computeToolBreakSeconds(
+                v.breakSeconds,
+                v.name,
+                equipped?.name ?? equipped?.block_name,
+              ),
+            };
+          }
+        } else if (remoteId) {
+          const actor = liveStatus?.actors?.find((a) => a.runtime_id === remoteId);
+          entityInfo = {
+            runtimeId: remoteId,
+            kind: actor?.kind ?? "actor",
+            distance: 0,
+          };
+        } else if (mob) {
+          entityInfo = { runtimeId: "practice_slime", kind: "minecraft:slime", distance: mob.hitDistance(body) ?? 0 };
+        }
+        debugFacet.set({
+          player: {
+            x: worldX,
+            y: worldY,
+            z: worldZ,
+            feetY: worldFeetY,
+            yawDeg: rotDeg.yaw,
+            pitchDeg: rotDeg.pitch,
+            facingLabel: compassLabel(body.yaw),
+            vx: body.vel.x,
+            vy: body.vel.y,
+            vz: body.vel.z,
+            onGround: body.onGround,
+            sneaking: effectiveSneaking,
+            sprinting: effectiveSprinting,
+            inLiquid: body.inLiquid ?? liquid,
+            climbing: Boolean(body.climbing),
+            eyeHeight,
+            hitboxHeight: effectiveSneaking ? SNEAKING_HEIGHT : STANDING_HEIGHT,
+            fps: Math.round(fpsSmooth),
+            cameraMode: activeCamera,
+            worldTicks: liveTicks,
+            practice,
+          },
+          target: { block: blockInfo, entity: entityInfo },
+        });
       }
 
       renderer.render(scene, camera);
-      hand.render(renderer);
+      if (activeCamera === "first") {
+        hand.render(renderer);
+      }
     };
 
     raf = requestAnimationFrame(frame);
 
     return () => {
       running = false;
-      if (!practice && statusFacet.get()?.connected) {
+      if (!practice && wasUserActive && statusFacet.get()?.connected) {
         void client.sendCommand({ op: "drive", x: 0, z: 0, ...mcYawPitch(body.yaw, body.pitch) }).catch(() => {});
       }
       cancelAnimationFrame(raf);
@@ -718,16 +1582,20 @@ export function MinecraftGame({
       if (document.pointerLockElement === renderer.domElement) document.exitPointerLock?.();
       lockedRef.current = false;
       keysRef.current = { ...RELEASED_KEYS };
+      sprintToggleRef.current = false;
       bodyRef.current = null;
+      handRef.current = null;
       jumpUntil.current = 0;
       worldRenderer.dispose();
       if (worldRendererRef.current === worldRenderer) {
         worldRendererRef.current = null;
       }
       paperDoll?.dispose();
+      localAvatar.dispose();
       hand.dispose();
       slime?.dispose();
       remoteActors?.dispose();
+      gameActionsRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentNode === host) {
         host.removeChild(renderer.domElement);
@@ -799,14 +1667,17 @@ export function MinecraftGame({
     world,
   ]);
 
-  // Keyboard & Hotbar bindings
+  // Keyboard & Hotbar bindings (all Bedrock actions configurable via Keybindings)
   useEffect(() => {
     if (!playing) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      // Some IMEs report the composition-ending keystroke as keyCode 229.
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if (e.code === "Escape") {
+      const kb = keybindingsRef.current;
+      const code = eventToBindCode({ code: e.code });
+      if (!code) return;
+
+      if (code === kb.pause || e.code === "Escape") {
         if (e.repeat) return;
         if (chatOpen) {
           setChatOpen(false);
@@ -828,59 +1699,149 @@ export function MinecraftGame({
       if (
         e.target instanceof HTMLElement &&
         (e.target.isContentEditable || e.target.closest("button, input, select, textarea, a[href]"))
-      ) return;
+      ) {
+        return;
+      }
 
-      if (!practice && (e.code === "KeyT" || e.code === "Enter")) {
+      if (code === kb.toggleHud) {
+        e.preventDefault();
+        if (!e.repeat) setHudHidden((v) => !v);
+        return;
+      }
+
+      if (code === kb.toggleDebugHud) {
+        e.preventDefault();
+        if (!e.repeat) setDebugHudOpen((v) => !v);
+        return;
+      }
+
+      if (code === kb.togglePerspective) {
+        e.preventDefault();
+        if (!e.repeat) {
+          setCameraMode((m) =>
+            m === "first" ? "third_back" : m === "third_back" ? "third_front" : "first",
+          );
+        }
+        return;
+      }
+
+      if (!practice && (code === kb.chat || (e.code === "Enter" && !e.ctrlKey))) {
         if (e.ctrlKey) return;
         e.preventDefault();
         if (!e.repeat) setChatOpen(true);
         return;
       }
 
-      if (practice && e.code === "KeyE") {
-        if (e.ctrlKey) return;
+      if (!practice && code === kb.command) {
         e.preventDefault();
-        if (!e.repeat) setInvOpen(true);
+        if (!e.repeat) {
+          setChatInput("/");
+          setChatOpen(true);
+        }
         return;
       }
 
-      if (practice && e.code.startsWith("Digit")) {
-        const idx = Number(e.code.replace("Digit", "")) - 1;
-        if (idx >= 0 && idx < 9) {
-          slotRef.current = idx;
-          setSlot(idx);
+      if (code === kb.inventory) {
+        if (e.ctrlKey) return;
+        e.preventDefault();
+        if (!e.repeat) setInvOpen((v) => !v);
+        return;
+      }
+
+      if (!e.ctrlKey && !e.repeat) {
+        const hotbarIdx = HOTBAR_ACTIONS.findIndex((a) => kb[a] === code);
+        if (hotbarIdx >= 0) {
+          selectHotbar(hotbarIdx);
+          return;
         }
       }
 
+      if (code === kb.pickBlock) {
+        e.preventDefault();
+        if (!e.repeat) gameActionsRef.current?.triggerPickBlock();
+        return;
+      }
+      if (code === kb.dropItem) {
+        e.preventDefault();
+        if (!e.repeat) gameActionsRef.current?.triggerDropItem();
+        return;
+      }
+      if (code === kb.attack) {
+        e.preventDefault();
+        if (!e.repeat) gameActionsRef.current?.startAttack();
+        return;
+      }
+      if (code === kb.use) {
+        e.preventDefault();
+        if (!e.repeat) gameActionsRef.current?.triggerUse();
+        return;
+      }
+
       const k = keysRef.current;
-      if (e.code === "KeyW") k.w = true;
-      if (e.code === "KeyA") k.a = true;
-      if (e.code === "KeyS") k.s = true;
-      if (e.code === "KeyD") k.d = true;
-      if (e.code === "Space") {
+      if (code === kb.moveForward) {
+        if (!e.repeat) {
+          const now = performance.now();
+          if (now - lastForwardPressRef.current <= DOUBLE_TAP_W_MS) {
+            sprintToggleRef.current = true;
+          }
+          lastForwardPressRef.current = now;
+        }
+        k.forward = true;
+      }
+      if (code === kb.moveLeft) k.left = true;
+      if (code === kb.moveBackward) k.backward = true;
+      if (code === kb.moveRight) k.right = true;
+      if (code === kb.zoom) k.zoom = true;
+      if (code === kb.jump) {
         e.preventDefault();
         if (!e.repeat) jumpUntil.current = performance.now() + JUMP_BUFFER_MS;
       }
-      if (e.code === "ShiftLeft" || e.code === "ShiftRight") k.shift = true;
-      if (e.code === "ControlLeft" || e.code === "ControlRight") k.ctrl = true;
+      if (code === kb.sneak || (kb.sneak === "ShiftLeft" && e.code === "ShiftRight")) {
+        if (!e.repeat && viewOptions.current.toggleSneakMode) {
+          sneakToggleRef.current = !sneakToggleRef.current;
+        }
+        k.sneak = true;
+      }
+      if (code === kb.sprint || (kb.sprint === "ControlLeft" && e.code === "ControlRight")) {
+        if (!e.repeat && viewOptions.current.toggleSprintMode) {
+          sprintToggleRef.current = !sprintToggleRef.current;
+        }
+        k.sprint = true;
+      }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      const kb = keybindingsRef.current;
+      const code = eventToBindCode({ code: e.code });
+      if (!code) return;
       const k = keysRef.current;
-      if (e.code === "KeyW") k.w = false;
-      if (e.code === "KeyA") k.a = false;
-      if (e.code === "KeyS") k.s = false;
-      if (e.code === "KeyD") k.d = false;
-      if (e.code === "ShiftLeft" || e.code === "ShiftRight") k.shift = false;
-      if (e.code === "ControlLeft" || e.code === "ControlRight") k.ctrl = false;
+      if (code === kb.moveForward) {
+        k.forward = false;
+        if (!viewOptions.current.toggleSprintMode) sprintToggleRef.current = false;
+      }
+      if (code === kb.moveLeft) k.left = false;
+      if (code === kb.moveBackward) k.backward = false;
+      if (code === kb.moveRight) k.right = false;
+      if (code === kb.zoom) k.zoom = false;
+      if (code === kb.sneak || (kb.sneak === "ShiftLeft" && e.code === "ShiftRight")) {
+        k.sneak = false;
+      }
+      if (code === kb.sprint || (kb.sprint === "ControlLeft" && e.code === "ControlRight")) {
+        k.sprint = false;
+      }
+      if (code === kb.attack) {
+        gameActionsRef.current?.endAttack();
+      }
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (!practice || inputBlocked || e.deltaY === 0) return;
+      if (inputBlocked || e.deltaY === 0) return;
       const dir = e.deltaY > 0 ? 1 : -1;
-      const next = (slotRef.current + dir + 9) % 9;
-      slotRef.current = next;
-      setSlot(next);
+      const request = requestedServerSlot.current;
+      const current = practice ? slotRef.current
+        : request && request.until > performance.now() ? request.slot
+          : statusFacet.get()?.inventory?.selected ?? 0;
+      selectHotbar((current + dir + 9) % 9);
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -891,7 +1852,7 @@ export function MinecraftGame({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("wheel", onWheel);
     };
-  }, [chatOpen, inputBlocked, invOpen, playing, practice, settingsOpen]);
+  }, [chatOpen, inputBlocked, invOpen, playing, practice, selectHotbar, settingsOpen, statusFacet]);
 
   const badgeState: "online" | "offline" | "error" = networkError
     ? "error"
@@ -905,29 +1866,48 @@ export function MinecraftGame({
       ? `Connected (${status.phase ?? "active"})`
       : "Offline / Standby";
 
+  const isWorldLoading =
+    playing &&
+    !practice &&
+    (!status?.connected || status.phase !== "Initialized" || !status.terrain?.layers?.[0]?.[0]?.length);
+
+  const visibleChatLog = chatOpen
+    ? chatLog.slice(-16)
+    : chatLog.filter((entry) => nowTick - entry.createdAt < 9000).slice(-6);
+
   return (
     <div className="ore-shell">
-      {/* Title Screen (Ore UI) */}
+      {/* Title Screen (Ore UI + 3D Bedrock Panorama) */}
       {!playing && (
-        <div
-          className="ore-modal-backdrop"
-          style={{
-            background:
-              "radial-gradient(circle at 50% 35%, #233022 0%, #101214 70%, #090a0c 100%)",
-          }}
-        >
-          <OrePanel style={{ width: "min(480px, 100%)", padding: 24 }}>
+        <div className="ore-title-backdrop">
+          <TitlePanorama />
+          <OrePanel className="ore-title-card">
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <h1 style={{ margin: 0, fontSize: 28, fontWeight: 900, letterSpacing: "0.04em" }}>
-                  MCBE-RS
-                </h1>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div>
+                  <h1 className="ore-title-logo">MINECRAFT</h1>
+                  <p className="ore-title-sub">Bedrock Edition — mcbe-rs Ore UI</p>
+                </div>
                 <OreBadge state={badgeState} label={client.mode.toUpperCase()} />
               </div>
 
-              <p style={{ margin: 0, color: "var(--ore-text-muted)", fontSize: 13 }}>
-                Ore UI + Rust Bedrock Client ({badgeLabel})
-              </p>
+              <div
+                style={{
+                  padding: "8px 12px",
+                  background: "rgba(15, 16, 18, 0.72)",
+                  border: "1px solid rgba(255,255,255,0.12)",
+                  fontSize: 12,
+                  color: "var(--ore-text-muted)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                <span>{badgeLabel}</span>
+                {status?.connected && status.loaded_sub_chunks !== undefined && (
+                  <span>Chunks: {status.loaded_sub_chunks}</span>
+                )}
+              </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <OreButton
@@ -940,15 +1920,12 @@ export function MinecraftGame({
                       setPlaying(true);
                       return;
                     }
-                    void sendCommand({ op: "connect" }).then((ok) => {
-                      if (ok) {
-                        setPractice(false);
-                        setPlaying(true);
-                      }
-                    });
+                    setPractice(false);
+                    setPlaying(true);
+                    void sendCommand({ op: "connect" });
                   }}
                 >
-                  {status?.connected ? "サーバーのワールドに参加" : "サーバーへ接続して参加"}
+                  {status?.connected ? "サーバーのワールドに参加 (Play)" : "サーバーへ接続してプレイ"}
                 </OreButton>
                 <OreButton
                   disabled={busy}
@@ -959,28 +1936,36 @@ export function MinecraftGame({
                     setPlaying(true);
                   }}
                 >
-                  ローカル練習ワールド
+                  ローカル練習ワールド (Creative)
                 </OreButton>
-                <OreButton
-                  size="md"
-                  disabled={busy || status?.connected}
-                  onClick={() => void sendCommand({ op: "connect" })}
-                >
-                  {status?.connected ? "サーバー接続済み" : "接続のみ"}
-                </OreButton>
-                {status?.connected && (
+                <div className="ore-grid-2">
                   <OreButton
-                    variant="danger"
                     size="md"
-                    disabled={busy}
-                    onClick={() => void sendCommand({ op: "disconnect" })}
+                    disabled={busy || status?.connected}
+                    onClick={() => void sendCommand({ op: "connect" })}
                   >
-                    サーバーから切断
+                    {status?.connected ? "接続済み" : "接続のみ"}
+                  </OreButton>
+                  {status?.connected ? (
+                    <OreButton
+                      variant="danger"
+                      size="md"
+                      disabled={busy}
+                      onClick={() => void sendCommand({ op: "disconnect" })}
+                    >
+                      サーバーから切断
+                    </OreButton>
+                  ) : (
+                    <OreButton size="md" onClick={() => setSettingsOpen(true)}>
+                      設定 (Settings)
+                    </OreButton>
+                  )}
+                </div>
+                {status?.connected && (
+                  <OreButton size="md" onClick={() => setSettingsOpen(true)}>
+                    設定・接続先 (Settings)
                   </OreButton>
                 )}
-                <OreButton size="md" onClick={() => setSettingsOpen(true)}>
-                  設定・接続先 (Settings)
-                </OreButton>
               </div>
             </div>
           </OrePanel>
@@ -990,57 +1975,185 @@ export function MinecraftGame({
       {/* 3D Viewport */}
       {playing && <div ref={viewportRef} className="ore-viewport" tabIndex={0} />}
 
+      {/* Environmental & Damage Vignettes */}
+      {playing && submerged === "water" && <div className="ore-vignette ore-vignette--water" />}
+      {playing && submerged === "lava" && <div className="ore-vignette ore-vignette--lava" />}
+      {playing && damageFlash && <div className="ore-vignette ore-vignette--damage" />}
+
+      {/* World Loading Overlay */}
+      {isWorldLoading && (
+        <div className="ore-loading-screen">
+          <OrePanel style={{ width: "min(420px, 100%)", padding: 22, display: "flex", flexDirection: "column", gap: 14 }}>
+            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
+              {status?.connected ? "ワールドを読み込んでいます..." : "サーバーへ接続中..."}
+            </h2>
+            <div style={{ fontSize: 13, color: "var(--ore-text-muted)" }}>
+              フェーズ: {status?.phase ?? "Connecting"} / サブチャンク: {status?.loaded_sub_chunks ?? 0}
+            </div>
+            <div className="ore-loading-bar">
+              <div
+                className="ore-loading-bar__fill"
+                style={{
+                  width: !status?.connected
+                    ? "20%"
+                    : status.phase === "ResourcePacks"
+                      ? "40%"
+                      : status.phase === "LoadingWorld"
+                        ? "70%"
+                        : "92%",
+                }}
+              />
+            </div>
+            {networkError && (
+              <div style={{ fontSize: 12, color: "#fca5a5" }}>{networkError}</div>
+            )}
+            <OreButton
+              size="sm"
+              onClick={() => {
+                setPlaying(false);
+                setPauseOpen(false);
+              }}
+            >
+              タイトルへ戻る
+            </OreButton>
+          </OrePanel>
+        </div>
+      )}
+
+      {/* Death Screen ("You Died!") */}
+      {playing && !practice && status?.respawning && (
+        <div className="ore-death-screen">
+          <h2 className="ore-death-title">あなたは死にました！</h2>
+          <p style={{ margin: 0, color: "#fecaca", fontSize: 14 }}>
+            サーバーからのリスポーン応答を待機しています...
+          </p>
+          <OreButton
+            onClick={() => {
+              setPlaying(false);
+              setPauseOpen(false);
+            }}
+          >
+            タイトル画面へ戻る
+          </OreButton>
+        </div>
+      )}
+
       {/* In-Game Ore UI HUD */}
-      {playing && (
+      {playing && !hudHidden && (
         <>
           <div className="ore-hud-top">
             <div className="ore-telemetry">
-              <OreBadge state={practice ? "offline" : badgeState} label={practice ? "ローカル練習" : badgeLabel} />
-              <div>
-                XYZ: {coords.x.toFixed(1)} / {coords.y.toFixed(1)} / {coords.z.toFixed(1)}
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <OreBadge state={practice ? "offline" : badgeState} label={practice ? "ローカル練習" : badgeLabel} />
+                {!practice && aiSyncing && <OreBadge state="online" label="AI / API 同期中" />}
               </div>
-              {!practice && status?.loaded_sub_chunks !== undefined && (
-                <div>SubChunks: {status.loaded_sub_chunks}</div>
-              )}
-              {practice ? (
-                <div>左クリック：殴る・長押しで掘る / 右クリック：設置</div>
-              ) : (
+              {showCoords && (
                 <div>
-                  {status?.drive_unavailable === "numeric_block_ids" && "このサーバーの数値ブロック ID では移動未対応 / "}
-                  {status?.drive_unavailable === "game_mode" && "このゲームモードでは移動未対応 / "}
-                  {status?.connected && (!status.terrain || status.drive_unavailable === "initializing") && "サーバー地形を受信中 / "}
-                  {status?.can_mine ? "左クリック：攻撃・長押しで素手採掘" : "左クリック：攻撃"}
-                  {" / 設置は未対応"}
+                  位置: {coords.x.toFixed(1)}, {coords.y.toFixed(1)}, {coords.z.toFixed(1)} ({coords.facing})
                 </div>
+              )}
+              {showCoords && coords.target && (
+                <div>ターゲット: {coords.target}</div>
+              )}
+              {!practice && status?.loaded_sub_chunks !== undefined && (
+                <div>SubChunks: {status.loaded_sub_chunks} / Entities: {status.actors?.length ?? 0}</div>
+              )}
+              {!debugHudOpen && (
+                practice ? (
+                  <div>WASD移動 / Shiftしゃがみ / Ctrlダッシュ / E:ブロック / F3:デバッグ / F5:視点 / F1:HUD非表示</div>
+                ) : (
+                  <div>
+                    {status?.drive_unavailable === "numeric_block_ids" && "数値ブロックIDのため移動制限 / "}
+                    {status?.drive_unavailable === "game_mode" && "このゲームモードでは移動未対応 / "}
+                    {status?.can_mine ? "左:攻撃・採掘 / 右:設置・使用 / E:インベントリ / F3:デバッグ / F5:視点" : "左:攻撃 / T:チャット / E:インベントリ / F3:デバッグ"}
+                  </div>
+                )
               )}
             </div>
 
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <OreButton
+                size="sm"
+                variant={debugHudOpen ? "primary" : "secondary"}
+                onClick={() => setDebugHudOpen((v) => !v)}
+              >
+                F3
+              </OreButton>
+              <OreButton
+                size="sm"
+                onClick={() =>
+                  setCameraMode((m) =>
+                    m === "first" ? "third_back" : m === "third_back" ? "third_front" : "first",
+                  )
+                }
+              >
+                {cameraMode === "first" ? "1人称" : cameraMode === "third_back" ? "3人称後" : "3人称前"}
+              </OreButton>
               {!practice && (
                 <OreButton size="sm" onClick={() => setChatOpen((v) => !v)}>
-                  Chat (T)
+                  Chat
                 </OreButton>
               )}
-              {practice && (
-                <OreButton size="sm" onClick={() => setInvOpen((v) => !v)}>
-                  Inv (E)
-                </OreButton>
-              )}
+              <OreButton size="sm" onClick={() => setInvOpen((v) => !v)}>
+                Inv
+              </OreButton>
               <OreButton size="sm" onClick={() => setPauseOpen(true)}>
-                Menu (Esc)
+                Menu
               </OreButton>
             </div>
           </div>
 
+          {debugHudOpen && (
+            <BedrockDebugHud
+              player={debugTelemetry.player}
+              status={status}
+              target={debugTelemetry.target}
+              bindings={keybindings}
+              aiSyncing={aiSyncing}
+            />
+          )}
+
           <canvas ref={paperDollCanvasRef} className="ore-paperdoll" width={96} height={128} />
-          <div className="ore-crosshair" />
+          {cameraMode !== "third_front" && <div className="ore-crosshair" />}
+
+          <TouchControls
+            visible={touchActive && !inputBlocked}
+            scale={touchScale}
+            lookSensitivity={sensitivity}
+            sneaking={touchSneaking}
+            sprinting={touchSprinting}
+            canMine={Boolean(practice || status?.can_mine)}
+            onMoveChange={(forward, strafe) => {
+              touchMoveRef.current = { forward, strafe };
+            }}
+            onJumpChange={(held) => {
+              touchJumpHeldRef.current = held;
+              if (held) jumpUntil.current = performance.now() + JUMP_BUFFER_MS;
+            }}
+            onSneakToggle={() => {
+              touchSneakRef.current = !touchSneakRef.current;
+              setTouchSneaking(touchSneakRef.current);
+            }}
+            onSprintToggle={() => {
+              touchSprintRef.current = !touchSprintRef.current;
+              setTouchSprinting(touchSprintRef.current);
+            }}
+            onLookDelta={(dx, dy) => gameActionsRef.current?.applyLookDelta(dx, dy)}
+            onAttackStart={() => gameActionsRef.current?.startAttack()}
+            onAttackEnd={() => gameActionsRef.current?.endAttack()}
+            onUse={() => gameActionsRef.current?.triggerUse()}
+            onPickBlock={() => gameActionsRef.current?.triggerPickBlock()}
+            onDropItem={() => gameActionsRef.current?.triggerDropItem()}
+          />
+
+          {actionBar && <div className="ore-actionbar">{actionBar}</div>}
 
           {/* Chat Log & Input */}
-          {!practice && (chatLog.length > 0 || chatOpen) && (
+          {!practice && (visibleChatLog.length > 0 || chatOpen) && (
             <div className="ore-chat-panel">
-              {chatLog.length > 0 && (
+              {visibleChatLog.length > 0 && (
                 <div className="ore-chat-log">
-                  {chatLog.slice(-8).map((entry) => (
+                  {visibleChatLog.map((entry) => (
                     <div key={entry.id}>
                       <span style={{ color: "var(--ore-text-muted)", marginRight: 6 }}>
                         [{entry.time}]
@@ -1083,35 +2196,50 @@ export function MinecraftGame({
             </div>
           )}
 
-          {/* Bottom XP Bar & Hotbar */}
-          {practice && <div className="ore-hud-bottom">
-            <div className="ore-xp-bar">
-              <div className="ore-xp-bar__fill" style={{ width: "25%" }} />
+          {!practice && status?.connected && (
+            <div className="ore-hud-bottom ore-hud-bottom--server">
+              {heldLabel && <div className="ore-held-label">{heldLabel}</div>}
+              <SurvivalHud vitals={status.vitals} submergedAir={submerged === "water" ? practiceAir : null} />
+              {status.inventory && (
+                <ServerHotbar inventory={status.inventory} onSelect={selectHotbar} disabled={!!status.respawning} />
+              )}
             </div>
-            <div className="ore-hotbar">
-              {hotbarBlocks.map((blockId, idx) => {
-                const block = BLOCKS[blockId];
-                const name = block?.name ?? `Block ${blockId}`;
-                return (
-                  <button
-                    key={`${blockId}-${idx}`}
-                    type="button"
-                    className="ore-hotbar-slot"
-                    data-selected={slot === idx}
-                    aria-pressed={slot === idx}
-                    aria-label={`${idx + 1}: ${name}`}
-                    onClick={() => {
-                      slotRef.current = idx;
-                      setSlot(idx);
-                    }}
-                    title={name}
-                  >
-                    {block?.name?.slice(0, 5) ?? blockId}
-                  </button>
-                );
-              })}
+          )}
+
+          {/* Local creative hotbar */}
+          {practice && (
+            <div className="ore-hud-bottom">
+              {heldLabel && <div className="ore-held-label">{heldLabel}</div>}
+              <SurvivalHud vitals={null} submergedAir={submerged === "water" ? practiceAir : null} />
+              <div className="ore-hotbar">
+                {hotbarBlocks.map((blockId, idx) => {
+                  const block = BLOCKS[blockId];
+                  const name = block?.nameJa ?? block?.name ?? `Block ${blockId}`;
+                  return (
+                    <button
+                      key={`${blockId}-${idx}`}
+                      type="button"
+                      className="ore-hotbar-slot"
+                      data-selected={slot === idx}
+                      aria-pressed={slot === idx}
+                      aria-label={`${idx + 1}: ${name}`}
+                      onClick={() => selectHotbar(idx)}
+                      title={name}
+                    >
+                      {block ? (
+                        <img
+                          alt=""
+                          width={24}
+                          height={24}
+                          src={`/mc-textures/blocks/${block.textures[1].split("/").map(encodeURIComponent).join("/")}.png`}
+                        />
+                      ) : blockId}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>}
+          )}
         </>
       )}
 
@@ -1137,6 +2265,9 @@ export function MinecraftGame({
             </OreButton>
           </div>
         )}
+        <OreButton onClick={() => { setPauseOpen(false); setInvOpen(true); }}>
+          インベントリ (E)
+        </OreButton>
         <OreButton onClick={() => { setPauseOpen(false); setSettingsOpen(true); }}>
           設定 (Settings)
         </OreButton>
@@ -1153,29 +2284,58 @@ export function MinecraftGame({
         </OreButton>
       </OreDialog>
 
-      {/* Inventory Dialog */}
-      <OreDialog open={invOpen} title="ブロックインベントリ" onClose={() => setInvOpen(false)}>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 6 }}>
-          {INVENTORY_BLOCKS.map((id) => {
-            const block = BLOCKS[id];
-            return (
-              <OreButton
-                key={id}
-                size="sm"
-                onClick={() => {
-                  const next = [...hotbarRef.current];
-                  next[slotRef.current] = id;
-                  hotbarRef.current = next;
-                  setHotbarBlocks(next);
-                  setInvOpen(false);
-                }}
-              >
-                {block?.name?.slice(0, 6) ?? id}
-              </OreButton>
-            );
-          })}
-        </div>
-      </OreDialog>
+      {/* Online 36-slot Inventory Dialog */}
+      {!practice && (
+        <OnlineInventoryDialog
+          open={invOpen}
+          inventory={status?.inventory}
+          vitals={status?.vitals}
+          disabled={Boolean(status?.respawning)}
+          onClose={() => setInvOpen(false)}
+          onSelectHotbar={selectHotbar}
+          onResync={async () => {
+            await sendCommand({ op: "resync_inventory" });
+          }}
+          onMoveSlot={async (from, to) => {
+            await sendCommand({ op: "move_inventory", from, to });
+          }}
+        />
+      )}
+
+      {/* Creative Block Inventory Dialog (Practice Mode) */}
+      {practice && (
+        <OreDialog open={invOpen} title="ブロックインベントリ" onClose={() => setInvOpen(false)}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 6 }}>
+            {INVENTORY_BLOCKS.map((id) => {
+              const block = BLOCKS[id];
+              return (
+                <OreButton
+                  key={id}
+                  size="sm"
+                  title={block?.nameJa ?? block?.name}
+                  onClick={() => {
+                    const next = [...hotbarRef.current];
+                    next[slotRef.current] = id;
+                    hotbarRef.current = next;
+                    setHotbarBlocks(next);
+                    setInvOpen(false);
+                  }}
+                >
+                  {block ? (
+                    <img
+                      alt={block.nameJa}
+                      width={20}
+                      height={20}
+                      style={{ imageRendering: "pixelated" }}
+                      src={`/mc-textures/blocks/${block.textures[1].split("/").map(encodeURIComponent).join("/")}.png`}
+                    />
+                  ) : id}
+                </OreButton>
+              );
+            })}
+          </div>
+        </OreDialog>
+      )}
 
       {/* Settings & Connection Dialog */}
       <OreDialog open={settingsOpen} title="設定・接続構成" onClose={() => setSettingsOpen(false)}>
@@ -1190,6 +2350,93 @@ export function MinecraftGame({
           />
         )}
 
+        <OreToggle
+          checked={showCoords}
+          onChange={setShowCoords}
+          label="座標と方角を表示 (Coordinates)"
+        />
+
+        <OreToggle
+          checked={debugHudOpen}
+          onChange={setDebugHudOpen}
+          label="Bedrock F3 デバッグ情報表示 (Debug HUD)"
+        />
+
+        <OreToggle
+          checked={toggleSneakMode}
+          onChange={setToggleSneakMode}
+          label="しゃがみ切替モード (Toggle Sneak)"
+        />
+
+        <OreToggle
+          checked={toggleSprintMode}
+          onChange={setToggleSprintMode}
+          label="ダッシュ切替モード (Toggle Sprint)"
+        />
+
+        <OrePanel style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <strong style={{ fontSize: 13 }}>タッチ UI / 操作モード (Touch Controls)</strong>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+            <OreButton
+              size="sm"
+              variant={touchMode === "auto" ? "primary" : "secondary"}
+              onClick={() => setTouchMode("auto")}
+            >
+              自動 (Auto)
+            </OreButton>
+            <OreButton
+              size="sm"
+              variant={touchMode === "on" ? "primary" : "secondary"}
+              onClick={() => setTouchMode("on")}
+            >
+              常に表示
+            </OreButton>
+            <OreButton
+              size="sm"
+              variant={touchMode === "off" ? "primary" : "secondary"}
+              onClick={() => setTouchMode("off")}
+            >
+              非表示 (PC)
+            </OreButton>
+          </div>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+            <span>タッチ UI サイズ: {Math.round(touchScale * 100)}%</span>
+            <input
+              type="range"
+              min={0.75}
+              max={1.4}
+              step={0.05}
+              value={touchScale}
+              onChange={(e) => setTouchScale(Number(e.target.value))}
+            />
+          </label>
+        </OrePanel>
+
+        <OreToggle
+          checked={soundEnabled}
+          onChange={(enabled) => {
+            setSoundEnabled(enabled);
+            sound.setEnabled(enabled);
+          }}
+          label="効果音 (Sound Effects)"
+        />
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+          <span>音量 (Volume): {Math.round(soundVolume * 100)}%</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={soundVolume}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setSoundVolume(v);
+              sound.setVolume(v);
+            }}
+          />
+        </label>
+
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
           <span>FOV: {fov}</span>
           <input
@@ -1202,7 +2449,7 @@ export function MinecraftGame({
         </label>
 
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-          <span>マウス感度: {sensitivity.toFixed(1)}x</span>
+          <span>マウス / タッチ視点感度: {sensitivity.toFixed(1)}x</span>
           <input
             type="range"
             min={0.3}
@@ -1212,6 +2459,8 @@ export function MinecraftGame({
             onChange={(e) => setSensitivity(Number(e.target.value))}
           />
         </label>
+
+        <KeybindsSettings bindings={keybindings} onChange={setKeybindings} />
 
         {onApplyConnectionSettings && (
           <OrePanel style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>

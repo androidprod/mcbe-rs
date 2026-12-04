@@ -1,7 +1,10 @@
 //! Bounded decoder for the network (not disk/NBT) sub-chunk block storages.
 
 use anyhow::{Result, bail, ensure};
-use std::collections::HashMap;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::physics::{BlockCollision, CollisionWorld};
 
@@ -94,6 +97,14 @@ pub fn is_chunk_in_4x4(chunk_x: i32, chunk_z: i32, player_x: f32, player_z: f32)
     chunk_range_4(player_x).contains(&chunk_x) && chunk_range_4(player_z).contains(&chunk_z)
 }
 
+/// Decoded Bedrock block entity (chest, furnace, sign, spawner, hopper, etc.).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BlockEntityRecord {
+    pub position: [i32; 3],
+    pub id: Option<String>,
+    pub tags: Value,
+}
+
 /// Successfully decoded sub-chunks for one dimension. IDs are deliberately
 /// not interpreted as collision until a matching server registry is known.
 #[derive(Debug, Default)]
@@ -101,9 +112,159 @@ pub struct BlockWorld {
     dimension: Option<i32>,
     hashed_ids: bool,
     chunks: HashMap<(i32, i32, i32), SubChunk>,
+    block_entities: BTreeMap<[i32; 3], BlockEntityRecord>,
+    biome_columns: HashMap<(i32, i32), BiomeColumn>,
+    biome_names: BTreeMap<u32, String>,
+    dimensions: BTreeMap<i32, (String, i32, i32)>,
+}
+
+#[derive(Debug)]
+struct BiomeColumn {
+    bottom: i32,
+    sections: Vec<Arc<BlockStorage>>,
 }
 
 impl BlockWorld {
+    /// Describe the decoded sub-chunks retained for one column, or for the entire cache.
+    pub fn chunk_info(&self, column: Option<[i32; 2]>) -> Value {
+        let mut sections: Vec<_> = self.chunks.iter()
+            .filter(|((x, _, z), _)| column.is_none_or(|[cx, cz]| *x == cx && *z == cz))
+            .collect();
+        sections.sort_unstable_by_key(|(position, _)| **position);
+        let sub_chunks: Vec<_> = sections.into_iter().map(|(&(x, y, z), section)| json!({
+            "position": [x, y, z],
+            "layer_palette_sizes": section.layers.iter().map(|layer| layer.palette().len()).collect::<Vec<_>>(),
+        })).collect();
+        json!({
+            "dimension": self.dimension,
+            "column": column,
+            "loaded": !sub_chunks.is_empty(),
+            "sub_chunks": sub_chunks,
+        })
+    }
+
+    pub(crate) fn observe_biome_definitions(&mut self, packet: &bedrock::protocol::v800::packets::BiomeDefinitionListPacket<crate::Protocol>) {
+        self.biome_names = packet.biomes.iter().take(4096).filter_map(|entry| {
+            let name = packet.strings.get(usize::from(entry.name_index))?;
+            Some((u32::from(entry.definition.id), name.clone()))
+        }).collect();
+    }
+
+    pub(crate) fn observe_dimensions(&mut self, packet: &bedrock::protocol::v662::packets::DimensionDataPacket<crate::Protocol>) {
+        self.dimensions = packet.dimension_definition_group.definitions.iter().take(64).filter_map(|entry| {
+            let dim = &entry.dimension_definition;
+            if dim.minimum_y % 16 != 0 || dim.height_range <= 0
+                || dim.height_range % 16 != 0 || dim.height_range > 1024
+            {
+                return None;
+            }
+            let max = dim.minimum_y.checked_add(dim.height_range)?;
+            Some((dim.dimension_type, (entry.name.clone(), dim.minimum_y, max)))
+        }).collect();
+    }
+
+    pub(crate) fn dimension_bounds(&self, id: i32) -> Option<(&str, i32, i32)> {
+        self.dimensions.get(&id).map(|(name, min, max)| (name.as_str(), *min, *max)).or(match id {
+            0 => Some(("overworld", -64, 320)),
+            1 => Some(("nether", 0, 128)),
+            2 => Some(("the_end", 0, 256)),
+            _ => None,
+        })
+    }
+
+    /// Report a biome only if the server's corresponding palette is available.
+    pub fn biome_info(&self, [x, y, z]: [i32; 3]) -> Value {
+        let id = self.biome_columns.get(&(x.div_euclid(16), z.div_euclid(16))).and_then(|column| {
+            let section = usize::try_from(y.div_euclid(16) - column.bottom).ok()?;
+            column.sections.get(section)?.runtime_id(
+                x.rem_euclid(16) as u8, y.rem_euclid(16) as u8, z.rem_euclid(16) as u8,
+            )
+        });
+        json!({
+            "position": [x, y, z],
+            "known": id.is_some(),
+            "id": id,
+            "name": id.and_then(|id| self.biome_names.get(&id)),
+        })
+    }
+
+    pub(crate) fn observe_chunk_biomes(&mut self, packet: &bedrock::protocol::v2225::packets::LevelChunkPacket<crate::Protocol>) {
+        if packet.cache_enabled {
+            return;
+        }
+        let Some((_, min, max)) = self.dimension_bounds(packet.dimension_id) else { return; };
+        let bottom = min.div_euclid(16);
+        let count = (max - min).div_euclid(16) as u32;
+        if packet.sub_chunk_count > count {
+            return;
+        }
+        let mut data = packet.serialized_chunk_data.as_slice();
+        for _ in 0..packet.sub_chunk_count {
+            let Ok((_, rest)) = decode_block_prefix(data) else { return; };
+            data = rest;
+        }
+        let Ok(sections) = decode_biome_sections(data, count) else { return; };
+        if self.dimension != Some(packet.dimension_id) {
+            self.reset_chunks();
+            self.dimension = Some(packet.dimension_id);
+        }
+        self.biome_columns.insert(
+            (packet.chunk_position.x, packet.chunk_position.z),
+            BiomeColumn { bottom, sections },
+        );
+    }
+
+    /// Apply block-update and block-actor-data packets to retained terrain and block entities.
+    pub(crate) fn observe_block_update(&mut self, packet: &crate::Protocol) {
+        match packet {
+            crate::Protocol::UpdateBlockPacket(update) => {
+                let p = &update.block_position;
+                self.update(p.x, p.y, p.z, update.layer, update.block_runtime_id);
+                if update.layer == 0 && update.block_runtime_id == hash_empty_state("minecraft:air") {
+                    self.block_entities.remove(&[p.x, p.y, p.z]);
+                }
+            }
+            crate::Protocol::UpdateBlockSyncedPacket(update) => {
+                let p = &update.block_position;
+                // The upstream protocol field is named `later`, but represents layer.
+                self.update(p.x, p.y, p.z, update.later, update.block_runtime_id);
+                if update.later == 0 && update.block_runtime_id == hash_empty_state("minecraft:air") {
+                    self.block_entities.remove(&[p.x, p.y, p.z]);
+                }
+            }
+            crate::Protocol::BlockActorDataPacket(pkt) => {
+                let pos = [pkt.block_position.x, pkt.block_position.y, pkt.block_position.z];
+                let mut tags = Map::new();
+                for (key, value) in &pkt.actor_data_tags {
+                    tags.insert(key.clone(), Value::String(format!("{value:?}")));
+                }
+                let id = tags
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(|raw| raw.strip_prefix("String(\"").and_then(|s| s.strip_suffix("\")")).unwrap_or(raw).to_owned());
+                self.block_entities.insert(
+                    pos,
+                    BlockEntityRecord {
+                        position: pos,
+                        id,
+                        tags: Value::Object(tags),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub fn insert_block_entities_from_trailer(&mut self, trailer: &[u8]) {
+        for record in decode_block_entities_trailer(trailer) {
+            self.block_entities.insert(record.position, record);
+        }
+    }
+
+    pub fn block_entities(&self) -> impl Iterator<Item = &BlockEntityRecord> {
+        self.block_entities.values()
+    }
+
     /// Retain only the 4x4 chunks (16 chunk columns) around the player's position,
     /// unloading any chunks outside this range.
     pub fn retain_4x4(&mut self, player_x: f32, player_y: f32, player_z: f32) {
@@ -113,6 +274,12 @@ impl BlockWorld {
         self.chunks.retain(|&(x, y, z), _| {
             x_range.contains(&x) && z_range.contains(&z) && y.abs_diff(cy) <= 3
         });
+        self.biome_columns.retain(|&(x, z), _| x_range.contains(&x) && z_range.contains(&z));
+        self.block_entities.retain(|&[bx, by, bz], _| {
+            x_range.contains(&bx.div_euclid(16))
+                && z_range.contains(&bz.div_euclid(16))
+                && by.div_euclid(16).abs_diff(cy) <= 3
+        });
     }
 
     /// Whether retained runtime IDs identify hashed Bedrock block states.
@@ -121,14 +288,17 @@ impl BlockWorld {
     }
 
     pub fn clear(&mut self) {
-        self.chunks.clear();
-        self.dimension = None;
+        self.reset_chunks();
+        self.biome_names.clear();
+        self.dimensions.clear();
         self.hashed_ids = false;
     }
 
     /// Discard old terrain while retaining the block ID scheme of this world.
     pub fn reset_chunks(&mut self) {
         self.chunks.clear();
+        self.biome_columns.clear();
+        self.block_entities.clear();
         self.dimension = None;
     }
 
@@ -201,6 +371,8 @@ impl BlockWorld {
             self.chunks.remove(&key);
             return;
         };
+        let offset = ((x.rem_euclid(16) * 16 + z.rem_euclid(16)) * 16 + y.rem_euclid(16))
+            as usize;
         let index = match storage.palette.iter().position(|&value| value == id) {
             Some(i) => i,
             None if storage.palette.len() < BLOCKS => {
@@ -208,12 +380,24 @@ impl BlockWorld {
                 storage.palette.len() - 1
             }
             None => {
-                self.chunks.remove(&key);
-                return;
+                // Reuse an entry no longer referenced after replacing this cell.
+                // Repeated updates can fill the palette even in an otherwise
+                // uniform sub-chunk.
+                let mut used = [false; BLOCKS];
+                for (cell, &index) in storage.indices.iter().enumerate() {
+                    if cell != offset {
+                        used[usize::from(index)] = true;
+                    }
+                }
+                let Some(index) = used.iter().position(|&is_used| !is_used) else {
+                    self.chunks.remove(&key);
+                    return;
+                };
+                storage.palette[index] = id;
+                index
             }
         };
-        let offset = (x.rem_euclid(16) * 16 + z.rem_euclid(16)) * 16 + y.rem_euclid(16);
-        storage.indices[offset as usize] = index as u16;
+        storage.indices[offset] = index as u16;
     }
 
     pub fn len(&self) -> usize {
@@ -330,6 +514,25 @@ impl BlockWorld {
         } else {
             BlockCollision::Air
         }
+    }
+
+    pub(crate) fn water_only(&self, x: i32, y: i32, z: i32) -> bool {
+        if !self.hashed_ids {
+            return false;
+        }
+        let Some(ids) = self.runtime_ids(x, y, z) else { return false; };
+        let mut water = false;
+        for id in ids {
+            if id == hash_empty_state("minecraft:air") {
+                continue;
+            }
+            match crate::registry::state(id).map(|state| state.name.as_str()) {
+                Some("minecraft:water" | "minecraft:flowing_water") => water = true,
+                Some("minecraft:air") => {}
+                _ => return false,
+            }
+        }
+        water
     }
 }
 
@@ -462,6 +665,22 @@ pub(crate) fn decode_block_prefix(data: &[u8]) -> Result<(SubChunk, &[u8])> {
 
 struct Input<'a>(&'a [u8]);
 
+fn decode_biome_sections(data: &[u8], count: u32) -> Result<Vec<Arc<BlockStorage>>> {
+    // Like block palettes, except a 0x7f size points at the previous section.
+    let mut input = Input(data);
+    let mut sections: Vec<Arc<BlockStorage>> = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if input.0.first().is_some_and(|header| header >> 1 == 0x7f) {
+            input.byte()?;
+            let previous = sections.last().ok_or_else(|| anyhow::anyhow!("first biome palette references its predecessor"))?;
+            sections.push(Arc::clone(previous));
+        } else {
+            sections.push(Arc::new(input.storage()?));
+        }
+    }
+    Ok(sections)
+}
+
 impl Input<'_> {
     fn take(&mut self, count: usize) -> Result<&[u8]> {
         ensure!(self.0.len() >= count, "truncated sub-chunk payload");
@@ -533,10 +752,207 @@ impl Input<'_> {
         );
         Ok(BlockStorage { palette, indices })
     }
+
+    fn var_u32(&mut self) -> Result<u32> {
+        let mut value = 0u32;
+        for shift in (0..=28).step_by(7) {
+            let byte = self.byte()?;
+            if shift == 28 && byte & 0xf0 != 0 {
+                bail!("varu32 exceeds 32 bits");
+            }
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        bail!("varu32 exceeds five bytes")
+    }
+
+    fn var_i64(&mut self) -> Result<i64> {
+        let mut value = 0u64;
+        for shift in (0..=63).step_by(7) {
+            let byte = self.byte()?;
+            if shift == 63 && byte > 1 {
+                bail!("varint64 exceeds 64 bits");
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(((value >> 1) as i64) ^ (-((value & 1) as i64)));
+            }
+        }
+        bail!("varint64 exceeds ten bytes")
+    }
+
+    fn nbt_string(&mut self, network: bool) -> Result<String> {
+        let len = if network {
+            self.var_u32()? as usize
+        } else {
+            usize::from(u16::from_le_bytes(self.take(2)?.try_into()?))
+        };
+        ensure!(len <= 16384, "nbt string too long");
+        let bytes = self.take(len)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn nbt_i32(&mut self, network: bool) -> Result<i32> {
+        if network { self.var_i32() } else { Ok(i32::from_le_bytes(self.take(4)?.try_into()?)) }
+    }
+
+    fn nbt_i64(&mut self, network: bool) -> Result<i64> {
+        if network { self.var_i64() } else { Ok(i64::from_le_bytes(self.take(8)?.try_into()?)) }
+    }
+
+    fn nbt_payload(&mut self, tag: u8, depth: u8, network: bool) -> Result<Value> {
+        ensure!(depth <= 16, "nbt depth limit exceeded");
+        Ok(match tag {
+            1 => json!(self.byte()? as i8),
+            2 => json!(i16::from_le_bytes(self.take(2)?.try_into()?)),
+            3 => json!(self.nbt_i32(network)?),
+            4 => json!(self.nbt_i64(network)?),
+            5 => json!(f32::from_le_bytes(self.take(4)?.try_into()?)),
+            6 => json!(f64::from_le_bytes(self.take(8)?.try_into()?)),
+            7 => {
+                let len = self.nbt_i32(network)?;
+                ensure!((0..=65536).contains(&len), "invalid byte array len");
+                let bytes = self.take(len as usize)?;
+                Value::Array(bytes.iter().map(|&b| json!(b as i8)).collect())
+            }
+            8 => Value::String(self.nbt_string(network)?),
+            9 => {
+                let elem_tag = self.byte()?;
+                let len = self.nbt_i32(network)?;
+                ensure!((0..=4096).contains(&len), "invalid nbt list len");
+                let mut list = Vec::with_capacity(len as usize);
+                for _ in 0..len {
+                    if elem_tag == 0 {
+                        list.push(Value::Null);
+                    } else {
+                        list.push(self.nbt_payload(elem_tag, depth + 1, network)?);
+                    }
+                }
+                Value::Array(list)
+            }
+            10 => {
+                let mut map = Map::new();
+                loop {
+                    let next_tag = self.byte()?;
+                    if next_tag == 0 {
+                        break;
+                    }
+                    let key = self.nbt_string(network)?;
+                    let val = self.nbt_payload(next_tag, depth + 1, network)?;
+                    map.insert(key, val);
+                }
+                Value::Object(map)
+            }
+            11 => {
+                let len = self.nbt_i32(network)?;
+                ensure!((0..=4096).contains(&len), "invalid nbt int array len");
+                let mut vals = Vec::with_capacity(len as usize);
+                for _ in 0..len {
+                    vals.push(json!(self.nbt_i32(network)?));
+                }
+                Value::Array(vals)
+            }
+            12 => {
+                let len = self.nbt_i32(network)?;
+                ensure!((0..=4096).contains(&len), "invalid nbt long array len");
+                let mut vals = Vec::with_capacity(len as usize);
+                for _ in 0..len {
+                    vals.push(json!(self.nbt_i64(network)?));
+                }
+                Value::Array(vals)
+            }
+            other => bail!("unknown nbt tag {other}"),
+        })
+    }
+}
+
+/// Decode the little-endian compound at the start of a versioned item user-data buffer.
+pub(crate) fn decode_item_nbt(user_data: &[u8]) -> Result<Option<Value>> {
+    if user_data.is_empty() || user_data.starts_with(&[0, 0]) {
+        return Ok(None);
+    }
+    let bytes = user_data.strip_prefix(&[0xff, 0xff, 1, 10])
+        .ok_or_else(|| anyhow::anyhow!("unsupported item NBT header"))?;
+    let mut input = Input(bytes);
+    input.nbt_string(false)?;
+    Ok(Some(input.nbt_payload(10, 0, false)?))
+}
+
+/// Decode consecutive network varint LE NBT root compounds trailing a sub-chunk block payload.
+pub fn decode_block_entities_trailer(trailer: &[u8]) -> Vec<BlockEntityRecord> {
+    let mut input = Input(trailer);
+    let mut out = Vec::new();
+    while !input.0.is_empty() && out.len() < 256 {
+        let Ok(tag) = input.byte() else { break };
+        if tag != 10 {
+            break;
+        }
+        let Ok(_root_name) = input.nbt_string(true) else { break };
+        let Ok(Value::Object(map)) = input.nbt_payload(10, 0, true) else { break };
+        let (Some(x), Some(y), Some(z)) = (
+            map.get("x").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            map.get("y").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            map.get("z").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        let id = map.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+        out.push(BlockEntityRecord {
+            position: [x, y, z],
+            id,
+            tags: Value::Object(map),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synced_block_packet_updates_retained_layer_without_creating_missing_chunks() {
+        use bedrock::protocol::v662::{enums::ActorBlockSyncMessageID, packets::UpdateBlockSyncedPacket};
+        use bedrock::protocol::v944::types::NetworkBlockPosition;
+
+        let mut world = BlockWorld::default();
+        world.start_game(true);
+        world.insert(0, -1, 4, 0, SubChunk::all_air()).unwrap();
+        let packet = |x, layer, id| crate::Protocol::UpdateBlockSyncedPacket(Box::new(
+            UpdateBlockSyncedPacket {
+                block_position: NetworkBlockPosition { x, y: 64, z: 0 },
+                block_runtime_id: id,
+                flags: 0,
+                later: layer,
+                unique_actor_id: 7,
+                actor_sync_message: ActorBlockSyncMessageID::Create,
+            }
+        ));
+        let stone = hash_empty_state("minecraft:stone");
+        world.observe_block_update(&packet(-1, 0, stone));
+        world.observe_block_update(&packet(-1, 1, 12345));
+        world.observe_block_update(&packet(32, 0, stone));
+        assert_eq!(world.runtime_ids(-1, 64, 0), Some(vec![stone, 12345]));
+        assert_eq!(world.runtime_ids(-2, 64, 0), Some(vec![hash_empty_state("minecraft:air"), hash_empty_state("minecraft:air")]));
+        assert_eq!(world.runtime_ids(32, 64, 0), None);
+    }
+
+    #[test]
+    fn full_palette_reuses_unreferenced_entries_without_losing_terrain() {
+        let mut world = BlockWorld::default();
+        world.start_game(true);
+        world.insert(0, 0, 0, 0, SubChunk::all_air()).unwrap();
+        for id in 0..=BLOCKS as u32 {
+            world.update(0, 0, 0, 0, id);
+        }
+        assert_eq!(world.runtime_ids(0, 0, 0), Some(vec![BLOCKS as u32]));
+        assert_eq!(
+            world.runtime_ids(0, 1, 0),
+            Some(vec![hash_empty_state("minecraft:air")])
+        );
+        assert_eq!(world.len(), 1);
+    }
+
     #[test]
     fn confirmed_air_and_overlay_updates_preserve_known_neighbors() {
         let mut world = BlockWorld::default();
@@ -817,5 +1233,67 @@ mod tests {
         for &(cx, _, cz) in world.chunks.keys() {
             assert!(is_chunk_in_4x4(cx, cz, 64.0, 64.0));
         }
+    }
+
+    #[test]
+    fn decodes_block_entity_nbt_trailer_and_prunes_on_air_replace() {
+        let mut trailer = Vec::new();
+        // Root TAG_Compound (10) with empty name
+        trailer.extend([10, 0]);
+        // id: String "Chest"
+        trailer.extend([8, 2]);
+        trailer.extend(b"id");
+        trailer.push(5);
+        trailer.extend(b"Chest");
+        // x=3, y=64, z=-2 as zigzag varint (3->6, 64->128(0x80,0x01), -2->3)
+        trailer.extend([3, 1, b'x', 6]);
+        trailer.extend([3, 1, b'y', 0x80, 0x01]);
+        trailer.extend([3, 1, b'z', 3]);
+        // TAG_End
+        trailer.push(0);
+
+        let decoded = decode_block_entities_trailer(&trailer);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].position, [3, 64, -2]);
+        assert_eq!(decoded[0].id.as_deref(), Some("Chest"));
+
+        let mut world = BlockWorld::default();
+        world.start_game(true);
+        world.insert(0, 0, 4, -1, SubChunk::all_air()).unwrap();
+        world.insert_block_entities_from_trailer(&trailer);
+        assert_eq!(world.block_entities().count(), 1);
+
+        let air = hash_empty_state("minecraft:air");
+        world.observe_block_update(&crate::Protocol::UpdateBlockPacket(Box::new(
+            bedrock::protocol::v662::packets::UpdateBlockPacket {
+                block_position: bedrock::protocol::v944::types::NetworkBlockPosition { x: 3, y: 64, z: -2 },
+                block_runtime_id: air,
+                flags: 0,
+                layer: 0,
+            },
+        )));
+        assert_eq!(world.block_entities().count(), 0);
+    }
+
+    #[test]
+    fn biome_palettes_reuse_previous_section_without_guessing_a_missing_first_palette() {
+        let sections = decode_biome_sections(&[1, 4, 0xff, 1, 6], 3).unwrap();
+        assert!(Arc::ptr_eq(&sections[0], &sections[1]));
+        assert_eq!(sections[1].runtime_id(1, 2, 3), Some(2));
+        assert_eq!(sections[2].runtime_id(15, 15, 15), Some(3));
+        assert!(decode_biome_sections(&[0xff], 1).is_err());
+        assert!(decode_biome_sections(&[1], 1).is_err());
+    }
+
+    #[test]
+    fn item_nbt_decodes_little_endian_data_with_a_version_header() {
+        let bytes = [
+            0xff, 0xff, 1, 10, 0, 0, // Header and unnamed compound.
+            3, 6, 0, b'D', b'a', b'm', b'a', b'g', b'e', 42, 0, 0, 0,
+            0, // End of compound.
+        ];
+        assert_eq!(decode_item_nbt(&bytes).unwrap(), Some(json!({"Damage": 42})));
+        assert!(decode_item_nbt(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(decode_item_nbt(&[0, 0]).unwrap(), None);
     }
 }

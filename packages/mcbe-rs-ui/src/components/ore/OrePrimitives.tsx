@@ -1,4 +1,5 @@
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
+import { sound } from "../../lib/mc/sound";
 
 export interface OreButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: "primary" | "secondary" | "danger";
@@ -10,6 +11,7 @@ export function OreButton({
   size = "md",
   className = "",
   children,
+  onClick,
   ...rest
 }: OreButtonProps) {
   const variantClass =
@@ -25,6 +27,10 @@ export function OreButton({
     <button
       type="button"
       className={`ore-btn ${variantClass} ${sizeClass} ${className}`.trim()}
+      onClick={(e) => {
+        sound.playClick();
+        onClick?.(e);
+      }}
       {...rest}
     >
       {children}

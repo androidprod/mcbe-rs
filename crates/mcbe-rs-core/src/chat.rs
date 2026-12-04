@@ -52,6 +52,8 @@ pub struct TextMessage {
     pub kind: TextKind,
     /// Display name, not proof of the sender's identity.
     pub source: Option<String>,
+    /// Local player whose session received the packet, when known.
+    pub received_by: Option<String>,
     /// Filtered text when supplied (including an empty string); original otherwise.
     pub text: String,
     /// Translation parameters, potentially unfiltered. Do not display automatically.
@@ -123,6 +125,7 @@ impl TextMessage {
         Self {
             kind,
             source,
+            received_by: None,
             text: packet.filtered_message.as_ref().unwrap_or(text).clone(),
             parameters: parameters.to_vec(),
             localize: packet.localize,

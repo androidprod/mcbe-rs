@@ -282,6 +282,51 @@ class SoundManager {
       osc.stop(now + 0.25);
     });
   }
+
+  /** Player hurt sound */
+  playHurt() {
+    if (!this.enabled) return;
+    const ctx = this.initCtx();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(190, now);
+    osc.frequency.exponentialRampToValueAtTime(65, now + 0.14);
+
+    gain.gain.setValueAtTime(0.28 * this.volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.15);
+  }
+
+  /** Subtle mining scrape tick */
+  playMiningTick(blockType: "grass" | "stone" | "wood" | "sand" | "glass" = "stone") {
+    if (!this.enabled) return;
+    const ctx = this.initCtx();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    const base = blockType === "stone" ? 360 : blockType === "wood" ? 260 : 180;
+    osc.frequency.setValueAtTime(base + Math.random() * 60, now);
+    osc.frequency.exponentialRampToValueAtTime(90, now + 0.04);
+
+    gain.gain.setValueAtTime(0.1 * this.volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.045);
+  }
 }
 
 export const sound = new SoundManager();

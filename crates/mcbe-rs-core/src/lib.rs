@@ -24,6 +24,11 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 mod actors;
+mod inventory;
+mod navigation;
+mod scoreboard;
+/// Correlation guard for future inventory transactions.
+pub mod inventory_requests;
 mod skin;
 pub use actors::RemoteActor;
 
@@ -55,7 +60,7 @@ impl ConnectOptions {
 }
 
 /// A logged-in session. Packets received alongside login success are retained.
-pub use session::Session;
+pub use session::{RaycastHit, Session};
 
 /// Server information advertised by a NetherNet HTTP endpoint.
 #[derive(Clone, Debug)]

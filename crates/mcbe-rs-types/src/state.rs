@@ -62,6 +62,26 @@ impl SessionPhase {
     }
 }
 
+/// Survival HUD values last received from the Bedrock server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlayerVitalsDto {
+    pub health: Option<f32>,
+    pub max_health: Option<f32>,
+    pub hunger: Option<f32>,
+    pub experience: Option<f32>,
+    pub level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorption: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_air: Option<u16>,
+}
+
 /// A small, owned view for terminal or graphical presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {

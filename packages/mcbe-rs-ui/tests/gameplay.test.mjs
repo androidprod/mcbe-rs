@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxGeometry } from "three";
-import { blockFace, movementDirection, raycast, stepPlayer } from "../src/lib/mc/physics.ts";
+import { blockClick, blockFace, movementDirection, playerAabb, raycast, stepPlayer } from "../src/lib/mc/physics.ts";
 import { applyBoxUV, applySkinUV } from "../src/lib/mc/skin.ts";
+import { AIR, blockByName, itemTexturePath } from "../src/lib/mc/blocks.ts";
+import { BLOCK_CATALOG } from "../src/lib/mc/blockCatalog.ts";
+import {
+  DEFAULT_KEYBINDINGS,
+  findConflicts,
+  formatBindCode,
+  rebindAction,
+} from "../src/lib/mc/keybinds.ts";
 
 const idle = { forward: 0, strafe: 0, jump: false, sneak: false, sprint: false };
 const bodyOnFloor = () => ({
@@ -75,6 +83,18 @@ test("camera pitch aims at the ceiling or at a floor face for placement", () => 
   assert.equal(blockFace({ nx: 0, ny: 0, nz: 0 }), null);
 });
 
+test("placement reports the clicked face and block-relative point without mirroring", () => {
+  const eye = { x: 0.25, y: 2.75, z: 0.5 };
+  const front = raycast({ isSolid: (_x, _y, z) => z === -2 }, eye, 0, 0);
+  assert.deepEqual([front.x, front.y, front.z, blockFace(front)], [0, 2, -2, 3]);
+  assert.deepEqual(blockClick(front, eye, 0, 0), [0.25, 0.75, 1]);
+  const floor = raycast({ isSolid: (_x, y) => y === 0 }, eye, 0, -Math.PI / 2);
+  const point = blockClick(floor, eye, 0, -Math.PI / 2);
+  assert.equal(blockFace(floor), 1);
+  assert.equal(point[1], 1);
+  assert.ok(Math.abs(point[2] - 0.5) < 1e-9);
+});
+
 test("turning left or right changes the axis and sign sent to the server", () => {
   assert.equal(movementDirection(1, 0, 0).z, -1);
   assert.equal(movementDirection(1, 0, Math.PI / 2).x, -1);
@@ -118,4 +138,142 @@ test("pack UVs use the model atlas dimensions without assuming a player skin", (
   assert.equal(uv.getX(16), 4 / 64);
   assert.equal(uv.getY(16), 1 - 20 / 32);
   geometry.dispose();
+});
+
+test("blockByName and itemTexturePath resolve Bedrock block and item names", () => {
+  assert.equal(AIR, 0);
+  assert.equal(blockByName("minecraft:water"), 15);
+  assert.equal(blockByName("minecraft:deepslate_diamond_ore"), 73);
+  assert.equal(blockByName("minecraft:cherry_slab"), 69);
+  assert.equal(itemTexturePath("minecraft:cooked_beef"), "/mc-textures/items/beef_cooked.png");
+  assert.equal(itemTexturePath("minecraft:golden_apple"), "/mc-textures/items/apple_golden.png");
+  assert.equal(itemTexturePath("minecraft:stone", "minecraft:stone"), "/mc-textures/blocks/stone.png");
+});
+
+test("shape-aware raycast misses upper half of a bottom slab and hits its 0.5 top face", () => {
+  const slabWorld = {
+    isSolid: (x, y, z) => x === 0 && y === 1 && z === -2,
+    targetBoxes: (x, y, z) => (x === 0 && y === 1 && z === -2 ? [[0, 0, 0, 1, 0.5, 1]] : null),
+  };
+  // Horizontal ray passing through the empty upper half (y = 1.75) misses the slab.
+  const miss = raycast(slabWorld, { x: 0.5, y: 1.75, z: 0.5 }, 0, 0, 5);
+  assert.equal(miss, null);
+
+  // Pitch down toward the top surface of the bottom slab at (0.5, 1.5, -1.5).
+  const dx = 0;
+  const dy = -0.25;
+  const dz = -2;
+  const pitch = Math.atan2(dy, Math.hypot(dx, dz));
+  const hit = raycast(slabWorld, { x: 0.5, y: 1.75, z: 0.5 }, 0, pitch, 5);
+  assert.ok(hit);
+  assert.equal(hit.x, 0);
+  assert.equal(hit.y, 1);
+  assert.equal(hit.z, -2);
+  assert.equal(hit.ny, 1);
+  assert.deepEqual(hit.box, [0, 0, 0, 1, 0.5, 1]);
+  const click = blockClick(hit, { x: 0.5, y: 1.75, z: 0.5 }, 0, pitch);
+  assert.equal(click[1], 0.5);
+});
+
+test("BLOCK_CATALOG covers vanilla Bedrock blocks with non-empty texture stems", () => {
+  const keys = Object.keys(BLOCK_CATALOG);
+  assert.ok(keys.length >= 1400, `expected >= 1400 catalog blocks, got ${keys.length}`);
+  for (const name of ["oak_stairs", "cobblestone_wall", "chest", "anvil", "deepslate_bricks", "water", "lava"]) {
+    const spec = BLOCK_CATALOG[name];
+    assert.ok(spec, `missing catalog entry for ${name}`);
+    assert.ok(spec[0].length > 0 && spec[1].length > 0 && spec[2].length > 0);
+  }
+});
+
+test("sneak uses 1.5 hitbox height, prevents ledge falls, and locks crouch under low ceilings", () => {
+  const worldWithLedgeAndCeiling = {
+    isSolid: (_x, y, z) => y === 0 && z <= 1 && z >= -4,
+    collisionBoxes: (_x, y, z) => {
+      if (y === 0 && z <= 1 && z >= -4) return [[0, 0, 0, 1, 1, 1]];
+      if (y === 2 && z === -2) return [[0, 0.5, 0, 1, 1, 1]]; // ceiling bottom at y=2.5 (1.5 above y=1 floor)
+      return [];
+    },
+    spawnPoint: () => ({ x: 0.5, y: 2.62, z: 0.5 }),
+  };
+
+  // Start near z=1.9 edge (floor ends at z=2.0) and try walking +Z while sneaking
+  const edgeBody = {
+    pos: { x: 0.5, y: 2.62, z: 1.85 },
+    vel: { x: 0, y: 0, z: 0 },
+    yaw: Math.PI, // facing +Z
+    pitch: 0,
+    onGround: true,
+    sneaking: false,
+    eyeHeight: 1.62,
+  };
+  for (let i = 0; i < 60; i++) {
+    stepPlayer(worldWithLedgeAndCeiling, edgeBody, { forward: 1, strafe: 0, jump: false, sneak: true, sprint: false }, 1 / 120);
+  }
+  assert.ok(edgeBody.pos.z <= 2.31, `expected sneak edge guard to keep player supported, z=${edgeBody.pos.z}`);
+  assert.equal(edgeBody.onGround, true);
+  assert.ok((edgeBody.eyeHeight ?? 1.62) < 1.35);
+
+  // Under low ceiling (1.5 blocks clear), releasing sneak keeps crouch active until leaving ceiling
+  const lowBody = {
+    pos: { x: 0.5, y: 2.27, z: -1.5 },
+    vel: { x: 0, y: 0, z: 0 },
+    yaw: 0,
+    pitch: 0,
+    onGround: true,
+    sneaking: true,
+    eyeHeight: 1.27,
+  };
+  stepPlayer(worldWithLedgeAndCeiling, lowBody, { ...idle, sneak: false }, 1 / 120);
+  assert.equal(lowBody.sneaking, true);
+  const box = playerAabb(lowBody);
+  assert.ok(Math.abs(box[4] - box[1] - 1.5) < 1e-6);
+});
+
+test("water swim-up and climbable ladder physics work without falling", () => {
+  const poolWorld = {
+    isSolid: (_x, y) => y === 0,
+    isLiquidAt: (_x, y) => (y >= 1 && y <= 5 ? "water" : null),
+    spawnPoint: () => ({ x: 0.5, y: 2.62, z: 0.5 }),
+  };
+  const swimmer = bodyOnFloor();
+  const startY = swimmer.pos.y;
+  for (let i = 0; i < 60; i++) {
+    stepPlayer(poolWorld, swimmer, { forward: 0, strafe: 0, jump: true, sneak: false, sprint: false }, 1 / 120);
+  }
+  assert.equal(swimmer.inLiquid, "water");
+  assert.ok(swimmer.pos.y > startY + 0.5);
+
+  const ladderWorld = {
+    isSolid: (_x, y) => y === 0,
+    isClimbable: (x, y, z) => x === 0 && z === 0 && y >= 1 && y <= 5,
+    spawnPoint: () => ({ x: 0.5, y: 2.62, z: 0.5 }),
+  };
+  const climber = bodyOnFloor();
+  for (let i = 0; i < 60; i++) {
+    stepPlayer(ladderWorld, climber, { forward: 0, strafe: 0, jump: true, sneak: false, sprint: false }, 1 / 120);
+  }
+  assert.equal(climber.climbing, true);
+  assert.ok(climber.pos.y > startY + 0.5);
+});
+
+test("Bedrock keybindings support all actions, conflict swapping, and readable formatting", () => {
+  assert.equal(DEFAULT_KEYBINDINGS.toggleDebugHud, "F3");
+  assert.equal(DEFAULT_KEYBINDINGS.togglePerspective, "F5");
+  assert.equal(DEFAULT_KEYBINDINGS.toggleHud, "F1");
+  assert.equal(DEFAULT_KEYBINDINGS.pickBlock, "Mouse1");
+  assert.equal(DEFAULT_KEYBINDINGS.command, "Slash");
+
+  const { next, swappedWith } = rebindAction(DEFAULT_KEYBINDINGS, "toggleDebugHud", "KeyG");
+  assert.equal(next.toggleDebugHud, "KeyG");
+  assert.equal(swappedWith, null);
+
+  const swapRes = rebindAction(next, "inventory", "KeyG");
+  assert.equal(swapRes.next.inventory, "KeyG");
+  assert.equal(swapRes.next.toggleDebugHud, "KeyE");
+  assert.equal(swapRes.swappedWith, "toggleDebugHud");
+  assert.equal(findConflicts(swapRes.next).size, 0);
+
+  assert.equal(formatBindCode("Mouse0"), "左クリック");
+  assert.equal(formatBindCode("ShiftLeft"), "左 Shift");
+  assert.equal(formatBindCode("Slash"), "/");
 });

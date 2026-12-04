@@ -1,18 +1,22 @@
 mcbe-rs-api — HTTP and WebSocket control for one Bedrock session
 
 USAGE
-  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online)
-  mcbe-rs-api mcp
+  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online) [--no-auth]
+  mcbe-rs-api mcp   <bedrock-ip:port> (--offline <name> | --online) [--no-auth]
+  mcbe-rs-api mcp --stdio [--no-auth]
   mcbe-rs-api -h | --help
 
-  serve starts disconnected; call connect to log in to the configured NetherNet
-  server. --online uses the local account cache. mcp is a stdio bridge to a
-  running API. All API connections control the same session.
+  Both serve and mcp start disconnected; call connect to log in to the configured
+  NetherNet server (--online uses the local account cache). Both expose the
+  WebUI (/), WebSocket (/ws), HTTP API (/command), and Streamable HTTP MCP (/mcp).
+  mcp --stdio runs a stdio JSON-RPC proxy against an already running API instance.
+  --no-auth (or MCBE_API_NO_AUTH=1) bypasses token auth on loopback endpoints.
 
 CONNECTION AND AUTHENTICATION
   MCBE_API_BIND defaults to 127.0.0.1:8787 and only accepts loopback addresses.
   Set MCBE_API_TOKEN or MCBE_API_TOKEN_FILE; on Unix a private token file is
-  created beside account.json by default. Non-Unix requires MCBE_API_TOKEN.
+  created beside account.json by default. Non-Unix requires MCBE_API_TOKEN unless
+  --no-auth / MCBE_API_NO_AUTH=1 is passed (not recommended on exposed tunnels).
 
   HTTP and native WebSocket: Authorization: Bearer <token>
   Browser WebSocket: offer these Sec-WebSocket-Protocol values:
@@ -37,6 +41,7 @@ HTTP
   POST /command             JSON command object (see OPERATIONS); no request id
   GET  /api-info            Same result as api_info
   GET  /status              Same result as status
+  GET  /observation         Same result as observation
   GET  /terrain             Same result as terrain
   GET  /block-states/{id}   Same result as block_state; id is a V2225 block hash
   Success: {"result":...}   Command error: {"code":"...","error":"..."}
@@ -54,51 +59,187 @@ WEBSOCKET
     event:   {"event":{"type":"phase_changed","phase":"initialized"}}
   A valid id is echoed in command replies, never in pushed events. If omitted,
   the reply has no id. Malformed messages may return an uncorrelated
-  invalid_request. Commands from each socket are processed in order; slow
-  commands such as connect can delay later replies and events on that socket.
+  invalid_request. Commands from each socket are processed in order while
+  pushed events continue streaming concurrently.
   Client disconnects or missing replies do not roll back commands. Avoid
   blindly retrying chat, jump, mining, attack, or other mutations.
 
   Events are delivered automatically, with no history:
-    text_received       kind, source, text, localize, filtered; optional parameters
-    status_changed      status (active | disconnected | failed | closed)
-    disconnected        reason_code, message
-    phase_changed       phase (resource_packs | loading_world | initialized)
-    player_changed      player, possibly null
-    world_reset         no fields
-    sub_chunks_received loaded_sub_chunks
-    events_lagged       skipped (how many events were dropped)
-  Call status after opening/reopening a socket or receiving events_lagged.
+    text_received               kind, source, text, localize, filtered; optional parameters
+    status_changed              status (active | disconnected | failed | closed)
+    disconnected                reason_code, message
+    phase_changed               phase (resource_packs | loading_world | initialized)
+    player_changed              player, possibly null
+    world_reset                 no fields
+    inventory_content_received  main inventory content packet; not a resync acknowledgement
+    inventory_updated           hotbar selection or inventory slot state changed
+    vitals_changed              vitals (health, max_health, hunger, experience, level)
+    respawning_changed          respawning (boolean)
+    motion_updated              feet, rotation, on_ground, sprinting, sneaking
+    local_swing                 local player performed an attack, mine, place, or use action
+    time_updated                time (raw signed server game ticks from SetTime)
+    sub_chunks_received         loaded_sub_chunks
+    block_updated               x, y, z, runtime_id, layer; not a complete voxel snapshot
+    events_lagged               skipped (how many events were dropped)
+  Call status or observation after opening/reopening a socket or receiving events_lagged.
+  Time updates have no event history; status.last_server_time is the last
+  received SetTime value, not an extrapolated current time, or null if unknown.
 
 OPERATIONS
-  {"op":"api_info"}                        API version, Bedrock protocol and supported op names
+  {"op":"api_info"}                        API version, Bedrock protocol, schemas and supported ops
   {"op":"ping"}                            Transport check; no Bedrock login required
-  {"op":"status"}                          Connection, phase, terrain, position and nearby actors
+  {"op":"status"}                          Full status including 33x32x33 terrain voxel sample
+  {"op":"observation"}                     Lightweight status without terrain voxel dump (for AI loops)
+                                            difficulty is the last SetDifficulty value or null.
+                                            may_fly and flying reflect unanimous received ability
+                                            layers, or null if absent or conflicting.
+                                            drive_unavailable may be "flying" when any layer
+                                            reports flying, including when layers conflict.
   {"op":"connect"}                         Log in to the configured server
   {"op":"disconnect"}                      Close the current session
   {"op":"reconnect"}                       Disconnect and log in again
   {"op":"clear_account"}                   Disconnect and delete the default local account cache
   {"op":"terrain"}                         Read the ready world's local block sample
   {"op":"block_state","runtime_id":123}     Look up an unsigned 32-bit registered block hash
+  {"op":"get_block","position":[0,64,0]}   Look up loaded block state, properties & collision at [x,y,z]
+  {"op":"scan_blocks","radius":8,"height":16,"filter":"oak"}
+                                           Scan nearby loaded non-air blocks (optional center, radius<=16, height<=32, filter, limit<=2048)
+  {"op":"raycast","max_distance":5.0}      Cast view ray against loaded blocks & tracked actors
   {"op":"walk","distance":1.5}             Move along world Z; signed distance in [-8,8] blocks
   {"op":"walk_x","distance":-1}            Same along world X
-  {"op":"drive","x":1,"z":0,"pitch":0,"yaw":90}
-                                          Continuous world-axis input; x,z each in [-1,1].
-                                          Refresh about every 100 ms; expires after about
-                                          400 ms. Release with x=z=0 or send stop.
-                                          Returns eye position, grounded and blocked.
+  {"op":"drive","x":1,"z":0,"pitch":0,"yaw":90,"sprint":false,"sneak":false}
+                                           Continuous world-axis input; x,z each in [-1,1].
+                                           Optional sprint/sneak booleans. Refresh about every
+                                           100 ms; expires after about 400 ms. Release with x=z=0
+                                           or send stop. Returns eye position, grounded and blocked.
   {"op":"look","pitch":0,"yaw":90}         Rotate in Bedrock degrees; pitch in [-90,90]
+  {"op":"look_at","target":[10,65,12]}     Aim camera at world [x,y,z] and return {pitch, yaw}
+  {"op":"look_at_actor","runtime_id":"1234","projectile_speed":3.0,"projectile_gravity":0.05}
+                                           Aim at tracked actor (with optional velocity lead & bow arc)
   {"op":"stop"}                            Cancel drive or walk
+  {"op":"select_hotbar","slot":4}           Equip hotbar slot 0..8 from status.inventory.
+  {"op":"resync_inventory","wait":true,"timeout_ms":2000}
+                                           Request an inventory resend; with wait:true verifies
+                                           InventoryContent sync completion before returning.
+  {"op":"move_inventory","from":9,"to":0}  Move a full stack from slot 0..35 into an empty slot 0..35.
+  {"op":"place_block","position":[0,64,0],"face":1,"click":[0.5,1,0.5],"slot":4}
+                                           Click a known full block using the selected slot.
+                                           Click coordinates are relative to the clicked
+                                           block (0..1). Bedrock decides the result.
+  {"op":"use_item","slot":0}               Use or start charging held item (bow/food/shield) or interact with a block.
+  {"op":"release_item","slot":0,"consume":false}
+                                           Release charged bow/trident (consume:false) or finish eating/drinking (consume:true).
   {"op":"jump"}                            Queue one grounded jump
   {"op":"set_auto_jump","enabled":true}     Set automatic obstacle jump
   {"op":"mine","phase":"start","position":[0,64,0],"face":1}
-                                          phase: start | abort | finish; same target on each.
-                                          Block position is [x,y,z]. Face IDs: 0 bottom,
-                                          1 top, 2 north, 3 south, 4 west, 5 east.
+                                           phase: start | abort | finish; same target on each.
+                                           Block position is [x,y,z]. Face IDs: 0 bottom,
+                                           1 top, 2 north, 3 south, 4 west, 5 east.
   {"op":"attack","runtime_id":"1234"}      Main-hand attack on a tracked nearby actor.
-                                          Use the decimal-string ID from status.actors.
+                                           Use the decimal-string ID from status.actors.
+  {"op":"interact_actor","runtime_id":"1234"}
+                                           Right-click interact with a tracked nearby actor.
+  {"op":"repeat_interact","runtime_id":"1234","count":3,"interval_ms":500}
+                                           Repeat within reach. Use stop to cancel the remaining interactions.
+  {"op":"ride_actor","runtime_id":"1234"}   Request mounting a tracked vehicle or rideable animal.
+                                           player_info.mount reports the server-confirmed link.
+  {"op":"dismount"}                        Request release from the current mount.
+  {"op":"equip_best_weapon"}               Equip the highest base-damage recognized hotbar melee weapon.
+  {"op":"attack_nearest","category":"hostile","cooldown_ms":500}
+                                           Pick a visible melee target and attack once. auto_equip is optional.
+  {"op":"set_locomotion","mode":"flight","enabled":true}
+                                           Request a flight, swim, or glide mode transition.
+  {"op":"drive_flight","x":0,"y":1,"z":0,"pitch":0,"yaw":0}
+                                           Control ability flight once the server reports flying;
+                                           refresh the movement intent within 400 ms.
+  {"op":"drive_swim","x":0,"y":-1,"z":0,"pitch":0,"yaw":0}
+                                           Move in known water blocks; refresh within 400 ms.
+  {"op":"drive_climb","x":0,"y":1,"z":0,"pitch":0,"yaw":0}
+                                           Climb a known ladder or vine; refresh within 400 ms.
+  {"op":"drive_vehicle","forward":1,"turn":0,"pitch":0,"yaw":0}
+                                           Send driving input after player_info.mount reports controlling=true.
+  {"op":"steer_glide","pitch":10,"yaw":90} Set view during a server-reported elytra glide.
   {"op":"chat","text":"Hello"}             Send plain chat after world initialization
+  {"op":"get_inventory"}                   Detailed inventory (slots 0..35, hotbar, armor, offhand)
+  {"op":"equip_armor","slot":9,"armor_slot":"torso"}
+                                           Equip armor from slot 0..35 (head|torso|legs|feet)
+  {"op":"craft","item":"stick","count":1,"filter":"plank"}
+                                           List known recipes (if no item/id, optional filter) or craft recipe
+  {"op":"drop_item","slot":0,"count":1}    Drop item(s) from slot 0..35 (default selected slot)
+  {"op":"player_info","name":"droidprod"}
+                                           Read observed name, UUID, feet and state. Use runtime_id
+                                           to disambiguate. Omit both selectors for local player.
+  {"op":"player_list"}                     Server roster plus visible players. No position is
+                                           available for entries outside the tracked area.
+  {"op":"get_player_inventory","name":"droidprod"}
+                                           Full local inventory or server-visible equipment for a remote player.
+  {"op":"give_item","name":"droidprod","slot":0,"count":1}
+                                           Face a visible player within 3 blocks, then drop the
+                                           stack. Match item_spawned / item_picked_up by runtime_id
+                                           and check collector_runtime_id to verify collection.
+  {"op":"transfer_inventory","from":0,"to":9,"count":2}
+                                           Split or merge compatible stacks; the server validates stack size.
+  {"op":"get_item_info","slot":9,"area":"inventory"}
+                                           Inspect stack damage, enchantments and item NBT. Areas:
+                                           inventory, armor, offhand, container.
+  {"op":"get_container"}                   Read the current window and the slots sent by the server.
+                                           Open blocks through use_item; slots may be unknown initially.
+  {"op":"close_container"}                 Close the current window.
+  {"op":"transfer_container","inventory_slot":3,"container_slot":1,"to_container":true,"count":4}
+                                           Deposit into or withdraw from supported container and UI slots.
+  {"op":"use_station","action":"enchant","destination_slot":9,"option_id":1}
+                                           Submit an anvil, grindstone, enchantment or villager trade action.
+                                           Read UI slots, enchantment and trade options from get_container;
+                                           set name for anvil rename.
+  {"op":"get_chunks","column":[-2,4]}       Inspect cached sub-chunks. Omit the filter for the whole cache.
+  {"op":"request_sub_chunk","position":[-2,4,4]}
+                                           Request a nearby section by chunk coordinates (floor(block / 16)).
+  {"op":"get_biome","position":[-32,64,64]} Look up a biome from a retained network palette, if available.
+  {"op":"get_scoreboard","objective":"points"}
+                                           Inspect scoreboard data replicated by the server.
+  {"op":"execute_command","command":"/help"}
+                                           Submit a Minecraft command as the logged-in player;
+                                           match command_output.request_id for the server result.
+  {"op":"plan_path","target":[10,64,10]}    Plan on known level ground without moving.
+  {"op":"navigate","target":[10,64,10]}     Follow the path. Omit target to read progress;
+                                           use stop to cancel.
+  {"op":"pickup_items","radius":6.0}       Find nearby dropped items and steer toward closest
+  {"op":"get_entity_attributes","runtime_id":"1234"}
+                                           Read tracked attributes (health, speed, etc.; omit id for self)
+  {"op":"get_entity_equipment","runtime_id":"1234"}
+                                           Read main-hand, offhand, and armor (omit id for self)
+  {"op":"get_world_time"}                  Read server time, day_time (0..23999), day, and phase
+  {"op":"get_dimension"}                   Read current dimension_id and name
+  {"op":"get_block_entities","radius":16,"filter":"Chest"}
+                                           List decoded loaded block entities near player/center
+  {"op":"get_nearby_entities","radius":32,"category":"hostile"}
+                                           Search nearby tracked entities and dropped items sorted by distance
+  {"op":"get_effects","runtime_id":"1234"} Read active status effects (omit id for self)
+  {"op":"equip_item","item":"diamond_sword","target":"main_hand"}
+                                           Equip item by slot or name (main_hand|offhand|head|torso|legs|feet)
+  {"op":"unequip_item","target":"offhand","slot":8}
+                                           Move armor or offhand to an empty main-inventory slot.
+  {"op":"track_entity","runtime_id":"1234","aim":true}
+                                           Track target entity in status/observation tracked_entity (clear:true stops)
+  {"op":"consume_item","item":"cooked_beef","wait":true}
+                                           Consume food/potion by slot or name with automatic release_item
+  {"op":"get_world_state"}                 Read world_name, dimension, spawn, time, weather, and gamerules
+  {"op":"find_end_crystals","radius":128}  Locate nearby End Crystals with distance and aim angles
+  {"op":"track_ender_dragon","aim":true}   Locate/track the Ender Dragon with remaining crystal count
+  {"op":"check_dragon_defeated"}           Check Ender Dragon defeat state (death event, boss bar, dragon egg)
 
   accepted:true acknowledges a request, not a confirmed game-world change.
-  Movement and mining require supported modes and collision data. Inventory
-  control and block placement are not part of this API.
+  Inventory requests with a request_id emit inventory_request_result.
+  item_picked_up reports the collector and the last observed item descriptor.
+  player_roster_changed represents the server roster, including its initial population.
+  text_received.received_by is the local receiver; the server does not send a recipient list.
+  Movement and mining require supported modes and collision data.
+
+MCP (http://127.0.0.1:8787/mcp)
+  Streamable HTTP MCP endpoint active in both `serve` and `mcp` modes (Bearer auth):
+    POST   /mcp   JSON-RPC 2.0 (single or batch; compatible with ChatGPT, Gemini, Claude, SDKs)
+    GET    /mcp   Optional SSE live event stream (Accept: text/event-stream, Last-Event-Id)
+    DELETE /mcp   Close session (Mcp-Session-Id)
+  Tools: all OPERATIONS above plus poll_events and wait_for_event.
+  Resources: mcbe://api-info, mcbe://observation, mcbe://terrain, mcbe://events.
+  Optional legacy stdio proxy: `mcbe-rs-api mcp --stdio`.

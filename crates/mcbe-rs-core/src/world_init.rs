@@ -15,6 +15,8 @@ use bedrock::protocol::v662::{
 use bedrock::protocol::v944::types::NetworkBlockPosition;
 use bedrock::protocol::v975::enums::ActorEvent;
 use bedrock::protocol::v1001::packets::SubChunkRequestPacket;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub(super) enum Life {
@@ -25,21 +27,116 @@ pub(super) enum Life {
     AwaitingSpawn,
 }
 
+/// Survival HUD values last received from the Bedrock server.
+pub type PlayerVitals = mcbe_rs_types::state::PlayerVitalsDto;
+
+fn insert_game_rule(
+    rules: &mut BTreeMap<String, Value>,
+    rule: &bedrock::protocol::v844::types::GameRuleChanged,
+) {
+    use bedrock::protocol::v844::types::Type;
+    let val = match rule.rule_type {
+        Type::Bool(v) => json!(v),
+        Type::Int(v) => json!(v),
+        Type::Float(v) => json!(v),
+    };
+    rules.insert(rule.rule_name.clone(), val);
+}
+
+fn insert_legacy_game_rule(
+    rules: &mut BTreeMap<String, Value>,
+    rule: &bedrock::protocol::v2225::types::GameRuleLegacyChanged,
+) {
+    use bedrock::protocol::v2225::types::GameRuleLegacyType;
+    let val = match rule.rule_type {
+        GameRuleLegacyType::Bool(v) => json!(v),
+        GameRuleLegacyType::Int(v) => json!(v),
+        GameRuleLegacyType::Float(v) => json!(v),
+        GameRuleLegacyType::Unknown(_) => return,
+    };
+    rules.insert(rule.rule_name.clone(), val);
+}
+
+fn observe_vital(vitals: &mut PlayerVitals, name: &str, value: f32, max: f32) {
+    if !value.is_finite() {
+        return;
+    }
+    match name {
+        "minecraft:health" => {
+            vitals.health = Some(value.max(0.0));
+            if max.is_finite() && max > 0.0 {
+                vitals.max_health = Some(max);
+            }
+        }
+        "minecraft:absorption" => vitals.absorption = Some(value.max(0.0)),
+        "minecraft:player.hunger" => vitals.hunger = Some(value.clamp(0.0, 20.0)),
+        "minecraft:player.saturation" => vitals.saturation = Some(value.clamp(0.0, 20.0)),
+        "minecraft:player.experience" => vitals.experience = Some(value.clamp(0.0, 1.0)),
+        "minecraft:player.level" => vitals.level = Some(value.max(0.0).floor()),
+        "minecraft:armor" => vitals.armor = Some(value.max(0.0).round() as u32),
+        _ => {}
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct WorldInit {
     pub(super) player: Option<PlayerSnapshot>,
+    pub(super) player_unique_id: Option<i64>,
+    pub(super) abilities: Option<bedrock::protocol::v776::types::SerializedAbilitiesData<Protocol>>,
     /// Dimension used for sub-chunk requests. Unlike `requested_center`, this
     /// survives a center reset when the server transfers the player.
     pub(super) dimension: Option<i32>,
     pub(super) requested_center: Option<(i32, i32, i32, i32)>,
+    pub(super) requested_offsets: Option<([i8; 4], [i8; 4])>,
     pub(super) radius_requested: bool,
     pub(super) radius_accepted: bool,
     pub(super) spawn_announced: bool,
     pub(super) initialized: bool,
     pub(super) life: Life,
+    pub(super) vitals: PlayerVitals,
+    pub(super) difficulty: Option<u32>,
+    pub(super) last_server_time: Option<i32>,
+    pub(super) start_level_time: Option<u64>,
+    pub(super) world_name: Option<String>,
+    pub(super) world_spawn: Option<[i32; 3]>,
+    pub(super) player_spawn: Option<([i32; 3], i32)>,
+    pub(super) world_seed: Option<u64>,
+    pub(super) limited_world_size: Option<[i32; 2]>,
+    pub(super) rain_level: f32,
+    pub(super) lightning_level: f32,
+    pub(super) raining: bool,
+    pub(super) thundering: bool,
+    pub(super) game_rules: BTreeMap<String, Value>,
 }
 
 impl WorldInit {
+    /// Conservative guard: any layer reporting Flying may indicate that the
+    /// local player is airborne, even if layer precedence is not yet known.
+    pub(super) fn possibly_flying(&self) -> bool {
+        const FLYING: u32 = 1 << 9;
+        self.abilities.as_ref().is_some_and(|data| data.layers.iter().any(|layer| {
+            layer.abilities_set & FLYING != 0 && layer.ability_values & FLYING != 0
+        }))
+    }
+
+    /// Resolve only when all layers that specify a bit agree. Layer priority
+    /// is not established, so conflicting or absent values stay unknown.
+    pub(super) fn unanimous_ability(&self, bit: u32) -> Option<bool> {
+        let data = self.abilities.as_ref()?;
+        let mut result = None;
+        for layer in &data.layers {
+            if layer.abilities_set & bit == 0 {
+                continue;
+            }
+            let value = layer.ability_values & bit != 0;
+            if result.is_some_and(|previous| previous != value) {
+                return None;
+            }
+            result = Some(value);
+        }
+        result
+    }
+
     /// The initial load has no server-issued loading-screen ID. Send the
     /// readiness and loading-screen notifications together before committing
     /// the initialized state; dimension transfers have their own ID lifecycle.
@@ -62,6 +159,93 @@ impl WorldInit {
     }
 
     pub(super) fn response(&mut self, packet: &Protocol) -> Option<Protocol> {
+        match packet {
+            Protocol::StartGamePacket(start) => {
+                self.vitals = PlayerVitals::default();
+                self.difficulty = None;
+                self.last_server_time = None;
+                self.start_level_time = Some(start.current_level_time);
+                self.world_name = (!start.level_name.is_empty()).then(|| start.level_name.clone());
+                self.world_seed = Some(start.settings.seed);
+                self.player_spawn = None;
+                self.limited_world_size = Some([
+                    start.settings.limited_world_width,
+                    start.settings.limited_world_depth,
+                ]);
+                self.world_spawn = Some([
+                    start.settings.default_spawn_block_position.x,
+                    start.settings.default_spawn_block_position.y,
+                    start.settings.default_spawn_block_position.z,
+                ]);
+                self.rain_level = start.settings.rain_level.max(0.0);
+                self.lightning_level = start.settings.lightning_level.max(0.0);
+                self.raining = self.rain_level > 0.0;
+                self.thundering = self.lightning_level > 0.0;
+                self.game_rules.clear();
+                for rule in &start.settings.rule_data.rules_list {
+                    insert_legacy_game_rule(&mut self.game_rules, rule);
+                }
+                self.player_unique_id = Some(start.target_actor_id.0);
+                self.abilities = None;
+            }
+            Protocol::GameRulesChangedPacket(p) => {
+                for rule in &p.rules_data.rules_list {
+                    insert_game_rule(&mut self.game_rules, rule);
+                }
+            }
+            Protocol::SetSpawnPositionPacket(p) => {
+                use bedrock::protocol::v662::enums::SpawnPositionType;
+                let pos = [p.block_position.x, p.block_position.y, p.block_position.z];
+                match p.spawn_position_type {
+                    SpawnPositionType::WorldSpawn => self.world_spawn = Some(pos),
+                    SpawnPositionType::PlayerRespawn => self.player_spawn = Some((pos, p.dimension_type)),
+                }
+            }
+            Protocol::LevelEventPacket(p) => {
+                match p.event_id {
+                    3001 => {
+                        self.raining = true;
+                        self.rain_level = (p.data as f32 / 65535.0).clamp(0.0, 1.0);
+                    }
+                    3002 => {
+                        self.thundering = true;
+                        self.lightning_level = (p.data as f32 / 65535.0).clamp(0.0, 1.0);
+                    }
+                    3003 => {
+                        self.raining = false;
+                        self.rain_level = 0.0;
+                    }
+                    3004 => {
+                        self.thundering = false;
+                        self.lightning_level = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+            Protocol::UpdateAbilitiesPacket(p)
+                if self.player_unique_id == Some(p.data.target_player_raw_id) =>
+            {
+                self.abilities = Some(p.data.clone());
+            }
+            Protocol::SetDifficultyPacket(p) => self.difficulty = Some(p.difficulty),
+            Protocol::SetTimePacket(p) => self.last_server_time = Some(p.time),
+            Protocol::SetHealthPacket(p) if self.player.is_some() => {
+                observe_vital(&mut self.vitals, "minecraft:health", p.health as f32, 0.0);
+            }
+            Protocol::UpdateAttributesPacket(p)
+                if self.player.is_some_and(|player| player.runtime_id == p.target_runtime_id.0) =>
+            {
+                for attribute in &p.attribute_list {
+                    observe_vital(
+                        &mut self.vitals,
+                        &attribute.attribute_name,
+                        attribute.current_value,
+                        attribute.max_value,
+                    );
+                }
+            }
+            _ => {}
+        }
         if self.initialized
             && let Some(player) = self.player
         {
@@ -130,7 +314,7 @@ impl WorldInit {
         }
         match packet {
             Protocol::StartGamePacket(start) => {
-                self.dimension = None;
+                self.dimension = Some(start.settings.spawn_settings.dimension);
                 self.requested_center = None;
                 self.player = Some(PlayerSnapshot {
                     runtime_id: start.target_runtime_id.0,
@@ -174,8 +358,8 @@ impl WorldInit {
                     player_runtime_id: respawn.player_runtime_id.clone(),
                 })));
             }
-            Protocol::LevelChunkPacket(chunk) => {
-                self.dimension = Some(chunk.dimension_id);
+            Protocol::LevelChunkPacket(chunk) if self.dimension.is_none_or(|dim| dim == chunk.dimension_id) => {
+                self.dimension.get_or_insert(chunk.dimension_id);
                 if chunk.sub_chunk_count == 0
                     && chunk.client_request_sub_chunk_limit.is_some()
                     && let Some(player) = self.player
@@ -251,19 +435,32 @@ impl WorldInit {
         dim: i32,
         center: (i32, i32, i32),
     ) -> Option<Protocol> {
+        let position = self.player.map(|player| (player.position.0, player.position.2));
+        self.request_neighborhood_at(dim, center, position)
+    }
+
+    pub(super) fn request_neighborhood_at(
+        &mut self,
+        dim: i32,
+        center: (i32, i32, i32),
+        position: Option<(f32, f32)>,
+    ) -> Option<Protocol> {
         self.dimension = Some(dim);
         let key = (dim, center.0, center.1, center.2);
-        if self.requested_center == Some(key) {
-            return None;
-        }
-        self.requested_center = Some(key);
-        let (x_offsets, z_offsets) = match self.player {
-            Some(player) => (
-                crate::subchunk::chunk_offsets_4(player.position.0),
-                crate::subchunk::chunk_offsets_4(player.position.2),
+        let (x_offsets, z_offsets) = match position {
+            Some((x, z)) => (
+                crate::subchunk::chunk_offsets_4(x),
+                crate::subchunk::chunk_offsets_4(z),
             ),
             None => ([-2, -1, 0, 1], [-2, -1, 0, 1]),
         };
+        if self.requested_center == Some(key)
+            && self.requested_offsets == Some((x_offsets, z_offsets))
+        {
+            return None;
+        }
+        self.requested_center = Some(key);
+        self.requested_offsets = Some((x_offsets, z_offsets));
         let mut sub_chunk_pos_offsets = Vec::with_capacity(16 * 3);
         for &offset_x in &x_offsets {
             for &offset_z in &z_offsets {
@@ -291,6 +488,146 @@ mod tests {
     use super::*;
     use bedrock::protocol::v662::packets::PlayStatusPacket;
     use bedrock::protocol::v776::packets::ItemComponentPacket;
+
+    #[test]
+    fn time_packets_keep_the_latest_raw_value_for_late_observers() {
+        use bedrock::protocol::v662::packets::SetTimePacket;
+
+        let mut init = WorldInit::default();
+        assert_eq!(init.last_server_time, None);
+        for time in [-1, 0, 24_001] {
+            assert!(init.response(&Protocol::SetTimePacket(Box::new(SetTimePacket { time }))).is_none());
+            assert_eq!(init.last_server_time, Some(time));
+        }
+        assert_eq!(init.clone().last_server_time, Some(24_001));
+    }
+
+    #[test]
+    fn difficulty_packets_replace_last_server_value_without_a_player() {
+        use bedrock::protocol::v662::packets::SetDifficultyPacket;
+
+        let mut init = WorldInit::default();
+        assert_eq!(init.difficulty, None);
+        for difficulty in [0, 3, 1] {
+            let packet = Protocol::SetDifficultyPacket(Box::new(SetDifficultyPacket { difficulty }));
+            assert!(init.response(&packet).is_none());
+            assert_eq!(init.difficulty, Some(difficulty));
+        }
+        assert_eq!(init.clone().difficulty, Some(1));
+    }
+
+    #[test]
+    fn abilities_are_retained_only_for_the_local_unique_id() {
+        use bedrock::protocol::v662::{enums::CommandPermissionLevel, packets::UpdateAbilitiesPacket};
+        use bedrock::protocol::v776::types::{SerializedAbilitiesData, SerializedAbilitiesLayer, SerializedLayer};
+
+        let packet = |id, values| Protocol::UpdateAbilitiesPacket(Box::new(UpdateAbilitiesPacket {
+            data: SerializedAbilitiesData {
+                target_player_raw_id: id,
+                player_permissions: 0,
+                command_permissions: CommandPermissionLevel::Any,
+                layers: vec![SerializedLayer {
+                    serialized_layer: SerializedAbilitiesLayer::Base,
+                    abilities_set: 1 << 10,
+                    ability_values: values,
+                    fly_speed: 0.05,
+                    vertical_fly_speed: 0.05,
+                    walk_speed: 0.1,
+                }],
+            },
+        }));
+        let mut world = WorldInit::default();
+        assert!(!world.possibly_flying());
+        world.response(&packet(42, 1 << 10));
+        assert!(world.abilities.is_none());
+        world.player_unique_id = Some(42);
+        world.response(&packet(99, 1 << 10));
+        assert!(world.abilities.is_none());
+        world.response(&packet(42, 1 << 10));
+        assert_eq!(world.abilities.as_ref().unwrap().layers[0].ability_values, 1 << 10);
+        assert_eq!(world.unanimous_ability(1 << 10), Some(true));
+        assert_eq!(world.unanimous_ability(1 << 9), None);
+        world.response(&packet(99, 0));
+        assert_eq!(world.abilities.as_ref().unwrap().layers[0].ability_values, 1 << 10);
+        world.response(&packet(42, 0));
+        assert_eq!(world.abilities.as_ref().unwrap().layers[0].ability_values, 0);
+        assert_eq!(world.unanimous_ability(1 << 10), Some(false));
+        let mut conflicting = world.abilities.as_ref().unwrap().layers[0].clone();
+        conflicting.ability_values = 1 << 10;
+        world.abilities.as_mut().unwrap().layers.push(conflicting);
+        assert_eq!(world.unanimous_ability(1 << 10), None);
+        world.abilities.as_mut().unwrap().layers[0].ability_values |= 1 << 9;
+        assert!(!world.possibly_flying()); // Values outside the set mask are not active.
+        world.abilities.as_mut().unwrap().layers[0].abilities_set |= 1 << 9;
+        assert!(world.possibly_flying());
+    }
+
+    #[test]
+    fn neighborhood_is_requested_again_when_crossing_a_chunk_midpoint() {
+        let mut init = WorldInit {
+            player: Some(PlayerSnapshot {
+                runtime_id: 42,
+                position: (7.9, 70.0, -8.1),
+                rotation: (0.0, 0.0),
+            }),
+            ..Default::default()
+        };
+        let center = (0, 4, -1);
+        let first = init.request_neighborhood(0, center).unwrap();
+        let Protocol::SubChunkRequestPacket(first) = first else { panic!("expected request") };
+        assert!(first.sub_chunk_pos_offsets.iter().any(|offset| offset.offset_x == -2));
+        assert!(init.request_neighborhood(0, center).is_none());
+
+        // Predicted motion can move ahead of the last server position.
+        let second = init.request_neighborhood_at(0, center, Some((8.0, -8.1))).unwrap();
+        let Protocol::SubChunkRequestPacket(second) = second else { panic!("expected request") };
+        assert!(second.sub_chunk_pos_offsets.iter().any(|offset| offset.offset_x == 2));
+        assert!(!second.sub_chunk_pos_offsets.iter().any(|offset| offset.offset_x == -2));
+        assert!(init.request_neighborhood_at(0, center, Some((8.0, -8.1))).is_none());
+    }
+
+    #[test]
+    fn survival_hud_updates_only_from_the_local_players_attributes() {
+        use bedrock::protocol::v729::packets::{AttributeData, UpdateAttributesPacket};
+        let mut world = WorldInit {
+            player: Some(PlayerSnapshot {
+                runtime_id: 42,
+                position: (0.0, 70.0, 0.0),
+                rotation: (0.0, 0.0),
+            }),
+            ..Default::default()
+        };
+        let packet = |id| {
+            let attribute = |name: &str, current, max| AttributeData {
+                min_value: 0.0,
+                max_value: max,
+                current_value: current,
+                default_min: 0.0,
+                default_max: max,
+                default_value: max,
+                attribute_name: name.into(),
+                attribute_modifiers: Vec::new(),
+            };
+            Protocol::UpdateAttributesPacket(Box::new(UpdateAttributesPacket {
+                target_runtime_id: ActorRuntimeID(id),
+                attribute_list: vec![
+                    attribute("minecraft:health", 13.0, 24.0),
+                    attribute("minecraft:player.hunger", 15.0, 20.0),
+                    attribute("minecraft:player.experience", 0.5, 1.0),
+                    attribute("minecraft:player.level", 3.0, 100.0),
+                ],
+                ticks_since_sim_started: 0,
+            }))
+        };
+        world.response(&packet(17));
+        assert_eq!(world.vitals.health, None);
+        world.response(&packet(42));
+        assert_eq!(world.vitals.health, Some(13.0));
+        assert_eq!(world.vitals.max_health, Some(24.0));
+        assert_eq!(world.vitals.hunger, Some(15.0));
+        assert_eq!(world.vitals.experience, Some(0.5));
+        assert_eq!(world.vitals.level, Some(3.0));
+    }
 
     #[test]
     fn death_search_requests_respawn_once_and_rebases_on_server_ready() {
@@ -456,5 +793,67 @@ mod tests {
         committed = retry;
         assert!(committed.initialized);
         assert!(committed.response(&spawn).is_none());
+    }
+
+    #[test]
+    fn tracks_world_state_weather_and_game_rules() {
+        use bedrock::protocol::v662::packets::{GameRulesChangedPacket, LevelEventPacket};
+        use bedrock::protocol::v844::types::{GameRuleChanged, GameRulesChangedPacketData, Type};
+
+        let mut world = WorldInit::default();
+        let rain_start = Protocol::LevelEventPacket(Box::new(LevelEventPacket {
+            event_id: 3001,
+            position: (0.0, 0.0, 0.0),
+            data: 32768,
+        }));
+        assert!(world.response(&rain_start).is_none());
+        assert!(world.raining);
+        assert!((world.rain_level - 0.5).abs() < 0.01);
+
+        let thunder_start = Protocol::LevelEventPacket(Box::new(LevelEventPacket {
+            event_id: 3002,
+            position: (0.0, 0.0, 0.0),
+            data: 65535,
+        }));
+        assert!(world.response(&thunder_start).is_none());
+        assert!(world.thundering);
+        assert!((world.lightning_level - 1.0).abs() < 0.01);
+
+        let rules = Protocol::GameRulesChangedPacket(Box::new(GameRulesChangedPacket {
+            rules_data: GameRulesChangedPacketData {
+                rules_list: vec![
+                    GameRuleChanged {
+                        rule_name: "keepInventory".into(),
+                        can_be_modified_by_player: true,
+                        rule_type: Type::Bool(true),
+                    },
+                    GameRuleChanged {
+                        rule_name: "randomTickSpeed".into(),
+                        can_be_modified_by_player: true,
+                        rule_type: Type::Int(3),
+                    },
+                ],
+            },
+        }));
+        assert!(world.response(&rules).is_none());
+        assert_eq!(world.game_rules.get("keepInventory"), Some(&serde_json::json!(true)));
+        assert_eq!(world.game_rules.get("randomTickSpeed"), Some(&serde_json::json!(3)));
+
+        let rain_stop = Protocol::LevelEventPacket(Box::new(LevelEventPacket {
+            event_id: 3003,
+            position: (0.0, 0.0, 0.0),
+            data: 0,
+        }));
+        let thunder_stop = Protocol::LevelEventPacket(Box::new(LevelEventPacket {
+            event_id: 3004,
+            position: (0.0, 0.0, 0.0),
+            data: 0,
+        }));
+        world.response(&rain_stop);
+        world.response(&thunder_stop);
+        assert!(!world.raining);
+        assert!(!world.thundering);
+        assert_eq!(world.rain_level, 0.0);
+        assert_eq!(world.lightning_level, 0.0);
     }
 }

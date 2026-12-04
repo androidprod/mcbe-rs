@@ -26,6 +26,9 @@ pub enum TextKind {
 pub struct TextMessageDto {
     pub kind: TextKind,
     pub source: Option<String>,
+    /// Local receiving player. The packet does not specify the entire audience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_by: Option<String>,
     pub text: String,
     pub localize: bool,
     pub filtered: bool,

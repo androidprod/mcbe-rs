@@ -107,3 +107,22 @@ test("disposal rejects pending commands and ignores events from the old socket",
   assert.deepEqual(events, [{ type: "world_reset" }]);
   await assert.rejects(client.getStatus(), /client disposed/);
 });
+
+test("getObservation uses /observation HTTP fallback and WebSocket when open", async (t) => {
+  const sockets = mockSocket(t);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.endsWith("/observation")) return Response.json({ result: { connected: false, phase: "Initialized" } });
+    return new Response(null, { status: 404 });
+  });
+  const client = createWebSocketClient({ ...options, token: "test" });
+  t.after(() => client.dispose());
+  assert.deepEqual(await client.getObservation(), { connected: false, phase: "Initialized" });
+
+  await Promise.resolve();
+  const [socket] = sockets;
+  socket.open();
+  const obsPromise = client.getObservation();
+  assert.deepEqual(socket.lastCommand, { id: 1, op: "observation" });
+  socket.onmessage({ data: JSON.stringify({ id: 1, result: { connected: true, sprinting: true } }) });
+  assert.deepEqual(await obsPromise, { connected: true, sprinting: true });
+});

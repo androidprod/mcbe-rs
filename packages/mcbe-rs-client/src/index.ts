@@ -16,6 +16,7 @@ export interface SessionConfig {
 export interface McbeClient {
   readonly mode: "tauri" | "websocket";
   getStatus(): Promise<StatusPayload>;
+  getObservation?(): Promise<StatusPayload>;
   sendCommand(cmd: Command): Promise<unknown>;
   getTerrain(): Promise<TerrainPayload | null>;
   getBlockState(id: number): Promise<BlockStatePayload | null>;
@@ -209,6 +210,9 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     if (cmd.op === "status") {
       return callHttp("/status");
     }
+    if (cmd.op === "observation") {
+      return callHttp("/observation");
+    }
     if (cmd.op === "terrain") {
       return callHttp("/terrain");
     }
@@ -227,6 +231,9 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     mode: "websocket",
     async getStatus() {
       return (await sendCommand({ op: "status" })) as StatusPayload;
+    },
+    async getObservation() {
+      return (await sendCommand({ op: "observation" })) as StatusPayload;
     },
     sendCommand,
     async getTerrain() {

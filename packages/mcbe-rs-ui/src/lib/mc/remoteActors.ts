@@ -13,6 +13,7 @@ type Model = {
   gait: { joint: THREE.Object3D; base: number; sign: number }[];
   gaitPhase: number;
   gaitAmount: number;
+  hurtUntil: number;
 };
 const NO_ACTORS: RemoteActorPayload[] = [];
 
@@ -75,7 +76,13 @@ export class RemoteActors {
       size = new THREE.Vector3(0.94, 1.8, 0.54);
     }
     this.group.add(mesh);
-    return { kind, template, mesh, size, target: new THREE.Vector3(), yaw: 0, gait, gaitPhase: 0, gaitAmount: 0 };
+    return { kind, template, mesh, size, target: new THREE.Vector3(), yaw: 0, gait, gaitPhase: 0, gaitAmount: 0, hurtUntil: 0 };
+  }
+
+  /** Flash the actor white when it takes damage. `now` is performance.now(). */
+  hurt(id: string, now: number) {
+    const model = this.models.get(id);
+    if (model) model.hurtUntil = now + 220;
   }
 
   update(
@@ -118,10 +125,19 @@ export class RemoteActors {
         this.models.delete(id);
       }
     }
+    const now = performance.now();
     for (const model of this.models.values()) {
       const { x, z } = model.mesh.position;
       model.mesh.position.lerp(model.target, 1 - Math.exp(-14 * dt));
       model.mesh.rotation.y = model.yaw;
+      const hurting = now < model.hurtUntil;
+      const hurtAlpha = hurting ? (model.hurtUntil - now) / 220 : 0;
+      model.mesh.traverse((child) => {
+        if (child instanceof THREE.Mesh && child.material) {
+          child.material.emissive.setHex(0xff2222);
+          child.material.emissiveIntensity = hurtAlpha;
+        }
+      });
       if (model.gait.length) {
         // Visual gait is driven by observed movement, never by local mob AI.
         const distance = Math.hypot(model.mesh.position.x - x, model.mesh.position.z - z);

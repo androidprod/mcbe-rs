@@ -24,19 +24,40 @@ const WS_PROTOCOL: &str = "mcbe-rs-v1";
 struct WsAuthProtocol(String);
 
 pub fn router(controller: Controller, token: String) -> Router {
+    router_with_auth(controller, Some(token))
+}
+
+/// Build the HTTP, WebSocket, MCP (`/mcp`), and embedded WebUI router.
+/// Pass `token = None` only when `--no-auth` bypass mode is explicitly enabled on loopback.
+pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router {
+    let mcp_state = crate::mcp::McpHttpState::new(controller.clone());
+    let mcp_routes = Router::new()
+        .route(
+            "/mcp",
+            post(crate::mcp::http_post)
+                .get(crate::mcp::http_get)
+                .delete(crate::mcp::http_delete)
+                .options(crate::mcp::http_options),
+        )
+        .layer(DefaultBodyLimit::max(65536))
+        .with_state(mcp_state);
+
+    let expected_header = token.as_deref().map(|t| format!("Bearer {t}"));
     let api_routes = Router::new()
         .route("/command", post(command))
         .route("/status", get(status))
+        .route("/observation", get(observation))
         .route("/api-info", get(api_info))
         .route("/terrain", get(terrain))
         .route("/block-states/{id}", get(block_state))
         .route("/ws", get(upgrade))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
+        .with_state(controller)
+        .merge(mcp_routes)
         .layer(middleware::from_fn_with_state(
-            format!("Bearer {token}"),
+            expected_header,
             authorize,
-        ))
-        .with_state(controller);
+        ));
 
     attach_static_assets(api_routes, token)
 }
@@ -90,7 +111,7 @@ async fn serve_embedded(uri: axum::http::Uri) -> Response {
     }
 }
 
-fn attach_static_assets(router: Router, token: String) -> Router {
+fn attach_static_assets(router: Router, token: Option<String>) -> Router {
     let disable_session_token = std::env::var("MCBE_API_DISABLE_SESSION_TOKEN")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let trusted_web_origins = std::env::var("MCBE_WEBUI_ORIGIN").unwrap_or_default();
@@ -185,7 +206,7 @@ fn attach_static_assets(router: Router, token: String) -> Router {
                     ([
                         (axum::http::header::CACHE_CONTROL, "no-store"),
                         (axum::http::header::CONTENT_TYPE, "application/json"),
-                    ], json!({"token": token}).to_string()).into_response()
+                    ], json!({"token": token.as_deref().unwrap_or("no-auth")}).to_string()).into_response()
                 }
             }),
         )
@@ -240,21 +261,79 @@ fn websocket_token<'a>(headers: &'a HeaderMap, token: &str) -> Option<&'a str> {
 }
 
 async fn authorize(
-    State(expected): State<String>,
+    State(expected): State<Option<String>>,
     headers: HeaderMap,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let bearer_ok = headers.get(AUTHORIZATION).map(|h| h.as_bytes()) == Some(expected.as_bytes());
-    let token = expected.strip_prefix("Bearer ").unwrap_or_default();
-    let ws_auth = if req.uri().path() == "/ws" { websocket_token(&headers, token) } else { None };
-    if !bearer_ok && ws_auth.is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let is_mcp_path = req.uri().path() == "/mcp";
+    let is_mcp_preflight = is_mcp_path && req.method() == axum::http::Method::OPTIONS;
+    let origin_header = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(expected) = expected.as_deref() {
+        let bearer_ok = headers.get(AUTHORIZATION).map(|h| h.as_bytes()) == Some(expected.as_bytes());
+        let token = expected.strip_prefix("Bearer ").unwrap_or_default();
+        let ws_auth = if req.uri().path() == "/ws" { websocket_token(&headers, token) } else { None };
+        if !is_mcp_preflight && !bearer_ok && ws_auth.is_none() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if let Some(protocol) = ws_auth {
+            req.extensions_mut().insert(WsAuthProtocol(protocol.to_owned()));
+        }
     }
-    if let Some(protocol) = ws_auth {
-        req.extensions_mut().insert(WsAuthProtocol(protocol.to_owned()));
+    let mut res = next.run(req).await;
+    if is_mcp_path
+        && let Some(origin) = origin_header
+    {
+        let allowed_extra = std::env::var("MCBE_WEBUI_ORIGIN").unwrap_or_default();
+        if is_trusted_cors_origin(&origin, &allowed_extra)
+            && let Ok(val) = axum::http::HeaderValue::from_str(&origin)
+        {
+            let h = res.headers_mut();
+            h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            h.insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Origin"));
+            h.insert(
+                axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                axum::http::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+            );
+            h.insert(
+                axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                axum::http::HeaderValue::from_static(
+                    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-Id",
+                ),
+            );
+            h.insert(
+                axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                axum::http::HeaderValue::from_static("Mcp-Session-Id"),
+            );
+        }
     }
-    next.run(req).await
+    res
+}
+
+fn is_trusted_cors_origin(origin: &str, extra_allowed: &str) -> bool {
+    if origin.is_empty() {
+        return false;
+    }
+    if extra_allowed
+        .split(',')
+        .map(str::trim)
+        .any(|allowed| !allowed.is_empty() && allowed == origin)
+    {
+        return true;
+    }
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or("");
+    let host = if rest.starts_with('[') {
+        rest.split(']').next().map(|s| format!("{s}]")).unwrap_or_default()
+    } else {
+        rest.split(':').next().unwrap_or("").to_owned()
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 async fn command(
@@ -278,6 +357,10 @@ async fn command(
 
 async fn status(bot: State<Controller>) -> (StatusCode, Json<Value>) {
     command(bot, Json(Command::Status)).await
+}
+
+async fn observation(bot: State<Controller>) -> (StatusCode, Json<Value>) {
+    command(bot, Json(Command::Observation)).await
 }
 
 async fn api_info(bot: State<Controller>) -> (StatusCode, Json<Value>) {
@@ -334,23 +417,45 @@ async fn send_ws(socket: &mut WebSocket, payload: Value) -> bool {
 
 async fn socket_loop(mut socket: WebSocket, bot: Controller) {
     let mut events = bot.subscribe();
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<(Option<Value>, Command)>(32);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Value>(32);
+    let worker = tokio::spawn(async move {
+        while let Some((id, cmd)) = cmd_rx.recv().await {
+            let mut response = command(State(bot.clone()), Json(cmd)).await.1.0;
+            if let Some(id) = id {
+                response["id"] = id;
+            }
+            if reply_tx.send(response).await.is_err() {
+                break;
+            }
+        }
+    });
     loop {
         tokio::select! {
             msg = socket.recv() => {
                 let Some(Ok(msg)) = msg else { break };
-                let response = match msg {
+                match msg {
                     Message::Text(text) => match parse_ws_command(&text) {
                         Ok((id, cmd)) => {
-                            let mut response = command(State(bot.clone()), Json(cmd)).await.1.0;
-                            if let Some(id) = id { response["id"] = id; }
-                            response
+                            if cmd_tx.try_send((id.clone(), cmd)).is_err() {
+                                let err = ws_error("unavailable", "command queue full", id);
+                                if !send_ws(&mut socket, err).await { break; }
+                            }
                         }
-                        Err(error) => error,
+                        Err(error) => {
+                            if !send_ws(&mut socket, error).await { break; }
+                        }
                     },
-                    Message::Binary(_) => ws_error("invalid_request", "expected a JSON text frame", None),
+                    Message::Binary(_) => {
+                        let err = ws_error("invalid_request", "expected a JSON text frame", None);
+                        if !send_ws(&mut socket, err).await { break; }
+                    }
                     Message::Close(_) => break,
                     _ => continue,
-                };
+                }
+            }
+            reply = reply_rx.recv() => {
+                let Some(response) = reply else { break };
                 if !send_ws(&mut socket, response).await { break; }
             }
             ev = events.recv() => {
@@ -364,6 +469,8 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller) {
             }
         }
     }
+    drop(cmd_tx);
+    worker.abort();
 }
 
 #[cfg(test)]
@@ -389,11 +496,145 @@ mod tests {
     }
 
     #[test]
+    fn websocket_parses_ai_and_gameplay_commands() {
+        assert!(matches!(
+            parse_ws_command(r#"{"id":"obs","op":"observation"}"#).unwrap().1,
+            Command::Observation
+        ));
+        assert!(matches!(
+            parse_ws_command(r#"{"op":"look_at","target":[1.0,64.0,2.0]}"#).unwrap().1,
+            Command::LookAt { .. }
+        ));
+        assert!(matches!(
+            parse_ws_command(r#"{"op":"raycast","max_distance":6.0}"#).unwrap().1,
+            Command::Raycast { max_distance: Some(_) }
+        ));
+        assert!(matches!(
+            parse_ws_command(r#"{"op":"drive","x":0,"z":1,"pitch":0,"yaw":0,"sprint":true}"#).unwrap().1,
+            Command::Drive { sprint: true, sneak: false, .. }
+        ));
+        for raw in [
+            r#"{"op":"get_inventory"}"#,
+            r#"{"op":"equip_armor","slot":0,"armor_slot":"head"}"#,
+            r#"{"op":"craft","item":"oak_planks","count":1}"#,
+            r#"{"op":"drop_item","slot":0,"count":1}"#,
+            r#"{"op":"pickup_items","radius":6.0}"#,
+            r#"{"op":"get_entity_attributes"}"#,
+            r#"{"op":"get_entity_equipment"}"#,
+            r#"{"op":"get_world_time"}"#,
+            r#"{"op":"get_dimension"}"#,
+            r#"{"op":"get_block_entities","radius":16}"#,
+            r#"{"op":"get_nearby_entities","radius":32}"#,
+            r#"{"op":"get_effects"}"#,
+            r#"{"op":"resync_inventory","wait":true,"timeout_ms":1500}"#,
+            r#"{"op":"equip_item","item":"diamond_sword","target":"main_hand"}"#,
+            r#"{"op":"track_entity","runtime_id":"1234","aim":true}"#,
+            r#"{"op":"track_entity","clear":true}"#,
+            r#"{"op":"consume_item","item":"cooked_beef","wait":true}"#,
+            r#"{"op":"get_world_state"}"#,
+            r#"{"op":"find_end_crystals","radius":128}"#,
+            r#"{"op":"track_ender_dragon","aim":true,"projectile_speed":3.0,"projectile_gravity":0.05}"#,
+            r#"{"op":"check_dragon_defeated"}"#,
+        ] {
+            assert!(parse_ws_command(raw).is_ok(), "failed to parse {raw}");
+        }
+    }
+
+    #[test]
     fn websocket_subprotocol_requires_the_actual_token() {
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::SEC_WEBSOCKET_PROTOCOL,
             "other, mcbe-rs-v1, mcbe-rs-auth.616263".parse().unwrap());
         assert_eq!(websocket_token(&headers, "abc"), Some("mcbe-rs-auth.616263"));
         assert_eq!(websocket_token(&headers, "abd"), None);
+    }
+
+    #[tokio::test]
+    async fn api_serves_embedded_webui_and_ai_endpoints_with_auth() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let controller = Controller::start("127.0.0.1:19132".parse().unwrap(), crate::Login::Offline("Test".into()));
+        let app = router(controller, "secret-token".into());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Unauthenticated API calls are rejected
+        assert_eq!(client.get(format!("{base}/observation")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        // Embedded WebUI index is served
+        let index = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        assert!(index.text().await.unwrap().contains("<div id=\"root\">"));
+
+        // Authenticated api-info & observation & ping work
+        let info: Value = client
+            .get(format!("{base}/api-info"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(info["result"]["ai_guide"].is_object());
+        assert!(info["result"]["events"].as_array().unwrap().iter().any(|e| e == "motion_updated"));
+
+        let obs: Value = client
+            .get(format!("{base}/observation"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(obs["result"]["connected"], false);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_auth_router_allows_requests_without_bearer_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let controller = Controller::start("127.0.0.1:19132".parse().unwrap(), crate::Login::Offline("NoAuth".into()));
+        let app = router_with_auth(controller, None);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let obs = client.get(format!("{base}/observation")).send().await.unwrap();
+        assert_eq!(obs.status(), StatusCode::OK);
+        let obs_json: Value = obs.json().await.unwrap();
+        assert_eq!(obs_json["result"]["connected"], false);
+
+        let mcp = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp.status(), StatusCode::OK);
+        let mcp_json: Value = mcp.json().await.unwrap();
+        assert_eq!(mcp_json["result"], json!({}));
+
+        let tok = client
+            .get(format!("{base}/session-token"))
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tok.status(), StatusCode::OK);
+        let tok_json: Value = tok.json().await.unwrap();
+        assert_eq!(tok_json["token"], "no-auth");
+
+        server.abort();
     }
 }

@@ -1,13 +1,14 @@
 import * as THREE from "three";
-import { AIR, BLOCKS, type BlockId } from "./blocks";
+import { isLiquidBlockName } from "./blockVisuals";
 import type { VoxelWorld } from "./world";
-import type { Hit } from "./physics";
+import type { CollisionBox, Hit } from "./physics";
 import { ParticleManager } from "./particles";
 
 type Face = {
   dir: [number, number, number];
   corners: [number, number, number][];
   uvFace: 0 | 1 | 2;
+  shade: number;
 };
 
 const FACES: Face[] = [
@@ -15,39 +16,85 @@ const FACES: Face[] = [
     dir: [0, 1, 0],
     corners: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]],
     uvFace: 0,
+    shade: 1.0,
   },
   {
     dir: [0, -1, 0],
     corners: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
     uvFace: 2,
+    shade: 0.56,
   },
   {
     dir: [0, 0, 1],
     corners: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
     uvFace: 1,
+    shade: 0.86,
   },
   {
     dir: [0, 0, -1],
     corners: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]],
     uvFace: 1,
+    shade: 0.86,
   },
   {
     dir: [1, 0, 0],
     corners: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
     uvFace: 1,
+    shade: 0.72,
   },
   {
     dir: [-1, 0, 0],
     corners: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
     uvFace: 1,
+    shade: 0.72,
   },
 ];
-const HORIZONTAL_UVS = [[0, 1], [1, 1], [1, 0], [0, 0]] as const;
-// Side vertices are wound from the bottom edge to the top edge.
+
 const SIDE_UVS = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
+const DEFAULT_UNIT_BOX: CollisionBox = [0, 0, 0, 1, 1, 1];
+const FULL_BOX_LIST: readonly CollisionBox[] = [DEFAULT_UNIT_BOX];
+const TORCH_BOX_LIST: readonly CollisionBox[] = [[0.4375, 0, 0.4375, 0.5625, 0.625, 0.5625]];
+
+function subBoxUVs(
+  faceIndex: number,
+  x0: number,
+  y0: number,
+  z0: number,
+  x1: number,
+  y1: number,
+  z1: number,
+): readonly [number, number][] {
+  const face = FACES[faceIndex]!;
+  return face.corners.map(([cx, cy, cz]) => {
+    const px = cx ? x1 : x0;
+    const py = cy ? y1 : y0;
+    const pz = cz ? z1 : z0;
+    switch (faceIndex) {
+      case 0: // +Y top
+        return [px, pz];
+      case 1: // -Y bottom
+        return [px, 1 - pz];
+      case 2: // +Z
+        return [px, py];
+      case 3: // -Z
+        return [1 - px, py];
+      case 4: // +X
+        return [1 - pz, py];
+      default: // -X
+        return [pz, py];
+    }
+  });
+}
+
+type AnimatedStrip = {
+  texture: THREE.Texture;
+  frames: number;
+  frame: number;
+};
 
 const textureCache = new Map<string, THREE.Texture | null>();
 const textureWaiters = new Map<string, Set<(texture: THREE.Texture) => void>>();
+const animatedStrips = new Map<string, AnimatedStrip>();
 
 function loadTexture(name: string, onLoad: (texture: THREE.Texture) => void): void {
   if (!name) return;
@@ -65,6 +112,14 @@ function loadTexture(name: string, onLoad: (texture: THREE.Texture) => void): vo
   const tex = loader.load(
     `/mc-textures/blocks/${name.split("/").map(encodeURIComponent).join("/")}.png`,
     (loaded) => {
+      const img = loaded.image as { width?: number; height?: number } | undefined;
+      if (img?.width && img?.height && img.height > img.width && img.height % img.width === 0) {
+        const frames = Math.floor(img.height / img.width);
+        loaded.repeat.set(1, 1 / frames);
+        loaded.offset.set(0, (frames - 1) / frames);
+        loaded.wrapT = THREE.RepeatWrapping;
+        animatedStrips.set(name, { texture: loaded, frames, frame: 0 });
+      }
       loaded.userData.loaded = true;
       for (const notify of textureWaiters.get(name) ?? []) notify(loaded);
       textureWaiters.delete(name);
@@ -82,18 +137,38 @@ function loadTexture(name: string, onLoad: (texture: THREE.Texture) => void): vo
   textureWaiters.set(name, new Set([onLoad]));
 }
 
-function makeMaterial(id: BlockId, face: 0 | 1 | 2): THREE.MeshLambertMaterial {
-  const def = BLOCKS[id];
-  const [r, g, b] = def.color;
+type MaterialSpec = {
+  texture: string;
+  transparent: boolean;
+  alphaTest: boolean;
+  emissive: boolean;
+  doubleSide: boolean;
+  liquid: "water" | "lava" | null;
+};
+
+function makeMaterialFromSpec(spec: MaterialSpec): THREE.MeshLambertMaterial {
+  const tex = spec.texture;
+  const isWater = spec.liquid === "water";
+  const isLava = spec.liquid === "lava";
+  const isClearGlass = tex === "glass";
+  const isGlass = isClearGlass || tex.startsWith("glass_");
+  const opacity = isWater ? 0.78 : isClearGlass ? 0.45 : isGlass ? 0.72 : 1;
   const mat = new THREE.MeshLambertMaterial({
-    color: new THREE.Color(r / 255, g / 255, b / 255),
-    transparent: id === 9,
-    opacity: id === 9 ? 0.45 : 1,
-    alphaTest: id === 7 ? 0.5 : 0,
-    depthWrite: id !== 9,
-    side: id === 7 || id === 9 ? THREE.DoubleSide : THREE.FrontSide,
+    color: new THREE.Color(isWater ? 0x3b76d4 : isLava ? 0xe85a1c : 0xcfcfcf),
+    vertexColors: true,
+    transparent: spec.transparent || isWater || isGlass,
+    opacity,
+    alphaTest: spec.alphaTest || spec.doubleSide ? 0.5 : 0,
+    depthWrite: !(isWater || isGlass),
+    side: spec.doubleSide || spec.transparent || spec.alphaTest ? THREE.DoubleSide : THREE.FrontSide,
+    emissive: isLava
+      ? new THREE.Color(0xd04010)
+      : spec.emissive
+        ? new THREE.Color(0x443318)
+        : new THREE.Color(0x000000),
+    emissiveIntensity: isLava ? 0.6 : spec.liquid ? 0.2 : 0.35,
   });
-  loadTexture(def.textures[face], (map) => {
+  loadTexture(tex, (map) => {
     mat.map = map;
     mat.color.set(0xffffff);
     mat.needsUpdate = true;
@@ -101,7 +176,26 @@ function makeMaterial(id: BlockId, face: 0 | 1 | 2): THREE.MeshLambertMaterial {
   return mat;
 }
 
-type BucketKey = `${BlockId}-${0 | 1 | 2}`;
+type BucketKey = string;
+type Bucket = {
+  spec: MaterialSpec;
+  positions: number[];
+  normals: number[];
+  uvs: number[];
+  colors: number[];
+  indices: number[];
+  vertex: number;
+};
+
+export type SkyEnvironment = {
+  skyColor: THREE.Color;
+  fogColor: THREE.Color;
+  fogNear: number;
+  fogFar: number;
+  hemiIntensity: number;
+  sunIntensity: number;
+  sunPosition: THREE.Vector3;
+};
 
 export class WorldRenderer {
   readonly group = new THREE.Group();
@@ -114,23 +208,40 @@ export class WorldRenderer {
   private dirty = true;
 
   // Sky elements
+  private skyGroup = new THREE.Group();
   private sunMesh: THREE.Mesh;
   private moonMesh: THREE.Mesh;
+  private moonTex: THREE.Texture;
+  private starPoints: THREE.Points;
+  private cloudMesh: THREE.Mesh;
+  private cloudTex: THREE.Texture;
+  private animTimer = 0;
+  private worldTimeTicks = 6000;
+  private underwater: "water" | "lava" | null = null;
+  private readonly skyResult: SkyEnvironment = {
+    skyColor: new THREE.Color(0x78a7ff),
+    fogColor: new THREE.Color(0x78a7ff),
+    fogNear: 28,
+    fogFar: 72,
+    hemiIntensity: 0.9,
+    sunIntensity: 0.85,
+    sunPosition: new THREE.Vector3(24, 48, 16),
+  };
 
   constructor() {
     // 1. Block outline highlight (Bedrock classic 0.002 thin border)
     const geo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.002, 1.002, 1.002));
     this.highlight = new THREE.LineSegments(
       geo,
-      new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.55 }),
+      new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.6 }),
     );
     this.highlight.visible = false;
     this.group.add(this.highlight);
 
     // 2. Crack overlay stages 0-9
-    const crackLoader = new THREE.TextureLoader();
+    const texLoader = new THREE.TextureLoader();
     for (let i = 0; i < 10; i++) {
-      const tex = crackLoader.load(`/mc-textures/environment/destroy_stage_${i}.png`);
+      const tex = texLoader.load(`/mc-textures/environment/destroy_stage_${i}.png`);
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.NearestFilter;
       const mat = new THREE.MeshBasicMaterial({
@@ -152,34 +263,168 @@ export class WorldRenderer {
     // 3. Particles
     this.group.add(this.particles.group);
 
-    // 4. Sun & Moon in the sky
-    const sunTex = crackLoader.load("/mc-textures/environment/sun.png");
-    sunTex.magFilter = THREE.NearestFilter;
-    const sunMat = new THREE.MeshBasicMaterial({
-      map: sunTex,
-      transparent: true,
-      side: THREE.DoubleSide,
-    });
-    this.sunMesh = new THREE.Mesh(new THREE.PlaneGeometry(16, 16), sunMat);
-    this.sunMesh.position.set(60, 110, 30);
-    this.sunMesh.lookAt(0, 0, 0);
-    this.group.add(this.sunMesh);
+    // 4. Sky dome (Sun, Moon with phases, Stars, Clouds)
+    this.group.add(this.skyGroup);
 
-    const moonTex = crackLoader.load("/mc-textures/environment/moon_phases.png");
-    moonTex.magFilter = THREE.NearestFilter;
-    const moonMat = new THREE.MeshBasicMaterial({
-      map: moonTex,
-      transparent: true,
-      side: THREE.DoubleSide,
-    });
-    this.moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), moonMat);
-    this.moonMesh.position.set(-60, -100, -30);
-    this.moonMesh.lookAt(0, 0, 0);
-    this.group.add(this.moonMesh);
+    const sunTex = texLoader.load("/mc-textures/environment/sun.png");
+    sunTex.magFilter = THREE.NearestFilter;
+    sunTex.minFilter = THREE.NearestFilter;
+    sunTex.colorSpace = THREE.SRGBColorSpace;
+    this.sunMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.MeshBasicMaterial({
+        map: sunTex,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    this.skyGroup.add(this.sunMesh);
+
+    this.moonTex = texLoader.load("/mc-textures/environment/moon_phases.png");
+    this.moonTex.magFilter = THREE.NearestFilter;
+    this.moonTex.minFilter = THREE.NearestFilter;
+    this.moonTex.colorSpace = THREE.SRGBColorSpace;
+    this.moonTex.repeat.set(0.25, 0.5);
+    this.moonTex.offset.set(0, 0.5);
+    this.moonMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(14, 14),
+      new THREE.MeshBasicMaterial({
+        map: this.moonTex,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    this.skyGroup.add(this.moonMesh);
+
+    // Stars
+    const starPositions: number[] = [];
+    for (let i = 0; i < 360; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      const r = 112;
+      starPositions.push(
+        r * Math.sin(phi) * Math.cos(theta),
+        r * Math.cos(phi),
+        r * Math.sin(phi) * Math.sin(theta),
+      );
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute("position", new THREE.Float32BufferAttribute(starPositions, 3));
+    this.starPoints = new THREE.Points(
+      starGeo,
+      new THREE.PointsMaterial({
+        color: 0xffffff,
+        size: 0.75,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        fog: false,
+      }),
+    );
+    this.skyGroup.add(this.starPoints);
+
+    // Clouds
+    this.cloudTex = texLoader.load("/mc-textures/environment/clouds.png");
+    this.cloudTex.magFilter = THREE.NearestFilter;
+    this.cloudTex.minFilter = THREE.NearestFilter;
+    this.cloudTex.wrapS = THREE.RepeatWrapping;
+    this.cloudTex.wrapT = THREE.RepeatWrapping;
+    this.cloudTex.repeat.set(2, 2);
+    this.cloudMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(240, 240),
+      new THREE.MeshBasicMaterial({
+        map: this.cloudTex,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        fog: true,
+      }),
+    );
+    this.cloudMesh.rotation.x = -Math.PI / 2;
+    this.cloudMesh.position.y = 58;
+    this.skyGroup.add(this.cloudMesh);
   }
 
   markDirty(): void {
     this.dirty = true;
+  }
+
+  setWorldTime(ticks: number | null | undefined): void {
+    if (typeof ticks === "number" && Number.isFinite(ticks)) {
+      this.worldTimeTicks = ticks;
+    }
+  }
+
+  setUnderwater(liquid: "water" | "lava" | null): void {
+    this.underwater = liquid;
+  }
+
+  computeSky(playerPos: { x: number; y: number; z: number }): SkyEnvironment {
+    this.skyGroup.position.set(playerPos.x, playerPos.y, playerPos.z);
+    const dayTicks = ((this.worldTimeTicks % 24000) + 24000) % 24000;
+    // 0 = sunrise (horizon east), 6000 = noon (zenith), 12000 = sunset, 18000 = midnight
+    const angle = (dayTicks / 24000) * Math.PI * 2;
+    const sunY = Math.sin(angle);
+    const sunX = Math.cos(angle);
+
+    const orbit = 105;
+    this.sunMesh.position.set(sunX * orbit, sunY * orbit, 18);
+    this.sunMesh.lookAt(playerPos.x, playerPos.y, playerPos.z);
+    this.moonMesh.position.set(-sunX * orbit, -sunY * orbit, -18);
+    this.moonMesh.lookAt(playerPos.x, playerPos.y, playerPos.z);
+
+    const moonPhase = Math.floor(((this.worldTimeTicks / 24000) % 8 + 8) % 8);
+    this.moonTex.offset.set((moonPhase % 4) * 0.25, moonPhase < 4 ? 0.5 : 0);
+
+    const daylight = THREE.MathUtils.clamp((sunY + 0.25) / 0.6, 0, 1);
+    const twilight = Math.max(0, 1 - Math.abs(sunY) / 0.28);
+
+    const daySky = new THREE.Color(0x78a7ff);
+    const nightSky = new THREE.Color(0x0a0f1f);
+    const sunsetSky = new THREE.Color(0xd97348);
+
+    const sky = nightSky.clone().lerp(daySky, daylight).lerp(sunsetSky, twilight * 0.45);
+    const fog = sky.clone();
+
+    const starMat = this.starPoints.material as THREE.PointsMaterial;
+    starMat.opacity = THREE.MathUtils.clamp(1 - daylight * 1.4, 0, 0.9);
+    this.starPoints.rotation.z = angle;
+
+    const cloudMat = this.cloudMesh.material as THREE.MeshBasicMaterial;
+    const cloudShade = 0.25 + 0.75 * daylight;
+    cloudMat.color.setRGB(cloudShade, cloudShade, cloudShade);
+
+    if (this.underwater === "water") {
+      this.skyResult.skyColor.set(0x16427a);
+      this.skyResult.fogColor.set(0x16427a);
+      this.skyResult.fogNear = 1.5;
+      this.skyResult.fogFar = 18;
+    } else if (this.underwater === "lava") {
+      this.skyResult.skyColor.set(0x8c2408);
+      this.skyResult.fogColor.set(0x8c2408);
+      this.skyResult.fogNear = 0.5;
+      this.skyResult.fogFar = 7;
+    } else {
+      this.skyResult.skyColor.copy(sky);
+      this.skyResult.fogColor.copy(fog);
+      this.skyResult.fogNear = 28;
+      this.skyResult.fogFar = 72;
+    }
+    this.skyResult.hemiIntensity = 0.35 + 0.62 * daylight;
+    this.skyResult.sunIntensity = 0.2 + 0.75 * daylight;
+    this.skyResult.sunPosition.set(
+      playerPos.x + sunX * 48,
+      playerPos.y + Math.max(8, Math.abs(sunY) * 56),
+      playerPos.z + 18,
+    );
+    return this.skyResult;
   }
 
   rebuild(world: VoxelWorld): void {
@@ -192,42 +437,191 @@ export class WorldRenderer {
       this.mesh = null;
     }
 
-    const buckets = new Map<
-      BucketKey,
-      { positions: number[]; normals: number[]; uvs: number[]; indices: number[]; vertex: number }
-    >();
-
-    const ensure = (key: BucketKey) => {
+    const buckets = new Map<BucketKey, Bucket>();
+    const ensure = (spec: MaterialSpec): Bucket => {
+      const key = `${spec.texture}|${spec.transparent ? 1 : 0}${spec.alphaTest ? 1 : 0}${spec.emissive ? 1 : 0}${spec.doubleSide ? 1 : 0}|${spec.liquid ?? "-"}`;
       let b = buckets.get(key);
       if (!b) {
-        b = { positions: [], normals: [], uvs: [], indices: [], vertex: 0 };
+        b = { spec, positions: [], normals: [], uvs: [], colors: [], indices: [], vertex: 0 };
         buckets.set(key, b);
       }
       return b;
+    };
+
+    const pushQuad = (
+      b: Bucket,
+      corners: readonly [number, number, number][],
+      normal: readonly [number, number, number],
+      uvs: readonly (readonly [number, number])[],
+      r: number,
+      g: number,
+      cBlue: number,
+    ) => {
+      const base = b.vertex;
+      for (let i = 0; i < 4; i++) {
+        const [px, py, pz] = corners[i]!;
+        b.positions.push(px, py, pz);
+        b.normals.push(normal[0], normal[1], normal[2]);
+        b.uvs.push(uvs[i]![0], uvs[i]![1]);
+        b.colors.push(r, g, cBlue);
+      }
+      b.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      b.vertex += 4;
     };
 
     const [minX, minY, minZ, maxX, maxY, maxZ] = world.renderBounds;
     for (let y = minY; y < maxY; y++) {
       for (let z = minZ; z < maxZ; z++) {
         for (let x = minX; x < maxX; x++) {
-          const id = world.get(x, y, z);
-          if (id === AIR) continue;
-          for (const face of FACES) {
-            const [dx, dy, dz] = face.dir;
-            const neighbor = world.get(x + dx, y + dy, z + dz);
-            if (BLOCKS[neighbor]?.solid && neighbor !== 9 && id !== 9) continue;
-            const key: BucketKey = `${id}-${face.uvFace}`;
-            const b = ensure(key);
-            const uvCorners = face.uvFace === 1 ? SIDE_UVS : HORIZONTAL_UVS;
-            const base = b.vertex;
-            for (let i = 0; i < 4; i++) {
-              const [cx, cy, cz] = face.corners[i]!;
-              b.positions.push(x + cx, y + cy, z + cz);
-              b.normals.push(dx, dy, dz);
-              b.uvs.push(...uvCorners[i]!);
+          const visual = world.visualAt(x, y, z);
+          if (visual.name === "air") continue;
+          const tint = visual.tint ?? [255, 255, 255];
+          const tr = tint[0] / 255;
+          const tg = tint[1] / 255;
+          const tb = tint[2] / 255;
+
+          if (visual.kind === "cross") {
+            const b = ensure({
+              texture: visual.textures[1],
+              transparent: visual.transparent,
+              alphaTest: true,
+              emissive: visual.emissive,
+              doubleSide: true,
+              liquid: null,
+            });
+            const shade = 0.92;
+            const r = tr * shade;
+            const g = tg * shade;
+            const bl = tb * shade;
+            pushQuad(
+              b,
+              [[x + 0.15, y, z + 0.15], [x + 0.85, y, z + 0.85], [x + 0.85, y + 0.88, z + 0.85], [x + 0.15, y + 0.88, z + 0.15]],
+              [0, 1, 0],
+              SIDE_UVS,
+              r,
+              g,
+              bl,
+            );
+            pushQuad(
+              b,
+              [[x + 0.85, y, z + 0.15], [x + 0.15, y, z + 0.85], [x + 0.15, y + 0.88, z + 0.85], [x + 0.85, y + 0.88, z + 0.15]],
+              [0, 1, 0],
+              SIDE_UVS,
+              r,
+              g,
+              bl,
+            );
+          } else {
+            const liquidKind = isLiquidBlockName(visual.name);
+            let boxes: readonly CollisionBox[];
+            if (visual.kind === "torch") {
+              boxes = TORCH_BOX_LIST;
+            } else if (visual.kind === "liquid") {
+              const above = world.visualAt(x, y + 1, z);
+              const aboveSame =
+                isLiquidBlockName(above.name) === liquidKind ||
+                (liquidKind === "water" && world.isWaterloggedAt(x, y + 1, z));
+              boxes = [[0, 0, 0, 1, aboveSame ? 1 : 0.875, 1]];
+            } else if (visual.boxes && visual.boxes.length > 0) {
+              boxes = visual.boxes;
+            } else {
+              boxes = FULL_BOX_LIST;
             }
-            b.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-            b.vertex += 4;
+
+            const doubleSide =
+              visual.kind === "torch" || visual.transparent || visual.alphaTest;
+
+            for (const [x0, y0, z0, x1, y1, z1] of boxes) {
+              const isFull =
+                x0 <= 1e-4 &&
+                y0 <= 1e-4 &&
+                z0 <= 1e-4 &&
+                x1 >= 1 - 1e-4 &&
+                y1 >= 1 - 1e-4 &&
+                z1 >= 1 - 1e-4;
+
+              for (let faceIdx = 0; faceIdx < FACES.length; faceIdx++) {
+                const face = FACES[faceIdx]!;
+                const [dx, dy, dz] = face.dir;
+                if (isFull && !visual.transparent && !visual.alphaTest && world.isOpaqueFullCube(x + dx, y + dy, z + dz)) {
+                  continue;
+                }
+                const neighborVisual = world.visualAt(x + dx, y + dy, z + dz);
+                if (visual.kind === "liquid") {
+                  const neighborLiquid =
+                    isLiquidBlockName(neighborVisual.name) ??
+                    (world.isWaterloggedAt(x + dx, y + dy, z + dz) ? "water" : null);
+                  if (neighborLiquid === liquidKind) continue;
+                }
+                if (visual.transparent && neighborVisual.name === visual.name) continue;
+
+                const b = ensure({
+                  texture: visual.textures[face.uvFace] || visual.textures[1],
+                  transparent: visual.transparent,
+                  alphaTest: visual.alphaTest,
+                  emissive: visual.emissive,
+                  doubleSide,
+                  liquid: visual.kind === "liquid" ? liquidKind : null,
+                });
+                const uvs = isFull
+                  ? face.uvFace === 1
+                    ? SIDE_UVS
+                    : [[0, 1], [1, 1], [1, 0], [0, 0]] as const
+                  : subBoxUVs(faceIdx, x0, y0, z0, x1, y1, z1);
+                const corners: [number, number, number][] = face.corners.map(([cx, cy, cz]) => [
+                  x + (cx === 0 ? x0 : x1),
+                  y + (cy === 0 ? y0 : y1),
+                  z + (cz === 0 ? z0 : z1),
+                ]);
+                pushQuad(
+                  b,
+                  corners,
+                  face.dir,
+                  uvs,
+                  tr * face.shade,
+                  tg * face.shade,
+                  tb * face.shade,
+                );
+              }
+            }
+          }
+
+          if (world.isWaterloggedAt(x, y, z) && visual.kind !== "liquid") {
+            const aboveWater =
+              world.isWaterloggedAt(x, y + 1, z) ||
+              isLiquidBlockName(world.visualAt(x, y + 1, z).name) === "water";
+            const wy1 = aboveWater ? 1 : 0.875;
+            const b = ensure({
+              texture: "water_still",
+              transparent: true,
+              alphaTest: false,
+              emissive: false,
+              doubleSide: true,
+              liquid: "water",
+            });
+            for (let faceIdx = 0; faceIdx < FACES.length; faceIdx++) {
+              const face = FACES[faceIdx]!;
+              const [dx, dy, dz] = face.dir;
+              const nWater =
+                world.isWaterloggedAt(x + dx, y + dy, z + dz) ||
+                isLiquidBlockName(world.visualAt(x + dx, y + dy, z + dz).name) === "water";
+              if (nWater || world.isOpaqueFullCube(x + dx, y + dy, z + dz)) continue;
+              const uvs = subBoxUVs(faceIdx, 0.002, 0.002, 0.002, 0.998, wy1, 0.998);
+              const corners: [number, number, number][] = face.corners.map(([cx, cy, cz]) => [
+                x + (cx === 0 ? 0.002 : 0.998),
+                y + (cy === 0 ? 0.002 : wy1),
+                z + (cz === 0 ? 0.002 : 0.998),
+              ]);
+              pushQuad(
+                b,
+                corners,
+                face.dir,
+                uvs,
+                (68 / 255) * face.shade,
+                (140 / 255) * face.shade,
+                (248 / 255) * face.shade,
+              );
+            }
           }
         }
       }
@@ -243,6 +637,7 @@ export class WorldRenderer {
     const allPos = new Float32Array(vertices * 3);
     const allNorm = new Float32Array(vertices * 3);
     const allUv = new Float32Array(vertices * 2);
+    const allColor = new Float32Array(vertices * 3);
     const allIdx = vertices <= 65_536 ? new Uint16Array(indexCount) : new Uint32Array(indexCount);
     const mats: THREE.MeshLambertMaterial[] = [];
     let vOffset = 0;
@@ -250,19 +645,17 @@ export class WorldRenderer {
 
     for (const [key, b] of buckets) {
       if (b.indices.length === 0) continue;
-      const [idStr, faceStr] = key.split("-") as [string, string];
-      const id = Number(idStr) as BlockId;
-      const face = Number(faceStr) as 0 | 1 | 2;
       const start = iOffset;
       for (let i = 0; i < b.indices.length; i++) allIdx[iOffset + i] = b.indices[i] + vOffset;
       allPos.set(b.positions, vOffset * 3);
       allNorm.set(b.normals, vOffset * 3);
       allUv.set(b.uvs, vOffset * 2);
+      allColor.set(b.colors, vOffset * 3);
       const count = b.indices.length;
       geometry.addGroup(start, count, mats.length);
       let material = this.materials.get(key);
       if (!material) {
-        material = makeMaterial(id, face);
+        material = makeMaterialFromSpec(b.spec);
         this.materials.set(key, material);
       }
       mats.push(material);
@@ -273,6 +666,7 @@ export class WorldRenderer {
     geometry.setAttribute("position", new THREE.BufferAttribute(allPos, 3));
     geometry.setAttribute("normal", new THREE.BufferAttribute(allNorm, 3));
     geometry.setAttribute("uv", new THREE.BufferAttribute(allUv, 2));
+    geometry.setAttribute("color", new THREE.BufferAttribute(allColor, 3));
     geometry.setIndex(new THREE.BufferAttribute(allIdx, 1));
 
     this.mesh = new THREE.Mesh(geometry, mats);
@@ -284,8 +678,18 @@ export class WorldRenderer {
       this.highlight.visible = false;
       return;
     }
+    const [x0, y0, z0, x1, y1, z1] = hit.box ?? DEFAULT_UNIT_BOX;
     this.highlight.visible = true;
-    this.highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+    this.highlight.position.set(
+      hit.x + (x0 + x1) * 0.5,
+      hit.y + (y0 + y1) * 0.5,
+      hit.z + (z0 + z1) * 0.5,
+    );
+    this.highlight.scale.set(
+      Math.max(0.05, x1 - x0),
+      Math.max(0.05, y1 - y0),
+      Math.max(0.05, z1 - z0),
+    );
   }
 
   /** Set cracking progress on target block (progress: 0..1, null = clear) */
@@ -294,9 +698,19 @@ export class WorldRenderer {
       this.crackMesh.visible = false;
       return;
     }
+    const [x0, y0, z0, x1, y1, z1] = hit.box ?? DEFAULT_UNIT_BOX;
     const stage = Math.min(9, Math.floor(progress * 10));
     this.crackMesh.visible = true;
-    this.crackMesh.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+    this.crackMesh.position.set(
+      hit.x + (x0 + x1) * 0.5,
+      hit.y + (y0 + y1) * 0.5,
+      hit.z + (z0 + z1) * 0.5,
+    );
+    this.crackMesh.scale.set(
+      Math.max(0.05, x1 - x0),
+      Math.max(0.05, y1 - y0),
+      Math.max(0.05, z1 - z0),
+    );
     const mat = this.crackMaterials[stage];
     if (mat) {
       this.crackMesh.material = mat;
@@ -305,6 +719,15 @@ export class WorldRenderer {
 
   update(dt: number): void {
     this.particles.update(dt);
+    this.cloudTex.offset.x = (this.cloudTex.offset.x + dt * 0.004) % 1;
+    this.animTimer += dt;
+    if (this.animTimer >= 0.1) {
+      this.animTimer = 0;
+      for (const strip of animatedStrips.values()) {
+        strip.frame = (strip.frame + 1) % strip.frames;
+        strip.texture.offset.y = (strip.frames - 1 - strip.frame) / strip.frames;
+      }
+    }
   }
 
   dispose(): void {
@@ -325,5 +748,11 @@ export class WorldRenderer {
     (this.sunMesh.material as THREE.Material).dispose();
     this.moonMesh.geometry.dispose();
     (this.moonMesh.material as THREE.Material).dispose();
+    this.moonTex.dispose();
+    this.starPoints.geometry.dispose();
+    (this.starPoints.material as THREE.Material).dispose();
+    this.cloudMesh.geometry.dispose();
+    (this.cloudMesh.material as THREE.Material).dispose();
+    this.cloudTex.dispose();
   }
 }

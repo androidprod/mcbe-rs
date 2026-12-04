@@ -1,5 +1,11 @@
 import * as THREE from "three";
-import { BLOCKS, type BlockId } from "./blocks";
+import { AIR, BLOCKS, blockByName, type BlockId } from "./blocks";
+import {
+  isCatalogBlockName,
+  resolveAnyTexturePath,
+  resolveBlockVisual,
+  type ResolvedBlockVisual,
+} from "./blockVisuals";
 
 export class FirstPersonHand {
   readonly scene = new THREE.Scene();
@@ -8,10 +14,11 @@ export class FirstPersonHand {
   private itemGroup = new THREE.Group();
   private armMesh: THREE.Mesh | null = null;
   private blockMesh: THREE.Mesh | null = null;
+  private spriteMesh: THREE.Mesh | null = null;
 
   private currentBlockId: BlockId = 1;
+  private currentItemKey = "";
   private equipProgress = 1; // 1 = fully equipped, 0 = retracted
-  private equipTarget = 1;
   private swingProgress = 1; // 0..1
   private isSwinging = false;
   private bobPhase = 0;
@@ -41,20 +48,14 @@ export class FirstPersonHand {
   }
 
   private createSteveArm() {
-    // Steve's arm: width 0.12, height 0.38, depth 0.12
     const geo = new THREE.BoxGeometry(0.13, 0.42, 0.13);
-
-    // Steve arm colors: top sleeve teal (0x00a8aa), forearm skin tone (0xc58c67)
-    // Vertex colors for sleeve vs skin
     const pos = geo.attributes.position;
     const colors: number[] = [];
     for (let i = 0; i < pos.count; i++) {
       const y = pos.getY(i);
       if (y > 0.05) {
-        // Cyan sleeve
         colors.push(0x00 / 255, 0xaa / 255, 0xaa / 255);
       } else {
-        // Skin
         colors.push(0xdb / 255, 0x9a / 255, 0x76 / 255);
       }
     }
@@ -70,17 +71,85 @@ export class FirstPersonHand {
     this.itemGroup.add(this.armMesh);
   }
 
-  setBlock(id: BlockId) {
-    if (this.currentBlockId === id && (id === 0 || this.blockMesh)) return;
-    this.currentBlockId = id;
+  /** Equip either a 3D block or a 2D Bedrock item sprite (or empty Steve arm). */
+  setHeldItem(itemName?: string | null, blockName?: string | null) {
+    const blockId = blockByName(blockName ?? itemName ?? undefined);
+    if (blockId !== AIR) {
+      this.currentItemKey = "";
+      this.setBlock(blockId);
+      return;
+    }
+    const candidateBlock = blockName ?? itemName;
+    if (candidateBlock && isCatalogBlockName(candidateBlock) && !/(?:_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle)$/.test(candidateBlock.replace(/^minecraft:/, ""))) {
+      const visual = resolveBlockVisual(candidateBlock);
+      const key = `block:${visual.key}`;
+      if (key === this.currentItemKey && this.blockMesh) return;
+      this.setVisualBlock(visual, key);
+      return;
+    }
+    const key = itemName ?? "";
+    if (key === this.currentItemKey && (key === "" || this.spriteMesh)) return;
+    this.currentItemKey = key;
+    this.currentBlockId = AIR;
+    this.equipProgress = 0;
+    this.disposeBlock();
+    this.disposeSprite();
 
-    // Start equip dip animation
+    const texUrl = resolveAnyTexturePath(itemName, blockName);
+    if (!texUrl) {
+      if (this.armMesh) this.armMesh.visible = true;
+      return;
+    }
+    if (this.armMesh) this.armMesh.visible = false;
+
+    const geo = new THREE.PlaneGeometry(0.32, 0.32);
+    const mat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      alphaTest: 0.4,
+      side: THREE.DoubleSide,
+      color: 0xffffff,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(0.02, 0.03, 0.02);
+    mesh.rotation.set(-0.2, -0.75, 0.15);
+    mesh.visible = false;
+    this.spriteMesh = mesh;
+    this.itemGroup.add(mesh);
+
+    new THREE.TextureLoader().load(
+      texUrl,
+      (tex) => {
+        if (this.spriteMesh !== mesh) {
+          tex.dispose();
+          return;
+        }
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        mat.map = tex;
+        mat.needsUpdate = true;
+        mesh.visible = true;
+      },
+      undefined,
+      () => {
+        if (this.spriteMesh === mesh) {
+          this.disposeSprite();
+          if (this.armMesh) this.armMesh.visible = true;
+        }
+      },
+    );
+  }
+
+  setBlock(id: BlockId) {
+    if (this.currentBlockId === id && !this.spriteMesh && (id === 0 || this.blockMesh)) return;
+    this.currentBlockId = id;
+    this.currentItemKey = "";
     this.equipProgress = 0;
 
     this.disposeBlock();
+    this.disposeSprite();
 
     if (id === 0) {
-      // Empty hand -> show arm
       if (this.armMesh) this.armMesh.visible = true;
       return;
     }
@@ -90,48 +159,121 @@ export class FirstPersonHand {
     const def = BLOCKS[id];
     if (!def) return;
 
-    // Create 3D held block cube
-    const geo = new THREE.BoxGeometry(0.24, 0.24, 0.24);
+    const height =
+      def.renderKind === "slab_bottom" || def.renderKind === "slab_top"
+        ? 0.12
+        : def.renderKind === "path"
+          ? 0.22
+          : 0.24;
+    const geo = new THREE.BoxGeometry(0.24, height, 0.24);
     const loader = new THREE.TextureLoader();
 
-    // 6 faces: px, nx, py, ny, pz, nz
-    // textures order in def: [top, side, bottom]
     const texNames = [
-      def.textures[1], // side
-      def.textures[1], // side
-      def.textures[0], // top
-      def.textures[2], // bottom
-      def.textures[1], // side
-      def.textures[1], // side
+      def.textures[1],
+      def.textures[1],
+      def.textures[0],
+      def.textures[2],
+      def.textures[1],
+      def.textures[1],
     ];
 
     const materials: THREE.MeshLambertMaterial[] = texNames.map((texName) => {
       const [r, g, b] = def.color;
       const material = new THREE.MeshLambertMaterial({
         color: new THREE.Color(r / 255, g / 255, b / 255),
-        transparent: id === 9,
-        opacity: id === 9 ? 0.45 : 1,
-        alphaTest: id === 7 ? 0.5 : 0,
-        depthWrite: id !== 9,
+        transparent: Boolean(def.transparent) || id === 9 || id === 15,
+        opacity: id === 9 ? 0.45 : id === 15 ? 0.78 : 1,
+        alphaTest: def.alphaTest || id === 7 ? 0.5 : 0,
+        depthWrite: id !== 9 && id !== 15,
       });
+      if (!texName) return material;
       const path = texName.split("/").map(encodeURIComponent).join("/");
       loader.load(`/mc-textures/blocks/${path}.png`, (tex) => {
         if (this.blockMesh?.material !== materials) {
           tex.dispose();
           return;
         }
+        const img = tex.image as { width?: number; height?: number } | undefined;
+        if (img?.width && img?.height && img.height > img.width && img.height % img.width === 0) {
+          const frames = Math.floor(img.height / img.width);
+          tex.repeat.set(1, 1 / frames);
+          tex.offset.set(0, (frames - 1) / frames);
+        }
         tex.magFilter = THREE.NearestFilter;
         tex.minFilter = THREE.NearestFilter;
         tex.colorSpace = THREE.SRGBColorSpace;
         material.map = tex;
-        material.color.set(0xffffff);
+        const tint = def.tint;
+        if (tint) {
+          material.color.setRGB(tint[0] / 255, tint[1] / 255, tint[2] / 255);
+        } else {
+          material.color.set(0xffffff);
+        }
         material.needsUpdate = true;
       });
       return material;
     });
 
     this.blockMesh = new THREE.Mesh(geo, materials);
-    // Minecraft classic held block isometric angle
+    this.blockMesh.position.set(0.02, 0, 0);
+    this.blockMesh.rotation.set(0.35, -0.65, 0.15);
+    this.itemGroup.add(this.blockMesh);
+  }
+
+  private setVisualBlock(visual: ResolvedBlockVisual, key: string) {
+    this.currentBlockId = AIR;
+    this.currentItemKey = key;
+    this.equipProgress = 0;
+    this.disposeBlock();
+    this.disposeSprite();
+    if (this.armMesh) this.armMesh.visible = false;
+
+    const firstBox = visual.boxes?.[0];
+    const height = firstBox ? Math.max(0.05, Math.min(0.24, (firstBox[4] - firstBox[1]) * 0.24)) : 0.24;
+    const geo = new THREE.BoxGeometry(0.24, height, 0.24);
+    const loader = new THREE.TextureLoader();
+    const texNames = [
+      visual.textures[1],
+      visual.textures[1],
+      visual.textures[0],
+      visual.textures[2],
+      visual.textures[1],
+      visual.textures[1],
+    ];
+    const materials: THREE.MeshLambertMaterial[] = texNames.map((texName) => {
+      const tint = visual.tint ?? [200, 200, 200];
+      const material = new THREE.MeshLambertMaterial({
+        color: new THREE.Color(tint[0] / 255, tint[1] / 255, tint[2] / 255),
+        transparent: visual.transparent,
+        alphaTest: visual.alphaTest ? 0.5 : 0,
+        depthWrite: !visual.transparent,
+      });
+      if (!texName) return material;
+      const path = texName.split("/").map(encodeURIComponent).join("/");
+      loader.load(`/mc-textures/blocks/${path}.png`, (tex) => {
+        if (this.blockMesh?.material !== materials) {
+          tex.dispose();
+          return;
+        }
+        const img = tex.image as { width?: number; height?: number } | undefined;
+        if (img?.width && img?.height && img.height > img.width && img.height % img.width === 0) {
+          const frames = Math.floor(img.height / img.width);
+          tex.repeat.set(1, 1 / frames);
+          tex.offset.set(0, (frames - 1) / frames);
+        }
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        material.map = tex;
+        material.color.set(
+          visual.tint ? new THREE.Color(visual.tint[0] / 255, visual.tint[1] / 255, visual.tint[2] / 255) : 0xffffff,
+        );
+        material.needsUpdate = true;
+      });
+      return material;
+    });
+
+    this.blockMesh = new THREE.Mesh(geo, materials);
     this.blockMesh.position.set(0.02, 0, 0);
     this.blockMesh.rotation.set(0.35, -0.65, 0.15);
     this.itemGroup.add(this.blockMesh);
@@ -149,26 +291,22 @@ export class FirstPersonHand {
   }
 
   update(dt: number, isMoving: boolean, isSprinting: boolean) {
-    // Equip dip transition
     if (this.equipProgress < 1) {
       this.equipProgress = Math.min(1, this.equipProgress + dt * 5);
     }
 
-    // Walking bobbing
     if (isMoving) {
       this.bobPhase += dt * (isSprinting ? 14 : 9.5);
     } else {
-      // Decay bobbing smoothly to 0
       this.bobPhase += dt * 2;
     }
 
     const bobX = Math.sin(this.bobPhase) * (isMoving ? 0.016 : 0.003);
     const bobY = Math.abs(Math.sin(this.bobPhase)) * (isMoving ? 0.016 : 0.003);
 
-    // Swing animation progression
     let swingSin = 0;
     if (this.isSwinging) {
-      this.swingProgress += dt * 4.2; // ~0.24s duration
+      this.swingProgress += dt * 4.2;
       if (this.swingProgress >= 1) {
         this.swingProgress = 1;
         this.isSwinging = false;
@@ -176,15 +314,12 @@ export class FirstPersonHand {
       swingSin = Math.sin(this.swingProgress * Math.PI);
     }
 
-    // Equip dip curve
     const equipOffset = (1 - this.equipProgress) * -0.35;
 
-    // Apply combined transforms to root
     this.root.position.x = this.baseX + bobX - swingSin * 0.08;
     this.root.position.y = this.baseY + bobY + equipOffset - swingSin * 0.12;
     this.root.position.z = this.baseZ + swingSin * 0.1;
 
-    // Swing rotations
     this.root.rotation.x = swingSin * 0.75;
     this.root.rotation.y = -swingSin * 0.45;
     this.root.rotation.z = swingSin * 0.35;
@@ -210,8 +345,20 @@ export class FirstPersonHand {
     }
   }
 
+  private disposeSprite() {
+    const mesh = this.spriteMesh;
+    if (!mesh) return;
+    this.spriteMesh = null;
+    this.itemGroup.remove(mesh);
+    mesh.geometry.dispose();
+    const mat = mesh.material as THREE.MeshBasicMaterial;
+    mat.map?.dispose();
+    mat.dispose();
+  }
+
   dispose() {
     this.disposeBlock();
+    this.disposeSprite();
     if (this.armMesh) {
       this.armMesh.geometry.dispose();
       (this.armMesh.material as THREE.Material).dispose();

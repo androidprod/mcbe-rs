@@ -56,9 +56,41 @@ pub trait CollisionWorld {
     fn block(&self, x: i32, y: i32, z: i32) -> BlockCollision;
 }
 
-/// Standard standing-player eye offset. Sneaking, swimming and riding require
-/// different offsets and are not modeled by the standing physics state.
+/// Standard player bounding-box dimensions (Bedrock Edition).
+pub const PLAYER_HALF_WIDTH: f32 = 0.3;
+pub const STANDING_HEIGHT: f32 = 1.8;
+pub const SNEAKING_HEIGHT: f32 = 1.5;
+
+/// Standard standing and sneaking player eye offsets.
 pub const STANDING_EYE_HEIGHT: f32 = 1.62;
+
+/// Advance elytra velocity by one tick from the current view and velocity.
+pub(crate) fn glide_velocity((mut x, mut y, mut z): (f32, f32, f32), pitch: f32, yaw: f32) -> (f32, f32, f32) {
+    let (sin_pitch, cos_pitch) = pitch.to_radians().sin_cos();
+    let (sin_yaw, cos_yaw) = yaw.to_radians().sin_cos();
+    let (forward_x, forward_z) = (-sin_yaw, cos_yaw);
+    let horizontal_speed = x.hypot(z);
+    let lift = cos_pitch * cos_pitch;
+    y += lift * 0.06 - 0.08;
+    if y < 0.0 && cos_pitch > f32::EPSILON {
+        let dive = -y * 0.1 * lift;
+        x += forward_x * dive;
+        y += dive;
+        z += forward_z * dive;
+    }
+    if sin_pitch < 0.0 && cos_pitch > f32::EPSILON {
+        let climb = horizontal_speed * -sin_pitch * 0.04;
+        x -= forward_x * climb;
+        y += climb * 3.2;
+        z -= forward_z * climb;
+    }
+    if cos_pitch > f32::EPSILON {
+        x += (forward_x * horizontal_speed - x) * 0.1;
+        z += (forward_z * horizontal_speed - z) * 0.1;
+    }
+    (x * 0.99, y * 0.98, z * 0.99)
+}
+pub const SNEAKING_EYE_HEIGHT: f32 = 1.27;
 
 /// The world has not supplied enough block data to advance physics safely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,20 +121,47 @@ impl VerticalMotion {
 
     /// Position to report in an eye-level movement packet.
     pub fn eye_position(&self) -> (f32, f32, f32) {
-        (self.feet.0, self.feet.1 + STANDING_EYE_HEIGHT, self.feet.2)
+        self.eye_position_with_offset(STANDING_EYE_HEIGHT)
     }
 
-    /// Advance one 20 Hz tick, stopping at a known floor surface. If any block
-    /// needed for the step is unknown, leave the state unchanged.
+    /// Position to report in an eye-level movement packet with explicit eye height offset.
+    pub fn eye_position_with_offset(&self, eye_offset: f32) -> (f32, f32, f32) {
+        (self.feet.0, self.feet.1 + eye_offset, self.feet.2)
+    }
+
+    /// World-space bounding box `[min_x, min_y, min_z, max_x, max_y, max_z]` at current feet.
+    pub fn aabb(&self, sneaking: bool) -> [f32; 6] {
+        let h = if sneaking { SNEAKING_HEIGHT } else { STANDING_HEIGHT };
+        [
+            self.feet.0 - PLAYER_HALF_WIDTH,
+            self.feet.1,
+            self.feet.2 - PLAYER_HALF_WIDTH,
+            self.feet.0 + PLAYER_HALF_WIDTH,
+            self.feet.1 + h,
+            self.feet.2 + PLAYER_HALF_WIDTH,
+        ]
+    }
+
+    /// Advance one 20 Hz tick with explicit hitbox height (`1.8` standing, `1.5` sneaking).
     pub fn step(&mut self, world: &impl CollisionWorld) -> Result<(), MissingCollisionData> {
+        self.step_with_height(world, STANDING_HEIGHT)
+    }
+
+    /// Advance one 20 Hz tick, stopping at a known floor surface or ceiling using `height`.
+    /// If any block needed for the step is unknown, leave the state unchanged.
+    pub fn step_with_height(
+        &mut self,
+        world: &impl CollisionWorld,
+        height: f32,
+    ) -> Result<(), MissingCollisionData> {
         let (x, y, z) = self.feet;
         if !x.is_finite() || !y.is_finite() || !z.is_finite() || !self.velocity_y.is_finite() {
             return Err(MissingCollisionData);
         }
         let velocity = ((self.velocity_y - 0.08) * 0.98).max(-3.92);
         let next_y = y + velocity;
-        let (min_x, max_x) = ((x - 0.3).floor() as i32, (x + 0.3).floor() as i32);
-        let (min_z, max_z) = ((z - 0.3).floor() as i32, (z + 0.3).floor() as i32);
+        let (min_x, max_x) = ((x - PLAYER_HALF_WIDTH).floor() as i32, (x + PLAYER_HALF_WIDTH).floor() as i32);
+        let (min_z, max_z) = ((z - PLAYER_HALF_WIDTH).floor() as i32, (z + PLAYER_HALF_WIDTH).floor() as i32);
 
         if velocity < 0.0 {
             // Check every block top crossed in this tick, from highest to lowest.
@@ -135,8 +194,8 @@ impl VerticalMotion {
             }
         }
         if velocity > 0.0 {
-            let head = y + 1.8;
-            for ceiling in (head.floor() as i32)..=((next_y + 1.8).floor() as i32) {
+            let head = y + height;
+            for ceiling in (head.floor() as i32)..=((next_y + height).floor() as i32) {
                 let mut lowest: Option<f32> = None;
                 for bx in min_x..=max_x {
                     for bz in min_z..=max_z {
@@ -146,7 +205,7 @@ impl VerticalMotion {
                                 block
                                     .intervals(x - bx as f32, z - bz as f32, |lo, _| {
                                         let bottom = ceiling as f32 + lo;
-                                        if head <= bottom && bottom <= next_y + 1.8 {
+                                        if head <= bottom && bottom <= next_y + height {
                                             lowest =
                                                 Some(lowest.map_or(bottom, |old| old.min(bottom)));
                                         }
@@ -157,7 +216,7 @@ impl VerticalMotion {
                     }
                 }
                 if let Some(bottom) = lowest {
-                    self.feet.1 = bottom - 1.8;
+                    self.feet.1 = bottom - height;
                     self.velocity_y = 0.0;
                     self.on_ground = false;
                     return Ok(());
@@ -284,5 +343,14 @@ mod tests {
         let before = player;
         assert_eq!(player.step(&Missing), Err(MissingCollisionData));
         assert_eq!(player, before);
+    }
+
+    #[test]
+    fn elytra_converts_a_level_descent_to_forward_speed() {
+        let (x, y, z) = glide_velocity((0.0, 0.0, 0.0), 0.0, 0.0);
+        assert_eq!(x, 0.0);
+        assert!(y < 0.0 && z > 0.0);
+        let (x, _, z) = glide_velocity((0.0, 0.0, 0.0), 0.0, 90.0);
+        assert!(x < 0.0 && z.abs() < 0.00001);
     }
 }

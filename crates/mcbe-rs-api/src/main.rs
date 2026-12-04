@@ -21,25 +21,48 @@ async fn main() -> Result<()> {
         address.ip().is_loopback(),
         "MCBE_API_BIND must be a loopback address"
     );
-    let token = mcbe_rs_core::storage::api_token()?;
-    if matches!(args.as_slice(), [mode] if mode=="mcp") {
-        return mcp::stdio(address, token).await;
+    let no_auth_flag = args.iter().any(|arg| arg == "--no-auth");
+    let no_auth_env = std::env::var("MCBE_API_NO_AUTH")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let no_auth = no_auth_flag || no_auth_env;
+    let cmd_args: Vec<String> = args.into_iter().filter(|arg| arg != "--no-auth").collect();
+    let token = if no_auth {
+        None
+    } else {
+        Some(mcbe_rs_core::storage::api_token()?)
+    };
+    if matches!(cmd_args.as_slice(), [mode, flag] if mode == "mcp" && flag == "--stdio") {
+        return mcp::stdio(address, token.unwrap_or_else(|| "no-auth".into())).await;
     }
-    let (target, login) = match args.as_slice() {
+    let (mcp_mode, target, login) = match cmd_args.as_slice() {
         [mode, target, flag, name]
-            if mode == "serve" && flag == "--offline" && !name.trim().is_empty() =>
+            if (mode == "serve" || mode == "mcp")
+                && flag == "--offline"
+                && !name.trim().is_empty() =>
         {
-            (target, Login::Offline(name.clone()))
+            (mode == "mcp", target, Login::Offline(name.clone()))
         }
-        [mode, target, flag] if mode == "serve" && flag == "--online" => {
-            (target, Login::CachedOnline)
+        [mode, target, flag]
+            if (mode == "serve" || mode == "mcp") && flag == "--online" =>
+        {
+            (mode == "mcp", target, Login::CachedOnline)
         }
         _ => bail!("{USAGE}"),
     };
     let bot = Controller::start(target.parse().context("use Bedrock IP:port")?, login);
     let listener = tokio::net::TcpListener::bind(address).await?;
-    eprintln!("mcbe-rs-api listening on {}", listener.local_addr()?);
-    axum::serve(listener, web::router(bot, token))
+    let bound = listener.local_addr()?;
+    if no_auth {
+        eprintln!(
+            "WARNING: authentication disabled (--no-auth); any local client or forwarded tunnel has full control"
+        );
+    }
+    if mcp_mode {
+        eprintln!("mcbe-rs-api MCP listening on http://{bound}/mcp");
+    } else {
+        eprintln!("mcbe-rs-api listening on http://{bound} (MCP: http://{bound}/mcp)");
+    }
+    axum::serve(listener, web::router_with_auth(bot, token))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -55,6 +78,7 @@ mod tests {
             assert!(super::USAGE.contains(&format!(r#""op":"{op}""#)), "missing {op}");
         }
         assert!(super::USAGE.contains("Authorization: Bearer"));
+        assert!(super::USAGE.contains("--no-auth"));
         assert!(super::USAGE.contains("events_lagged"));
     }
 }

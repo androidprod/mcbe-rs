@@ -29,10 +29,16 @@ export class ParticleManager {
   }
 
   /** Spawn break particles (debris cubes) */
-  spawnBreakParticles(x: number, y: number, z: number, blockId: BlockId) {
+  spawnBreakParticles(
+    x: number,
+    y: number,
+    z: number,
+    blockId: BlockId,
+    fallbackRgb?: readonly [number, number, number] | null,
+  ) {
     const def = BLOCKS[blockId];
-    if (!def || blockId === 0) return;
-    const [r, g, b] = def.color;
+    if ((!def || blockId === 0) && !fallbackRgb) return;
+    const [r, g, b] = fallbackRgb ?? def?.color ?? [140, 140, 140];
     const color = new THREE.Color(r / 255, g / 255, b / 255);
 
     const count = 14;

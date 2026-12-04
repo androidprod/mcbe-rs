@@ -21,6 +21,29 @@ pub enum SessionEvent {
     PlayerChanged(Option<PlayerSnapshot>),
     /// The world was cleared by StartGame or a dimension change.
     WorldReset,
+    /// A full main-inventory content packet was received. This is not proof
+    /// that a particular resynchronization request has completed.
+    InventoryContentReceived,
+    InventoryRequestResult { request_id: i32, success: bool, synchronized: bool },
+    /// Server roster entry added or removed. The initial roster also emits additions.
+    PlayerRosterChanged { uuid: String, name: Option<String>, listed: bool },
+    /// A server spawn packet made an entity visible to the client.
+    EntitySpawned { runtime_id: u64, unique_id: i64, kind: String },
+    /// A server removal packet. An ID lookup may be unavailable for untracked entities.
+    EntityRemoved { runtime_id: Option<u64>, unique_id: i64 },
+    /// An item entity appeared. Its original owner is not provided.
+    ItemSpawned { runtime_id: u64, unique_id: i64, feet: (f32, f32, f32), item: Option<serde_json::Value> },
+    /// The server reported collection by the specified actor.
+    ItemPickedUp { runtime_id: u64, collector_runtime_id: u64, item: Option<serde_json::Value> },
+    /// The server reported an entity death.
+    EntityDied { runtime_id: u64 },
+    /// The server returned the result of a command request.
+    CommandOutput { request_id: String, success_count: u32, messages: Vec<serde_json::Value> },
+    /// The server sent a world time value.
+    TimeUpdated {
+        /// Raw time value from the server, in game ticks.
+        time: i32,
+    },
     /// A sub-chunk response was processed (including empty or cached responses).
     ///
     /// The count is the total retained after processing, not the number of
@@ -28,6 +51,20 @@ pub enum SessionEvent {
     SubChunksReceived {
         /// Number of decoded sub-chunks currently retained.
         loaded_sub_chunks: usize,
+    },
+    /// A block storage layer was changed by the server. This notification is
+    /// not itself a complete voxel snapshot: the chunk may not be retained.
+    BlockUpdated {
+        /// Block X coordinate.
+        x: i32,
+        /// Block Y coordinate.
+        y: i32,
+        /// Block Z coordinate.
+        z: i32,
+        /// Runtime block state ID after the change.
+        runtime_id: u32,
+        /// Storage layer from the packet; layer zero is the primary layer.
+        layer: u32,
     },
 }
 
@@ -69,6 +106,16 @@ impl EventCursor {
             events.push(SessionEvent::PlayerChanged(snapshot.player));
         }
         match &packet {
+            Protocol::CommandOutputPacket(output) => {
+                events.push(SessionEvent::CommandOutput {
+                    request_id: output.origin_data.command_uuid.to_string(),
+                    success_count: output.success_count,
+                    messages: output.output_messages.iter().map(|message| serde_json::json!({
+                        "message_id": message.message_id,
+                        "parameters": message.parameters,
+                    })).collect(),
+                });
+            }
             Protocol::TextPacket(text) => {
                 events.push(SessionEvent::TextReceived(TextMessage::from_packet(text)));
             }
@@ -80,9 +127,35 @@ impl EventCursor {
             Protocol::StartGamePacket(_) | Protocol::ChangeDimensionPacket(_) => {
                 events.push(SessionEvent::WorldReset);
             }
+            Protocol::SetTimePacket(time) => {
+                events.push(SessionEvent::TimeUpdated { time: time.time });
+            }
+            Protocol::InventoryContentPacket(content) if content.inventory_id == 0 => {
+                events.push(SessionEvent::InventoryContentReceived);
+            }
             Protocol::SubChunkPacket(_) => {
                 events.push(SessionEvent::SubChunksReceived {
                     loaded_sub_chunks: snapshot.loaded_sub_chunks,
+                });
+            }
+            Protocol::UpdateBlockPacket(update) => {
+                let p = &update.block_position;
+                events.push(SessionEvent::BlockUpdated {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    runtime_id: update.block_runtime_id,
+                    layer: update.layer,
+                });
+            }
+            Protocol::UpdateBlockSyncedPacket(update) => {
+                let p = &update.block_position;
+                events.push(SessionEvent::BlockUpdated {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    runtime_id: update.block_runtime_id,
+                    layer: update.later,
                 });
             }
             _ => {}
@@ -121,9 +194,92 @@ mod tests {
     }
 
     #[test]
+    fn inventory_content_event_only_reports_main_inventory() {
+        use bedrock::protocol::v1001::packets::InventoryContentPacket;
+        use bedrock::protocol::v729::types::FullContainerName;
+        use bedrock::protocol::v2225::enums::ContainerEnumName;
+        let mut cursor = EventCursor::new(initial());
+        let packet = |inventory_id| Protocol::InventoryContentPacket(Box::new(
+            InventoryContentPacket {
+                inventory_id,
+                slots: vec![],
+                container_name_data: FullContainerName {
+                    container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                    dynamic_id: None,
+                },
+                storage_item: crate::inventory::empty_stack(),
+            }
+        ));
+        assert!(cursor.update(initial(), packet(120)).events.is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                cursor.update(initial(), packet(0)).events,
+                [SessionEvent::InventoryContentReceived]
+            );
+        }
+    }
+
+    #[test]
+    fn block_update_event_preserves_packet_layer_and_position() {
+        use bedrock::protocol::v662::packets::UpdateBlockPacket;
+        use bedrock::protocol::v944::types::NetworkBlockPosition;
+
+        let mut cursor = EventCursor::new(initial());
+        let packet = Protocol::UpdateBlockPacket(Box::new(UpdateBlockPacket {
+            block_position: NetworkBlockPosition { x: -17, y: -2, z: 32 },
+            block_runtime_id: 42,
+            flags: 0,
+            layer: 1,
+        }));
+        assert_eq!(
+            cursor.update(initial(), packet).events,
+            [SessionEvent::BlockUpdated {
+                x: -17,
+                y: -2,
+                z: 32,
+                runtime_id: 42,
+                layer: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn synced_block_packet_emits_block_update_with_its_layer() {
+        use bedrock::protocol::v662::{enums::ActorBlockSyncMessageID, packets::UpdateBlockSyncedPacket};
+        use bedrock::protocol::v944::types::NetworkBlockPosition;
+
+        let packet = Protocol::UpdateBlockSyncedPacket(Box::new(UpdateBlockSyncedPacket {
+            block_position: NetworkBlockPosition { x: -1, y: 64, z: 0 },
+            block_runtime_id: 42,
+            flags: 0,
+            later: 1,
+            unique_actor_id: 7,
+            actor_sync_message: ActorBlockSyncMessageID::Destroy,
+        }));
+        assert_eq!(
+            EventCursor::new(initial()).update(initial(), packet).events,
+            [SessionEvent::BlockUpdated { x: -1, y: 64, z: 0, runtime_id: 42, layer: 1 }]
+        );
+    }
+
+    #[test]
     fn unchanged_state_does_not_emit_duplicate_notifications() {
         let mut cursor = EventCursor::new(initial());
         assert!(cursor.update(initial(), packet()).events.is_empty());
+    }
+
+    #[test]
+    fn time_packets_emit_the_server_value_even_when_snapshot_is_unchanged() {
+        use bedrock::protocol::v662::packets::SetTimePacket;
+
+        let mut cursor = EventCursor::new(initial());
+        for time in [-1, 0, 24_001] {
+            let packet = Protocol::SetTimePacket(Box::new(SetTimePacket { time }));
+            assert_eq!(
+                cursor.update(initial(), packet).events,
+                [SessionEvent::TimeUpdated { time }]
+            );
+        }
     }
 
     #[test]
