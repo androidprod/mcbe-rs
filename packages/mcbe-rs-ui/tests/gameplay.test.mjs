@@ -229,6 +229,39 @@ test("sneak uses 1.5 hitbox height, prevents ledge falls, and locks crouch under
   assert.ok(Math.abs(box[4] - box[1] - 1.5) < 1e-6);
 });
 
+test("1.5-tall fence blocks horizontal walking at ground level and in its upper half", () => {
+  const fenceWorld = {
+    isSolid: () => false,
+    collisionBoxes: (x, y, z) => {
+      if (y === 0) return [[0, 0, 0, 1, 1, 1]];
+      if (x === 0 && y === 1 && z === -1) return [[0.375, 0, 0.375, 0.625, 1.5, 0.625]];
+      return [];
+    },
+    spawnPoint: () => ({ x: 0.5, y: 2.62, z: 0.5 }),
+  };
+
+  // Grounded player walking into the fence cannot step up onto 1.5-tall fence.
+  const groundBody = bodyOnFloor();
+  for (let i = 0; i < 60; i++) {
+    stepPlayer(fenceWorld, groundBody, { ...idle, forward: 1 }, 1 / 120);
+  }
+  assert.ok(groundBody.pos.z >= -0.0751, `expected grounded fence collision, z=${groundBody.pos.z}`);
+
+  // Airborne player at y=2.0 (above fence cell y=1) is still blocked by the fence's 1.5 upper half.
+  const airBody = {
+    pos: { x: 0.5, y: 3.62, z: 0.2 },
+    vel: { x: 0, y: 0, z: 0 },
+    yaw: 0,
+    pitch: 0,
+    onGround: false,
+    sneaking: false,
+  };
+  for (let i = 0; i < 30; i++) {
+    stepPlayer(fenceWorld, airBody, { ...idle, forward: 1 }, 1 / 120);
+  }
+  assert.ok(airBody.pos.z >= -0.0751, `expected upper half of fence to block player, z=${airBody.pos.z}`);
+});
+
 test("water swim-up and climbable ladder physics work without falling", () => {
   const poolWorld = {
     isSolid: (_x, y) => y === 0,

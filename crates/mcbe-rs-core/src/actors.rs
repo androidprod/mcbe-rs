@@ -5,6 +5,7 @@ use bedrock::protocol::v975::enums::ActorEvent;
 use bedrock::protocol::v2193::packets::BossEventUpdateType;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 const MAX_TRACKED_ACTORS: usize = 2048;
 
@@ -162,6 +163,12 @@ pub struct RemoteActor {
     pub yaw: f32,
     pub health: Option<f32>,
     pub max_health: Option<f32>,
+    /// Live entity scale from `ActorDataIDs::Reserved038` (default `1.0`).
+    pub scale: f32,
+    /// Live unscaled bounding-box width from `ActorDataIDs::Reserved053`, if sent by the server.
+    pub bb_width: Option<f32>,
+    /// Live unscaled bounding-box height from `ActorDataIDs::Reserved054`, if sent by the server.
+    pub bb_height: Option<f32>,
     pub(crate) unique_id: i64,
 }
 
@@ -171,9 +178,47 @@ impl RemoteActor {
         classify_actor_kind(&self.kind)
     }
 
-    /// Approximate Bedrock hitbox `(half_width, height)` for raycasting and melee AABB reach.
+    /// Official Bedrock hitbox `(half_width, height)` for raycasting and melee AABB reach.
+    ///
+    /// Uses live server-sent `ActorData` (`BoundingBoxWidth`, `BoundingBoxHeight`, `Scale`)
+    /// when available, otherwise falls back to Behavior Pack / Vanilla 1.26.60 `minecraft:collision_box`.
     pub fn dimensions(&self) -> (f32, f32) {
-        actor_dimensions(&self.kind)
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        if let (Some(w), Some(h)) = (self.bb_width, self.bb_height)
+            && w.is_finite()
+            && h.is_finite()
+            && w > 0.0
+            && h > 0.0
+        {
+            return ((w * scale) * 0.5, h * scale);
+        }
+        if let Some(hb) = crate::registry::resolve_entity_hitbox(&self.kind) {
+            let eff_scale = if (scale - 1.0).abs() > 1e-4 {
+                scale
+            } else {
+                hb.scale
+            };
+            return ((hb.width * eff_scale) * 0.5, hb.height * eff_scale);
+        }
+        let (hw, h) = actor_dimensions(&self.kind);
+        (hw * scale, h * scale)
+    }
+
+    /// World-space AABB `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub fn bounding_box(&self) -> [f32; 6] {
+        let (hw, h) = self.dimensions();
+        [
+            self.feet.0 - hw,
+            self.feet.1,
+            self.feet.2 - hw,
+            self.feet.0 + hw,
+            self.feet.1 + h,
+            self.feet.2 + hw,
+        ]
     }
 
     /// Center of this actor's bounding box `(x, feet_y + height/2, z)`.
@@ -222,29 +267,32 @@ pub fn classify_actor_kind(kind: &str) -> ActorCategory {
 }
 
 pub fn actor_dimensions(kind: &str) -> (f32, f32) {
-    match kind.strip_prefix("minecraft:").unwrap_or(kind) {
-        "ender_dragon" => (4.0, 4.0),
-        "ender_crystal" => (1.0, 2.0),
-        "wither" => (0.9, 3.5),
-        "warden" => (0.7, 2.9),
-        "iron_golem" | "ravager" => (0.95, 2.7),
-        "enderman" | "creaking" => (0.4, 2.9),
-        "ghast" | "happy_ghast" => (2.0, 4.0),
-        "elder_guardian" => (1.0, 2.0),
-        "spider" | "cave_spider" => (0.7, 0.9),
-        "dragon_fireball" | "fireball" | "wither_skull" | "wither_skull_dangerous" => (0.5, 1.0),
-        "area_effect_cloud" => (2.0, 0.6),
-        "arrow" | "thrown_trident" | "snowball" | "egg" | "ender_pearl" => (0.25, 0.5),
-        "chicken" | "rabbit" | "bee" | "frog" | "endermite" | "silverfish" => (0.3, 0.7),
-        "pig" | "sheep" | "wolf" | "cat" | "fox" | "goat" => (0.45, 0.95),
-        "cow" | "mooshroom" | "horse" | "donkey" | "mule" | "llama" => (0.55, 1.5),
-        "player" => (0.35, 1.8),
-        _ => (0.45, 1.8),
+    if let Some(hb) = crate::registry::resolve_entity_hitbox(kind) {
+        return (hb.half_width, hb.effective_height);
     }
-}
-
-fn should_track_actor(kind: &str, has_health: bool) -> bool {
-    has_health || is_rideable(kind) || !matches!(classify_actor_kind(kind), ActorCategory::Other)
+    match kind.strip_prefix("minecraft:").unwrap_or(kind) {
+        "ender_dragon" => (6.5, 4.0),
+        "ender_crystal" => (1.0, 2.0),
+        "wither" => (0.5, 3.0),
+        "warden" => (0.45, 2.9),
+        "iron_golem" => (0.7, 2.9),
+        "ravager" => (0.975, 2.2),
+        "enderman" | "creaking" => (0.3, 2.9),
+        "ghast" | "happy_ghast" => (2.0, 4.0),
+        "elder_guardian" => (0.99875, 1.9975),
+        "spider" => (0.7, 0.9),
+        "cave_spider" => (0.35, 0.5),
+        "dragon_fireball" | "fireball" | "wither_skull" | "wither_skull_dangerous" => (0.155, 0.31),
+        "area_effect_cloud" => (1.0, 0.5),
+        "arrow" | "thrown_trident" | "snowball" | "egg" | "ender_pearl" => (0.125, 0.25),
+        "chicken" => (0.3, 0.8),
+        "rabbit" | "bee" | "frog" | "endermite" | "silverfish" => (0.3, 0.5),
+        "pig" | "sheep" | "wolf" | "cat" | "fox" | "goat" => (0.45, 0.9),
+        "cow" | "mooshroom" => (0.45, 1.3),
+        "horse" | "donkey" | "mule" | "llama" => (0.7, 1.6),
+        "player" => (0.3, 1.8),
+        _ => (0.3, 1.8),
+    }
 }
 
 pub(crate) fn is_rideable(kind: &str) -> bool {
@@ -254,7 +302,30 @@ pub(crate) fn is_rideable(kind: &str) -> bool {
         || kind.ends_with("_boat") || kind.ends_with("_raft")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ActorExtraMetadata {
+    pub pitch: f32,
+    pub head_yaw: f32,
+    pub nametag: Option<String>,
+    pub variant: Option<i32>,
+    pub mark_variant: Option<i32>,
+    pub skin_id: Option<i32>,
+    pub color_index: Option<i8>,
+    pub swell: Option<i32>,
+    pub painting: Option<String>,
+    pub flags_extended: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlayerSkinRecord {
+    pub rgba_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub slim_arms: bool,
+    pub revision: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BossBarState {
     pub name: String,
     pub health_percent: f32,
@@ -272,12 +343,18 @@ pub(crate) struct Actors {
     actors: BTreeMap<u64, RemoteActor>,
     player_identities: BTreeMap<u64, PlayerIdentity>,
     player_roster: BTreeMap<uuid::Uuid, PlayerIdentity>,
+    player_skins: BTreeMap<uuid::Uuid, PlayerSkinRecord>,
+    skin_revision: u32,
     flags: BTreeMap<u64, i64>,
+    extra: BTreeMap<u64, ActorExtraMetadata>,
+    air_supply: BTreeMap<u64, (Option<i16>, Option<i16>)>,
     items: BTreeMap<u64, TrackedItemActor>,
     attributes: BTreeMap<u64, BTreeMap<String, TrackedAttribute>>,
     effects: BTreeMap<u64, BTreeMap<i32, TrackedEffect>>,
     equipment: BTreeMap<u64, ActorEquipmentRaw>,
     boss_bars: BTreeMap<i64, BossBarState>,
+    next_xp_orb_id: u64,
+    temporary_orbs: BTreeMap<u64, Instant>,
     pub(crate) dragon_ever_seen: bool,
     pub(crate) dragon_death_observed: bool,
     pub(crate) dragon_boss_percent: Option<f32>,
@@ -296,21 +373,190 @@ impl Actors {
         self.flags.get(&id).copied()
     }
 
+    pub(crate) fn extra(&self, id: u64) -> Option<&ActorExtraMetadata> {
+        self.extra.get(&id)
+    }
+
+    pub(crate) fn air_supply(&self, id: u64) -> (Option<u16>, Option<u16>) {
+        let Some(&(air, max_air)) = self.air_supply.get(&id) else {
+            return (None, None);
+        };
+        (
+            air.map(|v| v.max(0) as u16),
+            max_air.filter(|&v| v > 0).map(|v| v as u16),
+        )
+    }
+
+    pub(crate) fn player_skin(&self, uuid: &uuid::Uuid) -> Option<&PlayerSkinRecord> {
+        self.player_skins.get(uuid)
+    }
+
+    pub(crate) fn boss_bars(&self) -> impl Iterator<Item = (&i64, &BossBarState)> {
+        self.boss_bars.iter()
+    }
+
+    fn record_skin(
+        &mut self,
+        uuid: uuid::Uuid,
+        skin: &bedrock::protocol::v2225::types::SerializedSkin<Protocol>,
+    ) {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let w = skin.skin_image_width;
+        let h = skin.skin_image_height;
+        let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if (w == 64 || w == 128)
+            && (h == 32 || h == 64 || h == 128)
+            && expected > 0
+            && skin.skin_image_bytes.len() == expected
+            && (self.player_skins.len() < 256 || self.player_skins.contains_key(&uuid))
+        {
+            let slim = format!("{:?}", skin.arm_size).to_ascii_lowercase().contains("slim");
+            let record = PlayerSkinRecord {
+                rgba_base64: STANDARD.encode(&skin.skin_image_bytes),
+                width: w,
+                height: h,
+                slim_arms: slim,
+                revision: self.player_skins.get(&uuid).map_or(0, |skin| skin.revision),
+            };
+            if self.player_skins.get(&uuid) != Some(&record) {
+                self.skin_revision = self.skin_revision.wrapping_add(1);
+                self.player_skins.insert(uuid, PlayerSkinRecord {
+                    revision: self.skin_revision,
+                    ..record
+                });
+            }
+        }
+    }
+
     fn observe_flags(&mut self, id: u64, metadata: &[bedrock::protocol::v662::types::DataItem<Protocol>]) {
         use bedrock::protocol::v924::enums::ActorDataIDs;
         use bedrock::protocol::v2168::enums::DataItemType;
-        let flags = metadata.iter().find_map(|entry| match (&entry.data_item_id, &entry.data_item_type) {
-            // Metadata property 0 is the low-order entity flags word.
-            (ActorDataIDs::Reserved0, DataItemType::Int64(flags)) => Some(*flags),
-            _ => None,
-        });
+        let mut flags = None;
+        let mut flags_ext = None;
+        let mut scale = None;
+        let mut bb_width = None;
+        let mut bb_height = None;
+        let mut air_cur = None;
+        let mut air_max = None;
+        let mut nametag = None;
+        let mut variant = None;
+        let mut mark_variant = None;
+        let mut skin_id = None;
+        let mut color_idx = None;
+        let mut swell = None;
+        for entry in metadata {
+            match (&entry.data_item_id, &entry.data_item_type) {
+                // Metadata property 0 is the low-order entity flags word.
+                (ActorDataIDs::Reserved0, DataItemType::Int64(v)) => flags = Some(*v),
+                // Metadata property 92 is the extended flags word (bits 64..127).
+                (ActorDataIDs::Reserved092, DataItemType::Int64(v)) => flags_ext = Some(*v),
+                // Property 2 is entity variant (Int).
+                (ActorDataIDs::Variant, DataItemType::Int(v)) => variant = Some(*v),
+                (ActorDataIDs::MarkVariant, DataItemType::Int(v)) => mark_variant = Some(*v),
+                (ActorDataIDs::SkinId, DataItemType::Int(v)) => skin_id = Some(*v),
+                // Property 3 is color index (Byte, e.g. sheep wool / collar color).
+                (ActorDataIDs::ColorIndex, DataItemType::Byte(v)) => color_idx = Some(*v),
+                // Property 4 is custom nametag (String).
+                (ActorDataIDs::Name, DataItemType::String(s)) => nametag = Some(s.clone()),
+                // Property 7 & 42 are AirSupply and AirSupplyMax (Short, in ticks).
+                (ActorDataIDs::AirSupply, DataItemType::Short(v)) => air_cur = Some(*v),
+                (ActorDataIDs::AirSupplyMax, DataItemType::Short(v)) => air_max = Some(*v),
+                // Property 19 / 55 is creeper swell / TNT fuse ticks.
+                (ActorDataIDs::Swell | ActorDataIDs::FuseTime, DataItemType::Int(v)) => {
+                    swell = Some(*v);
+                }
+                // Property 38 is entity scale (Float).
+                (ActorDataIDs::Reserved038, DataItemType::Float(v))
+                    if v.is_finite() && *v > 0.0 =>
+                {
+                    scale = Some(*v);
+                }
+                // Property 53 is unscaled bounding box width (Float).
+                (ActorDataIDs::Reserved053, DataItemType::Float(v))
+                    if v.is_finite() && *v > 0.0 =>
+                {
+                    bb_width = Some(*v);
+                }
+                // Property 54 is unscaled bounding box height (Float).
+                (ActorDataIDs::Reserved054, DataItemType::Float(v))
+                    if v.is_finite() && *v > 0.0 =>
+                {
+                    bb_height = Some(*v);
+                }
+                _ => {}
+            }
+        }
         if let Some(flags) = flags {
             self.flags.insert(id, flags);
+        }
+        if air_cur.is_some() || air_max.is_some() {
+            let record = self.air_supply.entry(id).or_insert((None, None));
+            if let Some(c) = air_cur {
+                record.0 = Some(c);
+            }
+            if let Some(m) = air_max {
+                record.1 = Some(m);
+            }
+        }
+        if flags_ext.is_some()
+            || nametag.is_some()
+            || variant.is_some()
+            || mark_variant.is_some()
+            || skin_id.is_some()
+            || color_idx.is_some()
+            || swell.is_some()
+        {
+            if self.extra.len() < MAX_TRACKED_ACTORS || self.extra.contains_key(&id) {
+                let ex = self.extra.entry(id).or_default();
+                if let Some(fe) = flags_ext {
+                    ex.flags_extended = Some(fe);
+                }
+                if let Some(nt) = nametag {
+                    ex.nametag = (!nt.is_empty()).then_some(nt);
+                }
+                if let Some(v) = variant {
+                    ex.variant = Some(v);
+                }
+                if let Some(v) = mark_variant {
+                    ex.mark_variant = Some(v);
+                }
+                if let Some(v) = skin_id {
+                    ex.skin_id = Some(v);
+                }
+                if let Some(c) = color_idx {
+                    ex.color_index = Some(c);
+                }
+                if let Some(sw) = swell {
+                    ex.swell = Some(sw);
+                }
+            }
+        }
+        if let Some(actor) = self.actors.get_mut(&id) {
+            if let Some(s) = scale {
+                actor.scale = s;
+            }
+            if let Some(w) = bb_width {
+                actor.bb_width = Some(w);
+            }
+            if let Some(h) = bb_height {
+                actor.bb_height = Some(h);
+            }
         }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &RemoteActor> {
         self.actors.values()
+    }
+
+    pub(crate) fn expire_visuals(&mut self, now: Instant) {
+        self.temporary_orbs.retain(|id, expires| {
+            if now < *expires {
+                true
+            } else {
+                self.actors.remove(id);
+                false
+            }
+        });
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<&RemoteActor> {
@@ -367,6 +613,9 @@ impl Actors {
         {
             self.player_identities.remove(&actor.runtime_id);
             self.flags.remove(&actor.runtime_id);
+            self.extra.remove(&actor.runtime_id);
+            self.air_supply.remove(&actor.runtime_id);
+            self.equipment.remove(&actor.runtime_id);
             self.actors.insert(actor.runtime_id, actor);
         }
     }
@@ -471,9 +720,13 @@ impl Actors {
         match packet {
             Protocol::StartGamePacket(_) => {
                 self.actors.clear();
+                self.temporary_orbs.clear();
                 self.player_identities.clear();
                 self.player_roster.clear();
+                self.player_skins.clear();
                 self.flags.clear();
+                self.extra.clear();
+                self.air_supply.clear();
                 self.items.clear();
                 self.attributes.clear();
                 self.effects.clear();
@@ -485,8 +738,11 @@ impl Actors {
             }
             Protocol::ChangeDimensionPacket(_) => {
                 self.actors.clear();
+                self.temporary_orbs.clear();
                 self.player_identities.clear();
                 self.flags.clear();
+                self.extra.clear();
+                self.air_supply.clear();
                 self.items.clear();
                 self.attributes.clear();
                 self.effects.clear();
@@ -506,12 +762,61 @@ impl Actors {
                                     name: entry.player_name.clone(),
                                     unique_id: entry.target_actor_id.0,
                                 });
+                                self.record_skin(entry.uuid, &entry.serialized_skin);
                             }
                         }
                         PlayerListEntry::Remove { uuid } => {
                             self.player_roster.remove(uuid);
+                            self.player_skins.remove(uuid);
                         }
                     }
+                }
+            }
+            Protocol::PlayerSkinPacket(packet) => {
+                self.record_skin(packet.uuid, &packet.serialized_skin);
+            }
+            Protocol::SpawnExperienceOrbPacket(orb) => {
+                if [orb.position.0, orb.position.1, orb.position.2].iter().all(|v| v.is_finite())
+                    && self.actors.len() < MAX_TRACKED_ACTORS
+                {
+                    self.next_xp_orb_id = self.next_xp_orb_id.wrapping_add(1);
+                    let synthetic_id = (1u64 << 62) | self.next_xp_orb_id;
+                    self.insert(RemoteActor {
+                        runtime_id: synthetic_id,
+                        unique_id: -(synthetic_id as i64),
+                        kind: "minecraft:xp_orb".to_owned(),
+                        feet: orb.position,
+                        velocity: (0.0, 0.0, 0.0),
+                        yaw: 0.0,
+                        health: None,
+                        max_health: None,
+                        scale: (0.4 + (orb.xp_value.clamp(1, 2477) as f32).ln() * 0.12).clamp(0.4, 1.4),
+                        bb_width: Some(0.25),
+                        bb_height: Some(0.25),
+                    });
+                    self.temporary_orbs.insert(synthetic_id, Instant::now() + Duration::from_secs(5));
+                }
+            }
+            Protocol::AddPaintingPacket(p) if Some(p.target_runtime_id.0) != local_id => {
+                let id = p.target_runtime_id.0;
+                if p.motif.is_empty() || p.motif.len() > 128 {
+                    return;
+                }
+                self.insert(RemoteActor {
+                    runtime_id: id,
+                    unique_id: p.target_actor_id.0,
+                    kind: "minecraft:painting".to_owned(),
+                    feet: p.position,
+                    velocity: (0.0, 0.0, 0.0),
+                    yaw: p.direction.rem_euclid(4) as f32 * 90.0,
+                    health: None,
+                    max_health: None,
+                    scale: 1.0,
+                    bb_width: Some(1.0),
+                    bb_height: Some(1.0),
+                });
+                if self.actors.contains_key(&id) {
+                    self.extra.entry(id).or_default().painting = Some(p.motif.clone());
                 }
             }
             Protocol::AddActorPacket(p) if Some(p.target_runtime_id.0) != local_id => {
@@ -525,7 +830,7 @@ impl Actors {
                     .attributes
                     .iter()
                     .find(|attr| attr.attribute_name == "minecraft:health");
-                if should_track_actor(kind, health_attr.is_some()) {
+                if !kind.is_empty() && kind.len() <= 256 {
                     let vel = p.velocity;
                     let velocity = if vel.0.is_finite() && vel.1.is_finite() && vel.2.is_finite() {
                         vel
@@ -543,8 +848,18 @@ impl Actors {
                         max_health: health_attr
                             .map(|a| a.max_value)
                             .filter(|v| v.is_finite() && *v > 0.0),
+                        scale: 1.0,
+                        bb_width: None,
+                        bb_height: None,
                     });
                     if self.actors.contains_key(&p.target_runtime_id.0) {
+                        let ex = self.extra.entry(p.target_runtime_id.0).or_default();
+                        if p.rotation.0.is_finite() {
+                            ex.pitch = p.rotation.0;
+                        }
+                        if p.y_head_rotation.is_finite() {
+                            ex.head_yaw = p.y_head_rotation;
+                        }
                         self.observe_flags(p.target_runtime_id.0, &p.actor_data);
                     }
                 }
@@ -567,6 +882,9 @@ impl Actors {
                     yaw: p.rotation.1,
                     health: None,
                     max_health: None,
+                    scale: 1.0,
+                    bb_width: None,
+                    bb_height: None,
                 });
                 if self.actors.get(&p.target_runtime_id.0).is_some_and(|actor| {
                     actor.unique_id == p.abilities_data.target_player_raw_id
@@ -581,6 +899,13 @@ impl Actors {
                 let eq = self.equipment.entry(p.target_runtime_id.0).or_default();
                 eq.main_hand = RawItemDescriptor::from_v1(&p.carried_item);
                 if self.actors.contains_key(&p.target_runtime_id.0) {
+                    let ex = self.extra.entry(p.target_runtime_id.0).or_default();
+                    if p.rotation.0.is_finite() {
+                        ex.pitch = p.rotation.0;
+                    }
+                    if p.y_head_rotation.is_finite() {
+                        ex.head_yaw = p.y_head_rotation;
+                    }
                     self.observe_flags(p.target_runtime_id.0, &p.entity_data);
                 }
             }
@@ -634,8 +959,11 @@ impl Actors {
                     keep
                 });
                 for id in removed_ids {
+                    self.temporary_orbs.remove(&id);
                     self.player_identities.remove(&id);
                     self.flags.remove(&id);
+                    self.extra.remove(&id);
+                    self.air_supply.remove(&id);
                     self.attributes.remove(&id);
                     self.effects.remove(&id);
                     self.equipment.remove(&id);
@@ -789,6 +1117,11 @@ impl Actors {
                     (Some(x), Some(y), Some(z)),
                     Some(angle(data.rotation_y)),
                 );
+                if self.actors.contains_key(&data.actor_runtime_id.0) {
+                    let ex = self.extra.entry(data.actor_runtime_id.0).or_default();
+                    ex.pitch = angle(data.rotation_x);
+                    ex.head_yaw = angle(data.rotation_y_head);
+                }
             }
             Protocol::MoveActorDeltaPacket(p) => {
                 let data = &p.move_data;
@@ -797,6 +1130,15 @@ impl Actors {
                     (data.position_x, data.position_y, data.position_z),
                     data.rotation_y.map(angle),
                 );
+                if self.actors.contains_key(&data.actor_runtime_id.0) {
+                    let ex = self.extra.entry(data.actor_runtime_id.0).or_default();
+                    if let Some(rx) = data.rotation_x {
+                        ex.pitch = angle(rx);
+                    }
+                    if let Some(rh) = data.rotation_y_head {
+                        ex.head_yaw = angle(rh);
+                    }
+                }
             }
             Protocol::MovePlayerPacket(p) => {
                 let (x, y, z) = p.position;
@@ -805,6 +1147,15 @@ impl Actors {
                     (Some(x), Some(y), Some(z)),
                     Some(p.rotation.1),
                 );
+                if self.actors.contains_key(&p.player_runtime_id.0) {
+                    let ex = self.extra.entry(p.player_runtime_id.0).or_default();
+                    if p.rotation.0.is_finite() {
+                        ex.pitch = p.rotation.0;
+                    }
+                    if p.y_head_rotation.is_finite() {
+                        ex.head_yaw = p.y_head_rotation;
+                    }
+                }
             }
             _ => {}
         }
@@ -827,6 +1178,38 @@ fn angle(value: i8) -> f32 {
 mod tests {
     use super::*;
     use bedrock::protocol::v662::{packets::RemoveActorPacket, types::ActorUniqueID};
+
+    #[test]
+    fn paintings_follow_unique_id_removal_and_packet_only_orbs_expire() {
+        use bedrock::protocol::v662::{
+            packets::{AddPaintingPacket, SpawnExperienceOrbPacket},
+            types::ActorRuntimeID,
+        };
+
+        let mut actors = Actors::default();
+        let start = Instant::now();
+        actors.observe(&Protocol::AddPaintingPacket(Box::new(AddPaintingPacket {
+            target_actor_id: ActorUniqueID(-7),
+            target_runtime_id: ActorRuntimeID(77),
+            position: (3.0, 64.0, -2.0),
+            direction: 3,
+            motif: "Kebab".to_owned(),
+        })), Some(1));
+        assert_eq!(actors.get(77).unwrap().kind, "minecraft:painting");
+        assert_eq!(actors.extra(77).and_then(|actor| actor.painting.as_deref()), Some("Kebab"));
+
+        actors.observe(&Protocol::SpawnExperienceOrbPacket(Box::new(SpawnExperienceOrbPacket {
+            position: (4.0, 64.0, -2.0),
+            xp_value: 3,
+        })), Some(1));
+        assert!(actors.iter().any(|actor| actor.kind == "minecraft:xp_orb"));
+        actors.expire_visuals(start + Duration::from_secs(6));
+        assert_eq!(actors.iter().count(), 1);
+        actors.observe(&Protocol::RemoveActorPacket(Box::new(RemoveActorPacket {
+            target_actor_id: ActorUniqueID(-7),
+        })), Some(1));
+        assert!(actors.get(77).is_none() && actors.extra(77).is_none());
+    }
 
     #[test]
     fn player_spawn_keeps_the_server_name_uuid_and_feet_until_removed() {
@@ -880,6 +1263,9 @@ mod tests {
             yaw: 0.0,
             health: Some(10.0),
             max_health: Some(10.0),
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
         });
         actors.relocate(u64::MAX, (Some(2.0), None, Some(f32::NAN)), Some(angle(-64)));
         let pig = actors.get(u64::MAX).unwrap();
@@ -907,6 +1293,9 @@ mod tests {
             yaw: 90.0,
             health: Some(200.0),
             max_health: Some(200.0),
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
         });
         actors.insert(RemoteActor {
             runtime_id: 102,
@@ -917,11 +1306,14 @@ mod tests {
             yaw: 0.0,
             health: None,
             max_health: None,
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
         });
         let dragon = actors.get(101).unwrap();
         assert_eq!(dragon.category(), ActorCategory::Boss);
-        assert_eq!(dragon.dimensions(), (4.0, 4.0));
-        // Eye 5m from dragon center is well within melee reach of its 4.0 half-width box!
+        assert_eq!(dragon.dimensions(), (6.5, 4.0));
+        // Eye 5m from dragon center is inside its official 6.5 half-width box!
         assert!(dragon.distance_squared_to_aabb((5.0, 82.0, 0.0)) <= 1.1);
 
         let crystal = actors.get(102).unwrap();
@@ -1008,6 +1400,9 @@ mod tests {
             yaw: 0.0,
             health: Some(200.0),
             max_health: Some(200.0),
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
         });
 
         actors.observe(
@@ -1051,5 +1446,57 @@ mod tests {
             Some(1),
         );
         assert!(actors.dragon_death_observed);
+    }
+
+    #[test]
+    fn live_actor_data_scale_and_bounding_box_override_vanilla_dimensions() {
+        use bedrock::protocol::v662::types::{ActorRuntimeID, DataItem};
+        use bedrock::protocol::v924::enums::ActorDataIDs;
+        use bedrock::protocol::v2168::enums::DataItemType;
+
+        let mut actors = Actors::default();
+        actors.insert(RemoteActor {
+            runtime_id: 301,
+            unique_id: -301,
+            kind: "minecraft:zombie".into(),
+            feet: (10.0, 64.0, 20.0),
+            velocity: (0.0, 0.0, 0.0),
+            yaw: 0.0,
+            health: Some(20.0),
+            max_health: Some(20.0),
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
+        });
+        // Official vanilla adult zombie from Vanilla Behavior Pack: width=0.6, height=1.9
+        assert_eq!(actors.get(301).unwrap().dimensions(), (0.3, 1.9));
+
+        // Apply official Bedrock baby zombie ActorData: scale=0.5, bb_width=0.98, bb_height=1.96
+        actors.observe_flags(
+            301,
+            &[
+                DataItem {
+                    data_item_id: ActorDataIDs::Reserved038,
+                    data_item_type: DataItemType::Float(0.5),
+                },
+                DataItem {
+                    data_item_id: ActorDataIDs::Reserved053,
+                    data_item_type: DataItemType::Float(0.98),
+                },
+                DataItem {
+                    data_item_id: ActorDataIDs::Reserved054,
+                    data_item_type: DataItemType::Float(1.96),
+                },
+            ],
+        );
+        let baby = actors.get(301).unwrap();
+        let (hw, h) = baby.dimensions();
+        assert!((hw - 0.245).abs() < 1e-5);
+        assert!((h - 0.98).abs() < 1e-5);
+        let bb = baby.bounding_box();
+        assert!((bb[0] - 9.755).abs() < 1e-5);
+        assert!((bb[1] - 64.0).abs() < 1e-5);
+        assert!((bb[4] - 64.98).abs() < 1e-5);
+        let _ = ActorRuntimeID(301);
     }
 }

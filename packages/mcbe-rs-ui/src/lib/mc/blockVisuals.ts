@@ -8,14 +8,18 @@ import {
   type SoundType,
 } from "./blocks";
 import type { CollisionBox } from "./physics";
+import { FULL_BLOCK } from "./physics";
 
-export type ResolvedBlockKind = "cube" | "boxes" | "cross" | "liquid" | "torch";
+export type ResolvedBlockKind = "cube" | "boxes" | "cross" | "crop" | "liquid" | "torch";
 
 export type ResolvedBlockVisual = {
   key: string;
   name: string;
   blockId: BlockId;
   textures: readonly [string, string, string];
+  /** Up, down, south, north, east, west (world axes). */
+  faceTextures: readonly [string, string, string, string, string, string];
+  pillarAxis: "x" | "y" | "z";
   kind: ResolvedBlockKind;
   transparent: boolean;
   alphaTest: boolean;
@@ -24,6 +28,8 @@ export type ResolvedBlockVisual = {
   sound: SoundType;
   breakSeconds: number;
   boxes: readonly CollisionBox[] | null;
+  collisionBoxes: readonly CollisionBox[] | null;
+  outlineBox: CollisionBox | null;
   solid: boolean;
 };
 
@@ -32,6 +38,8 @@ export const AIR_VISUAL: ResolvedBlockVisual = {
   name: "air",
   blockId: AIR,
   textures: ["", "", ""],
+  faceTextures: ["", "", "", "", "", ""],
+  pillarAxis: "y",
   kind: "cube",
   transparent: false,
   alphaTest: false,
@@ -40,6 +48,8 @@ export const AIR_VISUAL: ResolvedBlockVisual = {
   sound: "stone",
   breakSeconds: 0,
   boxes: null,
+  collisionBoxes: [],
+  outlineBox: null,
   solid: false,
 };
 
@@ -71,31 +81,40 @@ export function isLiquidBlockName(name: string | null | undefined): "water" | "l
   return null;
 }
 
+export function normalizeSingleBox(
+  box: readonly number[] | null | undefined,
+  maxY = 1.5,
+): CollisionBox | null {
+  if (!box || box.length < 6) return null;
+  const x0 = Math.max(-0.5, Math.min(1.5, Number(box[0])));
+  const y0 = Math.max(-0.5, Math.min(maxY, Number(box[1])));
+  const z0 = Math.max(-0.5, Math.min(1.5, Number(box[2])));
+  const x1 = Math.max(-0.5, Math.min(1.5, Number(box[3])));
+  const y1 = Math.max(-0.5, Math.min(maxY, Number(box[4])));
+  const z1 = Math.max(-0.5, Math.min(1.5, Number(box[5])));
+  if (
+    !Number.isFinite(x0) ||
+    !Number.isFinite(y0) ||
+    !Number.isFinite(z0) ||
+    !Number.isFinite(x1) ||
+    !Number.isFinite(y1) ||
+    !Number.isFinite(z1)
+  ) {
+    return null;
+  }
+  if (x1 - x0 <= 1e-4 || y1 - y0 <= 1e-4 || z1 - z0 <= 1e-4) return null;
+  return [x0, y0, z0, x1, y1, z1];
+}
+
 export function normalizeRawBoxes(
   rawBoxes: readonly number[][] | null | undefined,
+  maxY = 1.5,
 ): readonly CollisionBox[] | null {
   if (!rawBoxes || rawBoxes.length === 0) return null;
   const out: CollisionBox[] = [];
   for (const box of rawBoxes) {
-    if (!box || box.length < 6) continue;
-    const x0 = Math.max(0, Math.min(1, Number(box[0])));
-    const y0 = Math.max(0, Math.min(1, Number(box[1])));
-    const z0 = Math.max(0, Math.min(1, Number(box[2])));
-    const x1 = Math.max(0, Math.min(1, Number(box[3])));
-    const y1 = Math.max(0, Math.min(1, Number(box[4])));
-    const z1 = Math.max(0, Math.min(1, Number(box[5])));
-    if (
-      !Number.isFinite(x0) ||
-      !Number.isFinite(y0) ||
-      !Number.isFinite(z0) ||
-      !Number.isFinite(x1) ||
-      !Number.isFinite(y1) ||
-      !Number.isFinite(z1)
-    ) {
-      continue;
-    }
-    if (x1 - x0 <= 1e-4 || y1 - y0 <= 1e-4 || z1 - z0 <= 1e-4) continue;
-    out.push([x0, y0, z0, x1, y1, z1]);
+    const normalized = normalizeSingleBox(box, maxY);
+    if (normalized) out.push(normalized);
   }
   if (out.length === 0) return null;
   if (out.length === 1) {
@@ -161,6 +180,8 @@ export function resolveBlockVisual(
   rawBoxes?: readonly number[][] | null,
   fallbackBlockId: BlockId = AIR,
   serverBreakSeconds?: number | null,
+  rawOutlineBox?: readonly number[] | null,
+  rawVisualBox?: readonly number[] | null,
 ): ResolvedBlockVisual {
   const shortName = normalizeBlockShortName(name);
   if (isAirLikeBlockName(shortName) && fallbackBlockId === AIR) {
@@ -170,56 +191,95 @@ export function resolveBlockVisual(
   const mappedId = shortName !== "air" ? blockByName(shortName) : fallbackBlockId;
   const effectiveId = mappedId !== AIR ? mappedId : fallbackBlockId;
   const legacyDef = effectiveId !== AIR ? BLOCKS[effectiveId] : undefined;
+  const namedSpec = BLOCK_CATALOG[shortName];
   const catalogSpec: CompactBlockSpec | undefined =
-    BLOCK_CATALOG[shortName] ??
+    namedSpec ??
     (legacyDef ? BLOCK_CATALOG[normalizeBlockShortName(legacyDef.name)] : undefined);
 
+  const outlineBox = normalizeSingleBox(rawOutlineBox, 1.5);
+  const visualSingle = normalizeSingleBox(rawVisualBox, 1.0);
+  const visualFromServer =
+    visualSingle &&
+    !(
+      Math.abs(visualSingle[0]) < 1e-4 &&
+      Math.abs(visualSingle[1]) < 1e-4 &&
+      Math.abs(visualSingle[2]) < 1e-4 &&
+      Math.abs(visualSingle[3] - 1) < 1e-4 &&
+      Math.abs(visualSingle[4] - 1) < 1e-4 &&
+      Math.abs(visualSingle[5] - 1) < 1e-4
+    )
+      ? [visualSingle]
+      : null;
+
   const normalizedBoxes =
-    normalizeRawBoxes(rawBoxes) ??
+    normalizeRawBoxes(rawBoxes, 1.0) ??
+    visualFromServer ??
     propertyFallbackBoxes(shortName, properties) ??
     defaultLegacyBoxes(legacyDef?.renderKind);
 
-  const textures: readonly [string, string, string] =
-    legacyDef && mappedId !== AIR
-      ? legacyDef.textures
-      : catalogSpec
-        ? [catalogSpec[0], catalogSpec[1], catalogSpec[2]]
-        : ["stone", "stone", "stone"];
+  // A compact sandbox ID may stand for many different Bedrock states.
+  const materialDef = namedSpec && legacyDef?.name !== shortName ? undefined : legacyDef;
+  let textures: readonly [string, string, string] = materialDef?.textures ??
+    (catalogSpec ? [catalogSpec[0], catalogSpec[1], catalogSpec[2]] : ["stone", "stone", "stone"]);
+  const growth = properties?.growth;
+  if (typeof growth === "number" && Number.isInteger(growth) && growth >= 0 && growth <= 7 &&
+      ["wheat", "carrots", "potatoes", "beetroot"].includes(shortName)) {
+    const stage = shortName === "wheat" ? growth : [0, 0, 1, 1, 2, 2, 2, 3][growth];
+    const stem = `${shortName === "beetroot" ? "beetroots" : shortName}_stage_${stage}`;
+    textures = [stem, stem, stem];
+  }
+  const [top, side, bottom] = textures;
+  const axis = properties?.pillar_axis;
+  const pillarAxis = axis === "x" || axis === "z" ? axis : "y";
+  const faceTextures: [string, string, string, string, string, string] =
+    pillarAxis === "x" ? [side, side, side, side, top, bottom] :
+    pillarAxis === "z" ? [side, side, top, bottom, side, side] :
+    [top, bottom, side, side, side, side];
+  if (shortName === "farmland" && Number(properties?.moisturized_amount) > 0) {
+    faceTextures[0] = "farmland_wet";
+  }
+  const appliance = shortName.replace(/^lit_/, "");
+  if (appliance === "furnace" || appliance === "blast_furnace" || appliance === "smoker") {
+    const facing = properties?.["minecraft:cardinal_direction"];
+    faceTextures.fill(`${appliance}_side`, 2);
+    const front = facing === "east" ? 4 : facing === "west" ? 5 : facing === "south" ? 2 : 3;
+    faceTextures[front] = `${appliance}_front_${shortName.startsWith("lit_") ? "on" : "off"}`;
+  }
 
   const baseKind =
-    legacyDef && mappedId !== AIR
-      ? legacyDef.renderKind === "cross" ||
-        legacyDef.renderKind === "liquid" ||
-        legacyDef.renderKind === "torch"
-        ? legacyDef.renderKind
+    materialDef
+      ? materialDef.renderKind === "cross" ||
+        materialDef.renderKind === "liquid" ||
+        materialDef.renderKind === "torch"
+        ? materialDef.renderKind
         : "cube"
       : catalogSpec?.[3] ?? "cube";
 
   const kind: ResolvedBlockKind =
-    baseKind === "cross" || baseKind === "liquid" || baseKind === "torch"
+    baseKind === "cross" || baseKind === "crop" || baseKind === "liquid" || baseKind === "torch"
       ? baseKind
       : normalizedBoxes
         ? "boxes"
         : "cube";
 
   const flags = catalogSpec?.[4] ?? 0;
-  const transparent = legacyDef
-    ? Boolean(legacyDef.transparent)
+  const transparent = materialDef
+    ? Boolean(materialDef.transparent)
     : (flags & 1) !== 0;
-  const alphaTest = legacyDef
-    ? Boolean(legacyDef.alphaTest)
+  const alphaTest = materialDef
+    ? Boolean(materialDef.alphaTest)
     : (flags & 2) !== 0;
   const emissive = (flags & 4) !== 0 || shortName.includes("glowstone") || shortName.includes("sea_lantern") || shortName.includes("shroomlight");
-  const tint = legacyDef?.tint ?? catalogSpec?.[5] ?? null;
-  const sound: SoundType = legacyDef?.soundType ?? catalogSpec?.[6] ?? "stone";
+  const tint = materialDef?.tint ?? catalogSpec?.[5] ?? null;
+  const sound: SoundType = materialDef?.soundType ?? catalogSpec?.[6] ?? legacyDef?.soundType ?? "stone";
 
   const breakSeconds =
     typeof serverBreakSeconds === "number" && Number.isFinite(serverBreakSeconds)
       ? serverBreakSeconds
       : catalogSpec?.[7] ?? legacyDef?.breakTime ?? 1.5;
 
-  const solid =
-    kind === "cross" || kind === "liquid" || kind === "torch"
+  const solid = rawBoxes != null ? rawBoxes.length > 0 :
+    kind === "cross" || kind === "crop" || kind === "liquid" || kind === "torch"
       ? false
       : legacyDef
         ? legacyDef.solid
@@ -231,13 +291,15 @@ export function resolveBlockVisual(
         .join(";")
     : "full";
 
-  const key = `${shortName}|${kind}|${textures.join(",")}|${transparent ? 1 : 0}${alphaTest ? 1 : 0}${emissive ? 1 : 0}|${tint ? tint.join(",") : "-"}|${boxKey}`;
+  const key = `${shortName}|${kind}|${faceTextures.join(",")}|${pillarAxis}|${transparent ? 1 : 0}${alphaTest ? 1 : 0}${emissive ? 1 : 0}|${tint ? tint.join(",") : "-"}|${boxKey}`;
 
   return {
     key,
     name: shortName,
     blockId: effectiveId,
     textures,
+    faceTextures,
+    pillarAxis,
     kind,
     transparent,
     alphaTest,
@@ -246,6 +308,8 @@ export function resolveBlockVisual(
     sound,
     breakSeconds,
     boxes: kind === "boxes" ? normalizedBoxes : null,
+    collisionBoxes: rawBoxes == null ? null : rawBoxes.length === 0 ? [] : normalizeRawBoxes(rawBoxes) ?? FULL_BLOCK,
+    outlineBox,
     solid,
   };
 }
@@ -277,10 +341,6 @@ export function resolveAnyTexturePath(
   itemName: string | null | undefined,
   blockName?: string | null | undefined,
 ): string | null {
-  const legacyId = blockByName(blockName ?? itemName ?? undefined);
-  if (legacyId !== AIR) {
-    return itemTexturePath(itemName, blockName);
-  }
   const shortBlock = normalizeBlockShortName(blockName);
   if (blockName && isCatalogBlockName(shortBlock) && !ITEM_ICON_FIRST_RE.test(shortBlock)) {
     return blockThumbnailPath(shortBlock);

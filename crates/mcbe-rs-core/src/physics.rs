@@ -7,6 +7,8 @@ pub enum BlockCollision {
     Air,
     /// No collision box, but may affect motion (for example, climbable vines).
     Passable,
+    /// A known fluid volume with no solid collision box.
+    Fluid,
     Solid,
     /// Full horizontal footprint, with the surface one sixteenth below a cube.
     DirtPath,
@@ -14,6 +16,8 @@ pub enum BlockCollision {
     TopSlab,
     /// A vanilla state with one or more collision boxes inside this cell.
     Shape(u16),
+    /// A custom/pack/server block state keyed by its V2225 runtime hash.
+    Dynamic(u32),
     Unknown,
 }
 
@@ -27,9 +31,26 @@ pub(crate) const JUMP_VELOCITY: f32 = 0.42;
 impl BlockCollision {
     /// Invoke `visit` for each vertical interval overlapping the player's footprint.
     pub(crate) fn intervals(self, x: f32, z: f32, mut visit: impl FnMut(f32, f32)) -> Option<()> {
+        if matches!(self, Self::Air | Self::Passable | Self::Fluid) {
+            return Some(());
+        }
         if let Self::Shape(id) = self {
             for &[x0, y0, z0, x1, y1, z1] in crate::registry::boxes(id)? {
-                if x + 0.3 > x0 && x - 0.3 < x1 && z + 0.3 > z0 && z - 0.3 < z1 {
+                if x + PLAYER_HALF_WIDTH > x0
+                    && x - PLAYER_HALF_WIDTH < x1
+                    && z + PLAYER_HALF_WIDTH > z0
+                    && z - PLAYER_HALF_WIDTH < z1
+                {
+                    visit(y0, y1);
+                }
+            }
+        } else if let Self::Dynamic(hash) = self {
+            for [x0, y0, z0, x1, y1, z1] in crate::registry::resolve_collision_boxes(hash)? {
+                if x + PLAYER_HALF_WIDTH > x0
+                    && x - PLAYER_HALF_WIDTH < x1
+                    && z + PLAYER_HALF_WIDTH > z0
+                    && z - PLAYER_HALF_WIDTH < z1
+                {
                     visit(y0, y1);
                 }
             }
@@ -56,8 +77,42 @@ pub trait CollisionWorld {
     fn block(&self, x: i32, y: i32, z: i32) -> BlockCollision;
 }
 
+/// Visit shapes occupying this cell, including the upper half of a known
+/// fence or wall in the cell below. Do not invent geometry for missing terrain.
+pub(crate) fn cell_intervals(
+    world: &impl CollisionWorld,
+    [x, y, z]: [i32; 3],
+    local_x: f32,
+    local_z: f32,
+    mut visit: impl FnMut(f32, f32),
+) -> Option<()> {
+    match world.block(x, y, z) {
+        BlockCollision::Air | BlockCollision::Passable | BlockCollision::Fluid => {}
+        block => block.intervals(local_x, local_z, &mut visit)?,
+    }
+    if let Some(below) = y.checked_sub(1)
+        && let shape @ (BlockCollision::Shape(_) | BlockCollision::Dynamic(_)) =
+            world.block(x, below, z)
+    {
+        shape.intervals(local_x, local_z, |lo, hi| {
+            if hi > 1.0 {
+                visit((lo - 1.0).max(0.0), hi - 1.0);
+            }
+        })?;
+    }
+    Some(())
+}
+
 /// Standard player bounding-box dimensions (Bedrock Edition).
 pub const PLAYER_HALF_WIDTH: f32 = 0.3;
+
+/// First and last cells overlapped by the player's half-open horizontal extent.
+pub(crate) fn footprint_bounds(center: f32) -> (i32, i32) {
+    let first = (center - PLAYER_HALF_WIDTH).floor() as i32;
+    let last = (center + PLAYER_HALF_WIDTH).next_down().floor() as i32;
+    (first, last.max(first))
+}
+
 pub const STANDING_HEIGHT: f32 = 1.8;
 pub const SNEAKING_HEIGHT: f32 = 1.5;
 
@@ -158,10 +213,18 @@ impl VerticalMotion {
         if !x.is_finite() || !y.is_finite() || !z.is_finite() || !self.velocity_y.is_finite() {
             return Err(MissingCollisionData);
         }
-        let velocity = ((self.velocity_y - 0.08) * 0.98).max(-3.92);
+        let (velocity, next_velocity) = if self.velocity_y > 0.0 {
+            (
+                self.velocity_y,
+                ((self.velocity_y - 0.08) * 0.98).max(-3.92),
+            )
+        } else {
+            let v = ((self.velocity_y - 0.08) * 0.98).max(-3.92);
+            (v, v)
+        };
         let next_y = y + velocity;
-        let (min_x, max_x) = ((x - PLAYER_HALF_WIDTH).floor() as i32, (x + PLAYER_HALF_WIDTH).floor() as i32);
-        let (min_z, max_z) = ((z - PLAYER_HALF_WIDTH).floor() as i32, (z + PLAYER_HALF_WIDTH).floor() as i32);
+        let (min_x, max_x) = footprint_bounds(x);
+        let (min_z, max_z) = footprint_bounds(z);
 
         if velocity < 0.0 {
             // Check every block top crossed in this tick, from highest to lowest.
@@ -169,20 +232,13 @@ impl VerticalMotion {
                 let mut landing: Option<f32> = None;
                 for block_x in min_x..=max_x {
                     for block_z in min_z..=max_z {
-                        match world.block(block_x, block_y, block_z) {
-                            BlockCollision::Unknown => {
-                                return Err(MissingCollisionData);
-                            }
-                            BlockCollision::Passable | BlockCollision::Air => continue,
-                            block => block
-                                .intervals(x - block_x as f32, z - block_z as f32, |_, hi| {
+                        cell_intervals(world, [block_x, block_y, block_z], x - block_x as f32, z - block_z as f32, |_, hi| {
                                     let top = block_y as f32 + hi;
                                     if next_y <= top && top <= y + 0.0001 {
                                         landing = Some(landing.map_or(top, |prev| prev.max(top)));
                                     }
                                 })
-                                .ok_or(MissingCollisionData)?,
-                        }
+                                .ok_or(MissingCollisionData)?;
                     }
                 }
                 if let Some(top) = landing {
@@ -199,11 +255,7 @@ impl VerticalMotion {
                 let mut lowest: Option<f32> = None;
                 for bx in min_x..=max_x {
                     for bz in min_z..=max_z {
-                        match world.block(bx, ceiling, bz) {
-                            BlockCollision::Air | BlockCollision::Passable => {}
-                            block => {
-                                block
-                                    .intervals(x - bx as f32, z - bz as f32, |lo, _| {
+                        cell_intervals(world, [bx, ceiling, bz], x - bx as f32, z - bz as f32, |lo, _| {
                                         let bottom = ceiling as f32 + lo;
                                         if head <= bottom && bottom <= next_y + height {
                                             lowest =
@@ -211,8 +263,6 @@ impl VerticalMotion {
                                         }
                                     })
                                     .ok_or(MissingCollisionData)?;
-                            }
-                        }
                     }
                 }
                 if let Some(bottom) = lowest {
@@ -224,7 +274,7 @@ impl VerticalMotion {
             }
         }
         self.feet.1 = next_y;
-        self.velocity_y = velocity;
+        self.velocity_y = next_velocity;
         self.on_ground = false;
         Ok(())
     }
@@ -235,6 +285,24 @@ mod tests {
     use super::*;
 
     struct FlatFloor;
+
+    #[test]
+    fn touching_the_side_of_a_block_does_not_support_the_player() {
+        struct Ledge;
+        impl CollisionWorld for Ledge {
+            fn block(&self, x: i32, y: i32, _: i32) -> BlockCollision {
+                if x >= 0 && y == 0 {
+                    BlockCollision::Solid
+                } else {
+                    BlockCollision::Air
+                }
+            }
+        }
+        let mut player = VerticalMotion::from_eye_position((-0.3, 2.62, 0.5));
+        player.step(&Ledge).unwrap();
+        assert!(!player.on_ground);
+        assert!(player.feet.1 < 0.99);
+    }
 
     impl CollisionWorld for FlatFloor {
         fn block(&self, _x: i32, y: i32, _z: i32) -> BlockCollision {

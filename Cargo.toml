@@ -15,7 +15,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
-bedrock = { git = "https://github.com/bedrock-crustaceans/bedrock-rs.git", default-features = false, features = ["network-nethernet-tokio", "protocol-v2225"] }
+bedrock = { git = "https://github.com/bedrock-crustaceans/bedrock-rs.git", default-features = false, features = ["network-nethernet-tokio", "protocol-v2225", "protocol-unknown", "level", "addon-std"] }
 bedrock-services = { git = "https://github.com/cinnabar-mc/bedrock-services.git", branch = "dev" }
 base64 = "0.22"
 libc = "0.2"
@@ -24,6 +24,7 @@ rand = "0.10"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 nethernet-tokio = { git = "https://github.com/bedrock-crustaceans/nethernet", branch = "main" }
+nbtx = { git = "https://github.com/bedrock-crustaceans/nbtx" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"

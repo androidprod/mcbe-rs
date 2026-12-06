@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub(crate) struct Scoreboard {
     displays: BTreeMap<String, Display>,
     scores: BTreeMap<(i64, String), Score>,
+    identities: BTreeMap<i64, i64>,
 }
 
 #[derive(Serialize)]
@@ -127,8 +128,72 @@ impl Scoreboard {
                     }
                 }
             }
+            Protocol::SetScoreboardIdentityPacket(packet) => {
+                use bedrock::protocol::v2168::packets::SetScoreboardIdentityPacket;
+                match packet.as_ref() {
+                    SetScoreboardIdentityPacket::Update(entries) => {
+                        for entry in entries {
+                            if let Some(uid) = entry.player_unique_id
+                                && (self.identities.len() < MAX_SCORES
+                                    || self.identities.contains_key(&entry.scoreboard_id.id))
+                            {
+                                self.identities.insert(entry.scoreboard_id.id, uid);
+                            }
+                        }
+                    }
+                    SetScoreboardIdentityPacket::Remove(entries) => {
+                        for entry in entries {
+                            self.identities.remove(&entry.scoreboard_id.id);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    pub(crate) fn sidebar_summary(&self, actors: &crate::actors::Actors) -> Option<Value> {
+        let display = self.displays.get("sidebar")?;
+        let mut entries: Vec<(i32, String)> = self
+            .scores
+            .iter()
+            .filter(|((_, obj), _)| obj == &display.objective)
+            .map(|((sb_id, _), score)| {
+                let name = match &score.identity {
+                    Identity::FakePlayer { name } => name.clone(),
+                    Identity::Player { unique_id } => {
+                        let parsed_uid = unique_id
+                            .parse::<i64>()
+                            .ok()
+                            .or_else(|| self.identities.get(sb_id).copied());
+                        parsed_uid
+                            .and_then(|uid| {
+                                actors
+                                    .player_roster()
+                                    .find(|p| p.unique_id == uid)
+                                    .map(|p| p.name.clone())
+                            })
+                            .unwrap_or_else(|| format!("Player#{unique_id}"))
+                    }
+                    Identity::Entity { unique_id } => format!("Entity#{unique_id}"),
+                };
+                (score.score, name)
+            })
+            .collect();
+        if display.ascending {
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        } else {
+            entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        entries.truncate(15);
+        Some(json!({
+            "objective": display.objective,
+            "label": display.label,
+            "entries": entries
+                .into_iter()
+                .map(|(score, name)| json!({"name": name, "score": score}))
+                .collect::<Vec<_>>(),
+        }))
     }
 
     pub(crate) fn snapshot(&self, objective: Option<&str>) -> Value {

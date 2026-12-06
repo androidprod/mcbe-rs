@@ -199,14 +199,26 @@ impl BlockWorld {
             return;
         }
         let mut data = packet.serialized_chunk_data.as_slice();
-        for _ in 0..packet.sub_chunk_count {
-            let Ok((_, rest)) = decode_block_prefix(data) else { return; };
+        let mut inline_sections = Vec::new();
+        for idx in 0..packet.sub_chunk_count {
+            let Ok((sub, rest)) = decode_block_prefix(data) else { return; };
+            inline_sections.push((bottom + idx as i32, sub));
             data = rest;
         }
         let Ok(sections) = decode_biome_sections(data, count) else { return; };
         if self.dimension != Some(packet.dimension_id) {
             self.reset_chunks();
             self.dimension = Some(packet.dimension_id);
+        }
+        for (sy, mut sub) in inline_sections {
+            sub.y = i8::try_from(sy).ok();
+            let _ = self.insert(
+                packet.dimension_id,
+                packet.chunk_position.x,
+                sy,
+                packet.chunk_position.z,
+                sub,
+            );
         }
         self.biome_columns.insert(
             (packet.chunk_position.x, packet.chunk_position.z),
@@ -232,16 +244,28 @@ impl BlockWorld {
                     self.block_entities.remove(&[p.x, p.y, p.z]);
                 }
             }
+            crate::Protocol::UpdateSubChunkBlocksPacket(bulk) => {
+                let air = hash_empty_state("minecraft:air");
+                for entry in &bulk.standard_blocks_changed {
+                    self.update(entry.pos.x, entry.pos.y, entry.pos.z, 0, entry.runtime_id);
+                    if entry.runtime_id == air {
+                        self.block_entities.remove(&[entry.pos.x, entry.pos.y, entry.pos.z]);
+                    }
+                }
+                for entry in &bulk.extra_blocks_changed {
+                    self.update(entry.pos.x, entry.pos.y, entry.pos.z, 1, entry.runtime_id);
+                }
+            }
             crate::Protocol::BlockActorDataPacket(pkt) => {
                 let pos = [pkt.block_position.x, pkt.block_position.y, pkt.block_position.z];
                 let mut tags = Map::new();
                 for (key, value) in &pkt.actor_data_tags {
-                    tags.insert(key.clone(), Value::String(format!("{value:?}")));
+                    tags.insert(key.clone(), nbtx_value_to_json(value));
                 }
                 let id = tags
                     .get("id")
                     .and_then(Value::as_str)
-                    .map(|raw| raw.strip_prefix("String(\"").and_then(|s| s.strip_suffix("\")")).unwrap_or(raw).to_owned());
+                    .map(ToOwned::to_owned);
                 self.block_entities.insert(
                     pos,
                     BlockEntityRecord {
@@ -429,34 +453,55 @@ impl BlockWorld {
         let mut solid = false;
         let mut path = false;
         let mut passable = false;
+        let mut fluid = false;
         let mut slab = None;
         for &id in ids {
-            if let Some(state) = crate::registry::state(id) {
-                let geometry = crate::registry::boxes(state.shape);
-                match (state.name.as_str(), geometry) {
-                    ("minecraft:vine" | "minecraft:ladder", _) => passable = true,
+            if let Some(resolved) = crate::registry::resolve_block(id) {
+                let boxes = resolved.collision_boxes.as_slice();
+                let vanilla_shape = if resolved.source == crate::registry::DefinitionSource::Vanilla
+                {
+                    crate::registry::state(id).map(|st| st.shape)
+                } else {
+                    None
+                };
+                match (resolved.name.as_str(), boxes) {
+                    (
+                        "minecraft:vine"
+                        | "minecraft:ladder"
+                        | "minecraft:weeping_vines"
+                        | "minecraft:twisting_vines"
+                        | "minecraft:cave_vines"
+                        | "minecraft:cave_vines_body_with_berries"
+                        | "minecraft:cave_vines_head_with_berries"
+                        | "minecraft:web"
+                        | "minecraft:powder_snow",
+                        _,
+                    ) => passable = true,
                     (
                         "minecraft:water"
                         | "minecraft:flowing_water"
                         | "minecraft:lava"
                         | "minecraft:flowing_lava"
-                        | "minecraft:powder_snow"
-                        | "minecraft:web"
                         | "minecraft:bubble_column",
                         _,
-                    ) => unknown = true,
-                    (_, Some([])) => {}
-                    (_, Some(&[[0., 0., 0., 1., 1., 1.]])) => solid = true,
-                    (_, Some(&[[0., 0., 0., 1., 0.9375, 1.]])) => path = true,
-                    (_, Some(boxes))
-                        if boxes
-                            .iter()
-                            .all(|b| b.iter().all(|v| (0.0..=1.0).contains(v))) =>
+                    ) => fluid = true,
+                    (_, []) => {}
+                    (_, &[[0., 0., 0., 1., 1., 1.]]) => solid = true,
+                    (_, &[[0., 0., 0., 1., 0.9375, 1.]]) => path = true,
+                    (_, boxes)
+                        if boxes.iter().all(|b| {
+                            b.iter().enumerate().all(|(i, v)| {
+                                (0.0..=if i == 4 { 1.5 } else { 1.0 }).contains(v)
+                            })
+                        }) =>
                     {
                         let kind = match boxes {
                             [[0., 0., 0., 1., 0.5, 1.]] => BlockCollision::BottomSlab,
                             [[0., 0.5, 0., 1., 1., 1.]] => BlockCollision::TopSlab,
-                            _ => BlockCollision::Shape(state.shape),
+                            _ => match vanilla_shape {
+                                Some(shape) => BlockCollision::Shape(shape),
+                                None => BlockCollision::Dynamic(id),
+                            },
                         };
                         if slab.replace(kind).is_some() {
                             unknown = true;
@@ -509,6 +554,8 @@ impl BlockWorld {
             }
         } else if path && !passable {
             BlockCollision::DirtPath
+        } else if fluid {
+            BlockCollision::Fluid
         } else if passable {
             BlockCollision::Passable
         } else {
@@ -533,6 +580,156 @@ impl BlockWorld {
             }
         }
         water
+    }
+
+    /// Returns `Some(("water" | "lava" | "bubble_up" | "bubble_down", liquid_depth))` if any layer
+    /// at `(x, y, z)` contains water, lava, or a bubble column (including waterlogged partial blocks!).
+    pub fn fluid_at(&self, x: i32, y: i32, z: i32) -> Option<(&'static str, i32)> {
+        if !self.hashed_ids {
+            return None;
+        }
+        let ids = self.runtime_ids(x, y, z)?;
+        for id in ids {
+            let Some(st) = crate::registry::resolve_block(id) else {
+                continue;
+            };
+            match st.name.as_str() {
+                "minecraft:water" | "minecraft:flowing_water" => {
+                    let depth = st
+                        .properties
+                        .get("liquid_depth")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    return Some(("water", depth));
+                }
+                "minecraft:lava" | "minecraft:flowing_lava" => {
+                    let depth = st
+                        .properties
+                        .get("liquid_depth")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    return Some(("lava", depth));
+                }
+                "minecraft:bubble_column" => {
+                    let drag_down = st
+                        .properties
+                        .get("drag_down")
+                        .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+                        .unwrap_or(false);
+                    return Some((if drag_down { "bubble_down" } else { "bubble_up" }, 0));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn is_climbable_at(&self, x: i32, y: i32, z: i32) -> bool {
+        if !self.hashed_ids {
+            return false;
+        }
+        let Some(ids) = self.runtime_ids(x, y, z) else {
+            return false;
+        };
+        ids.into_iter().any(|id| {
+            if (0..=15).any(|d| id == hash_vine_state(d)) {
+                return true;
+            }
+            crate::registry::resolve_block(id).is_some_and(|st| {
+                matches!(
+                    st.name.as_str(),
+                    "minecraft:ladder"
+                        | "minecraft:vine"
+                        | "minecraft:scaffolding"
+                        | "minecraft:weeping_vines"
+                        | "minecraft:twisting_vines"
+                        | "minecraft:cave_vines"
+                        | "minecraft:cave_vines_body_with_berries"
+                        | "minecraft:cave_vines_head_with_berries"
+                )
+            })
+        })
+    }
+
+    pub fn has_cobweb_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.hashed_ids
+            && self.runtime_ids(x, y, z).is_some_and(|ids| {
+                ids.into_iter().any(|id| {
+                    crate::registry::resolve_block(id)
+                        .is_some_and(|st| st.name == "minecraft:web")
+                })
+            })
+    }
+
+    pub fn has_powder_snow_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.hashed_ids
+            && self.runtime_ids(x, y, z).is_some_and(|ids| {
+                ids.into_iter().any(|id| {
+                    crate::registry::resolve_block(id)
+                        .is_some_and(|st| st.name == "minecraft:powder_snow")
+                })
+            })
+    }
+
+    pub fn surface_friction_at(&self, x: i32, y: i32, z: i32) -> f32 {
+        if !self.hashed_ids {
+            return 0.6;
+        }
+        self.runtime_ids(x, y, z)
+            .and_then(|ids| {
+                ids.into_iter().find_map(|id| {
+                    let st = crate::registry::resolve_block(id)?;
+                    (st.name != "minecraft:air").then_some(st.friction)
+                })
+            })
+            .unwrap_or(0.6)
+    }
+
+    pub fn primary_block_name_at(&self, x: i32, y: i32, z: i32) -> Option<String> {
+        if !self.hashed_ids {
+            return None;
+        }
+        self.runtime_ids(x, y, z)?.into_iter().find_map(|id| {
+            let st = crate::registry::resolve_block(id)?;
+            (st.name != "minecraft:air").then_some(st.name)
+        })
+    }
+}
+
+fn nbtx_value_to_json(val: &nbtx::Value) -> Value {
+    match val {
+        nbtx::Value::Byte(v) => json!(*v),
+        nbtx::Value::Short(v) => json!(*v),
+        nbtx::Value::Int(v) => json!(*v),
+        nbtx::Value::Long(v) => json!(*v),
+        nbtx::Value::Float(v) => json!(*v),
+        nbtx::Value::Double(v) => json!(*v),
+        nbtx::Value::ByteArray(v) => json!(v),
+        nbtx::Value::String(s) => json!(String::from_utf8_lossy(s.as_slice())),
+        nbtx::Value::IntArray(v) => json!(v),
+        nbtx::Value::LongArray(v) => json!(v),
+        nbtx::Value::Compound(map) => {
+            let mut out = Map::new();
+            for (k, v) in map.iter() {
+                out.insert(String::from_utf8_lossy(k.as_slice()).into_owned(), nbtx_value_to_json(v));
+            }
+            Value::Object(out)
+        }
+        nbtx::Value::List(list) => match list {
+            nbtx::ValueList::End => json!([]),
+            nbtx::ValueList::Byte(v) => json!(v),
+            nbtx::ValueList::Short(v) => json!(v),
+            nbtx::ValueList::Int(v) => json!(v),
+            nbtx::ValueList::Long(v) => json!(v),
+            nbtx::ValueList::Float(v) => json!(v),
+            nbtx::ValueList::Double(v) => json!(v),
+            nbtx::ValueList::ByteArray(v) => json!(v),
+            nbtx::ValueList::String(v) => json!(v.iter().map(|s| String::from_utf8_lossy(s.as_slice()).into_owned()).collect::<Vec<_>>()),
+            nbtx::ValueList::IntArray(v) => json!(v),
+            nbtx::ValueList::LongArray(v) => json!(v),
+            nbtx::ValueList::List(v) => json!(v.iter().map(|sub| nbtx_value_to_json(&nbtx::Value::List(sub.clone()))).collect::<Vec<_>>()),
+            nbtx::ValueList::Compound(v) => json!(v.iter().map(|c| nbtx_value_to_json(&nbtx::Value::Compound(c.clone()))).collect::<Vec<_>>()),
+        },
     }
 }
 
@@ -880,6 +1077,34 @@ pub(crate) fn decode_item_nbt(user_data: &[u8]) -> Result<Option<Value>> {
     Ok(Some(input.nbt_payload(10, 0, false)?))
 }
 
+/// Read the block allowlists following the item NBT in a Bedrock item stack.
+pub(crate) fn item_block_permissions(user_data: &[u8]) -> Result<(Vec<String>, Vec<String>)> {
+    if user_data.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut input = Input(user_data);
+    let nbt_marker = i16::from_le_bytes(input.take(2)?.try_into()?);
+    if nbt_marker != 0 {
+        if nbt_marker == -1 {
+            ensure!(input.byte()? == 1, "unsupported item data version");
+        }
+        ensure!(input.byte()? == 10, "expected item NBT compound");
+        input.nbt_string(false)?;
+        input.nbt_payload(10, 0, false)?;
+    }
+    if input.0.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut read_list = || -> Result<Vec<String>> {
+        let count = u32::from_le_bytes(input.take(4)?.try_into()?);
+        ensure!(count <= 4096, "item block allowlist is too large");
+        (0..count).map(|_| input.nbt_string(false)).collect()
+    };
+    let can_place_on = read_list()?;
+    let can_destroy = read_list()?;
+    Ok((can_place_on, can_destroy))
+}
+
 /// Decode consecutive network varint LE NBT root compounds trailing a sub-chunk block payload.
 pub fn decode_block_entities_trailer(trailer: &[u8]) -> Vec<BlockEntityRecord> {
     let mut input = Input(trailer);
@@ -951,6 +1176,18 @@ mod tests {
             Some(vec![hash_empty_state("minecraft:air")])
         );
         assert_eq!(world.len(), 1);
+    }
+
+    #[test]
+    fn fluid_and_tall_grass_states_have_no_solid_collision() {
+        let mut world = BlockWorld::default();
+        world.start_game(true);
+
+        // Water depth 5 and both tall-grass halves from the V2225 registry.
+        assert_eq!(crate::registry::state(3_120_220_678).unwrap().name, "minecraft:tall_grass");
+        assert_eq!(world.collision_for_ids(&[904_487_687]), BlockCollision::Fluid);
+        assert_eq!(world.collision_for_ids(&[4_175_527_249]), BlockCollision::Air);
+        assert_eq!(world.collision_for_ids(&[3_120_220_678]), BlockCollision::Air);
     }
 
     #[test]

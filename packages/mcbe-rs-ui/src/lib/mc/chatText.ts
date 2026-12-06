@@ -23,7 +23,7 @@ const JAPANESE: Translations = {
   "entity.skeleton.name": "スケルトン",
 };
 
-function stripFormatting(text: string): string {
+export function stripFormatting(text: string): string {
   // Minecraft color/style codes are presentation, not part of a translation key.
   return text.replace(/§[0-9a-v]/gi, "");
 }

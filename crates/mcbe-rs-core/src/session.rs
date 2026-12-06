@@ -39,10 +39,22 @@ use std::time::{Duration, Instant};
 // Nominal flat-ground speeds in blocks per 20 Hz movement tick.
 const DRIVE_STEP: f32 = 4.317 / 20.0;
 const SPRINT_STEP: f32 = 5.612 / 20.0;
+const MELEE_REACH: f32 = 3.0;
+const ENTITY_INTERACTION_REACH: f32 = 6.0;
+const DRIVE_INTENT_TIMEOUT: Duration = Duration::from_millis(400);
+const DRIVE_DIRECTION_CHANGE_EPSILON: f32 = 0.05;
 const SNEAK_STEP: f32 = 1.295 / 20.0;
+const PLACEMENT_EXPIRY: Duration = Duration::from_millis(500);
+const ABILITY_BUILD: u32 = 1;
+const ABILITY_MINE: u32 = 1 << 1;
+const ABILITY_OPEN_CONTAINERS: u32 = 1 << 3;
+const ABILITY_ATTACK_PLAYERS: u32 = 1 << 4;
+const ABILITY_ATTACK_MOBS: u32 = 1 << 5;
+const ABILITY_NO_CLIP: u32 = 1 << 17;
 
 struct Navigation {
     path: Vec<[i32; 3]>,
+    spatial: bool,
     next: usize,
     status: &'static str,
     progress_at: Instant,
@@ -129,14 +141,32 @@ pub enum RaycastHit {
 struct PendingPlacement {
     transaction: PackedItemUseLegacyInventoryTransaction<Protocol>,
     queued_at: Instant,
+    timing: PlacementTiming,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementTiming {
+    Immediate,
+    BeforeJump,
+    Airborne,
 }
 
 fn terrain_eye_position(
     standing_mode: bool,
     current: physics::VerticalMotion,
     server_position: (f32, f32, f32),
+    sneaking: bool,
 ) -> (f32, f32, f32) {
-    if standing_mode { current.eye_position() } else { server_position }
+    if standing_mode {
+        let eye_height = if sneaking {
+            physics::SNEAKING_EYE_HEIGHT
+        } else {
+            physics::STANDING_EYE_HEIGHT
+        };
+        current.eye_position_with_offset(eye_height)
+    } else {
+        server_position
+    }
 }
 
 fn mode_allows_drive(initialized: bool, standing_mode: bool, x: f32, z: f32) -> bool {
@@ -160,29 +190,31 @@ impl GameModes {
         self.standing()
     }
 
-    fn observe(&mut self, packet: &Protocol) -> Option<bool> {
+    fn observe(&mut self, packet: &Protocol, local_unique_id: Option<i64>) -> Option<bool> {
         match packet {
             Protocol::SetPlayerGameTypePacket(p) => self.player = Some(p.player_game_type.clone()),
             Protocol::SetDefaultGameTypePacket(p) => self.world = Some(p.default_game_type.clone()),
+            Protocol::UpdatePlayerGameTypePacket(p) if Some(p.target_player.0) == local_unique_id => {
+                self.player = Some(p.player_game_type.clone());
+            }
             _ => return None,
         }
         Some(self.standing())
     }
 
-    fn standing(&self) -> bool {
-        let mode = match self.player.as_ref() {
+    fn effective(&self) -> Option<&GameType> {
+        match &self.player {
             Some(GameType::Default) => self.world.as_ref(),
-            other => other,
-        };
-        matches!(mode, Some(GameType::Survival | GameType::Adventure))
+            other => other.as_ref(),
+        }
+    }
+
+    fn standing(&self) -> bool {
+        matches!(self.effective(), Some(GameType::Survival | GameType::Creative | GameType::Adventure))
     }
 
     fn name(&self) -> Option<&'static str> {
-        let mode = match self.player.as_ref() {
-            Some(GameType::Default) => self.world.as_ref(),
-            other => other,
-        }?;
-        Some(match mode {
+        Some(match self.effective()? {
             GameType::Survival => "survival",
             GameType::Creative => "creative",
             GameType::Adventure => "adventure",
@@ -226,7 +258,10 @@ pub struct Session {
     inventory: Inventory,
     placement: Option<PendingPlacement>,
     mining_target: Option<([i32; 3], u8)>,
+    mining_auto_aim: bool,
+    mining_enforce_reach: bool,
     mining_expires_at: u64,
+    camera_mode: String,
     block_actions: Vec<PlayerBlockActionData<Protocol>>,
     using_item: Option<(u8, Instant)>,
     teleport_ack: Option<PlayerSnapshot>,
@@ -255,10 +290,11 @@ enum PackPhase {
 impl Session {
     /// Take ownership after login, retaining packets received in the same batch.
     pub(crate) fn new(
-        connection: Connection<Protocol>,
+        mut connection: Connection<Protocol>,
         pending: VecDeque<Protocol>,
         chat_identity: ChatIdentity,
     ) -> Self {
+        connection.bad_packets = bedrock::network::tokio::BadPacketPolicy::Skip;
         Self {
             connection,
             pending,
@@ -290,7 +326,10 @@ impl Session {
             inventory: Inventory::default(),
             placement: None,
             mining_target: None,
+            mining_auto_aim: true,
+            mining_enforce_reach: true,
             mining_expires_at: 0,
+            camera_mode: "first_person".to_owned(),
             block_actions: Vec::new(),
             using_item: None,
             teleport_ack: None,
@@ -395,6 +434,7 @@ impl Session {
         match command {
             ClientCommand::WalkZ(distance) | ClientCommand::WalkX(distance) => {
                 self.cancel_navigation();
+                self.cancel_jump_placement();
                 self.drive = None;
                 self.walk_x = matches!(command, ClientCommand::WalkX(_));
                 self.walk_distance_z = Some(distance);
@@ -403,6 +443,7 @@ impl Session {
             }
             ClientCommand::StopWalking => {
                 self.cancel_navigation();
+                self.cancel_jump_placement();
                 self.drive = None;
                 self.vertical_drive = None;
                 self.vehicle_drive = None;
@@ -413,6 +454,7 @@ impl Session {
             }
             ClientCommand::Jump => {
                 self.cancel_navigation();
+                self.cancel_jump_placement();
                 self.jump_pending = 3;
             }
             ClientCommand::SetAutoJump(enabled) => {
@@ -440,6 +482,7 @@ impl Session {
     /// configured with `server-authoritative-movement=client-auth`.
     pub fn use_client_authoritative_movement(&mut self) {
         self.teleport_ack = None;
+        self.cancel_jump_placement();
         self.movement_protocol = MovementProtocol::MovePlayer;
     }
 
@@ -459,6 +502,211 @@ impl Session {
         self.sneaking
     }
 
+    pub fn set_sprinting(&mut self, enabled: bool) {
+        self.sprinting = enabled && !self.sneaking;
+    }
+
+    pub fn set_sneaking(&mut self, enabled: bool) {
+        self.sneaking = enabled;
+        if enabled {
+            self.sprinting = false;
+        }
+    }
+
+    pub fn camera_mode(&self) -> &str {
+        &self.camera_mode
+    }
+
+    pub fn set_camera_mode(&mut self, mode: &str) -> Result<String> {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "first_person" | "first" | "1st" | "0" => "first_person",
+            "third_person_back" | "third_person" | "third_back" | "3rd" | "1" => "third_person_back",
+            "third_person_front" | "third_front" | "front" | "2" => "third_person_front",
+            other => bail!("unsupported camera mode `{other}` (expected first_person, third_person_back, or third_person_front)"),
+        };
+        self.camera_mode = normalized.to_owned();
+        Ok(self.camera_mode.clone())
+    }
+
+    pub fn eye_position(&self) -> Option<(f32, f32, f32)> {
+        self.motion
+            .map(|motion| self.eye_position_for_motion(motion))
+            .or_else(|| self.player().map(|p| p.position))
+    }
+
+    pub fn look_direction_vec(&self) -> Option<[f32; 3]> {
+        let (pitch, yaw) = self.view_rotation()?;
+        let (x, y, z) = look_vector(pitch, yaw);
+        Some([x, y, z])
+    }
+
+    pub fn client_tick(&self) -> u64 {
+        self.client_tick
+    }
+
+    pub fn last_attack_elapsed_ms(&self) -> Option<u128> {
+        self.last_attack.map(|t| t.elapsed().as_millis())
+    }
+
+    pub fn mining_target(&self) -> Option<([i32; 3], u8)> {
+        self.mining_target
+    }
+
+    pub fn navigation_active(&self) -> bool {
+        self.navigation.is_some()
+    }
+
+    pub fn tracked_counts(&self) -> (usize, usize) {
+        (self.actors.iter().count(), self.actors.items().count())
+    }
+
+    pub fn recipes_list(&self, filter: Option<&str>, limit: usize) -> Value {
+        let mut items = self.inventory.recipes_summary(filter);
+        let total = items.len();
+        let truncated = total > limit;
+        items.truncate(limit);
+        json!({
+            "count": items.len(),
+            "total": total,
+            "truncated": truncated,
+            "recipes": items
+        })
+    }
+
+    pub fn drive_axes(&self) -> Option<(f32, f32)> {
+        self.drive
+            .filter(|(_, received)| received.elapsed() <= DRIVE_INTENT_TIMEOUT)
+            .map(|(axes, _)| axes)
+    }
+
+    pub fn jump_pending(&self) -> bool {
+        self.jump_pending > 0
+    }
+
+    pub fn has_repeat_interaction(&self) -> bool {
+        self.repeat_interaction.is_some()
+    }
+
+    pub fn mounted_on(&self) -> Option<i64> {
+        self.mounted_on
+    }
+
+    pub fn cancel_mining(&mut self) -> Result<bool> {
+        let Some((pos, face)) = self.mining_target else {
+            return Ok(false);
+        };
+        self.mine_with_options(MinePhase::Abort, pos, face, false, false)?;
+        Ok(true)
+    }
+
+    /// Pick the best visible face (0..=5) on `position` from the local player's eye,
+    /// falling back to the dominant face turned toward the player if not yet visible.
+    pub fn preferred_mine_face(&self, position: [i32; 3], max_dist: f32) -> u8 {
+        let Ok(eye) = self.interaction_eye() else {
+            return 1;
+        };
+        if let Some((hit, _)) = visible_block_target(&self.blocks, eye, position, None, max_dist) {
+            return hit.face;
+        }
+        let dx = eye.0 - (position[0] as f32 + 0.5);
+        let dy = eye.1 - (position[1] as f32 + 0.5);
+        let dz = eye.2 - (position[2] as f32 + 0.5);
+        if dy.abs() >= dx.abs() && dy.abs() >= dz.abs() {
+            if dy >= 0.0 { 1 } else { 0 }
+        } else if dz.abs() >= dx.abs() {
+            if dz >= 0.0 { 3 } else { 2 }
+        } else if dx >= 0.0 {
+            5
+        } else {
+            4
+        }
+    }
+
+    pub fn cancel_repeat_interaction(&mut self) -> bool {
+        self.repeat_interaction.take().is_some()
+    }
+
+    pub fn cancel_tracking(&mut self) -> bool {
+        let had = self.tracked_entity.take().is_some();
+        self.tracking_aim = None;
+        had
+    }
+
+    pub fn cancel_navigation_public(&mut self) -> bool {
+        let had = self.navigation.is_some();
+        self.cancel_navigation();
+        had
+    }
+
+    /// Convert world `(wx, wz)` movement vector back to camera-relative `(forward, strafe)`.
+    pub fn world_to_local_move(wx: f32, wz: f32, yaw_deg: f32) -> (f32, f32) {
+        let rad = yaw_deg.to_radians();
+        let (sin_y, cos_y) = rad.sin_cos();
+        let forward = wx * (-sin_y) + wz * cos_y;
+        let strafe = wx * (-cos_y) + wz * (-sin_y);
+        (forward, strafe)
+    }
+
+    /// Consolidated state snapshot for one tracked entity by runtime ID.
+    pub fn entity_state(&self, runtime_id: u64) -> Option<Value> {
+        let actor = self.actors.get(runtime_id)?;
+        let (hw, h) = actor.dimensions();
+        let center = actor.center();
+        let identity = self.remote_player_identity(runtime_id);
+        let skin = identity.and_then(|(_, uuid)| self.actors.player_skin(&uuid));
+        let extra = self.actors.extra(runtime_id);
+        let eye = self.eye_position();
+        let distance = eye.map(|e| (distance_squared(e, center).sqrt() * 100.0).round() / 100.0);
+        let aabb_distance = eye.map(|e| (actor.distance_squared_to_aabb(e).sqrt() * 100.0).round() / 100.0);
+        Some(json!({
+            "runtime_id": actor.runtime_id.to_string(),
+            "kind": actor.kind,
+            "category": actor.category().as_str(),
+            "name": identity.map(|(name, _)| name),
+            "uuid": identity.map(|(_, uuid)| uuid.to_string()),
+            "alive": actor.health.is_none_or(|hp| hp > 0.0),
+            "feet": [actor.feet.0, actor.feet.1, actor.feet.2],
+            "center": [center.0, center.1, center.2],
+            "velocity": [actor.velocity.0, actor.velocity.1, actor.velocity.2],
+            "yaw": actor.yaw,
+            "pitch": extra.map(|m| m.pitch),
+            "head_yaw": extra.map(|m| m.head_yaw),
+            "variant": extra.and_then(|m| m.variant),
+            "color_index": extra.and_then(|m| m.color_index),
+            "skin_rgba_base64": skin.map(|s| &s.rgba_base64),
+            "skin_revision": skin.map(|s| s.revision),
+            "skin_width": skin.map(|s| s.width),
+            "skin_height": skin.map(|s| s.height),
+            "slim_arms": skin.map(|s| s.slim_arms),
+            "health": actor.health,
+            "max_health": actor.max_health,
+            "scale": actor.scale,
+            "dimensions": [hw * 2.0, h],
+            "bounding_box": actor.bounding_box(),
+            "distance": distance,
+            "aabb_distance": aabb_distance,
+            "state": self.actor_state(runtime_id),
+            "attributes": self.entity_attributes(Some(runtime_id)).ok(),
+            "equipment": self.entity_equipment(Some(runtime_id)).ok(),
+            "effects": self.effects_info(Some(runtime_id)).ok()
+        }))
+    }
+
+    /// Convert camera-relative `(forward, strafe)` into Bedrock world `(x, z)` axes.
+    /// `forward > 0` moves along view yaw; `strafe > 0` moves to the player's right.
+    pub fn local_to_world_move(forward: f32, strafe: f32, yaw_deg: f32) -> (f32, f32) {
+        let rad = yaw_deg.to_radians();
+        let (sin_y, cos_y) = rad.sin_cos();
+        let fx = -sin_y;
+        let fz = cos_y;
+        let rx = -cos_y;
+        let rz = -sin_y;
+        let x = forward * fx + strafe * rx;
+        let z = forward * fz + strafe * rz;
+        let len = x.hypot(z).max(1.0);
+        (x / len, z / len)
+    }
+
     pub fn inventory_revision(&self) -> u64 {
         self.inventory.revision()
     }
@@ -473,7 +721,7 @@ impl Session {
         ensure!(target.iter().all(|v| v.is_finite()), "target coordinates must be finite");
         let eye = self
             .motion
-            .map(|m| m.eye_position())
+            .map(|motion| self.eye_position_for_motion(motion))
             .or_else(|| self.player().map(|p| p.position))
             .context("player position is unavailable")?;
         let (pitch, yaw) = compute_look_angles(eye, (target[0], target[1], target[2]));
@@ -496,7 +744,7 @@ impl Session {
         self.lifecycle.ensure_active()?;
         let eye = self
             .motion
-            .map(|m| m.eye_position())
+            .map(|motion| self.eye_position_for_motion(motion))
             .or_else(|| self.player().map(|p| p.position))
             .context("player position is unavailable")?;
         let actor = self.actors.get(runtime_id).context("actor is no longer tracked")?;
@@ -539,7 +787,7 @@ impl Session {
         let max_dist = max_distance.clamp(0.5, 16.0);
         let eye = self
             .motion
-            .map(|m| m.eye_position())
+            .map(|motion| self.eye_position_for_motion(motion))
             .or_else(|| self.player().map(|p| p.position))
             .context("player position is unavailable")?;
         let (pitch_deg, yaw_deg) = self.view_rotation().unwrap_or((0.0, 0.0));
@@ -601,14 +849,133 @@ impl Session {
         self.world_init.life != crate::world_init::Life::Alive
     }
 
-    /// Last locally simulated standing position, or None until movement starts.
+    /// Last locally simulated player position at the feet, or None until movement starts.
     pub fn simulated_position(&self) -> Option<physics::VerticalMotion> {
         self.motion
+    }
+
+    /// Last locally simulated eye position, accounting for the current sneak height.
+    pub fn simulated_eye_position(&self) -> Option<(f32, f32, f32)> {
+        self.motion.map(|motion| self.eye_position_for_motion(motion))
     }
 
     /// Iterate over tracked server entities without including the local player.
     pub fn remote_actors(&self) -> impl Iterator<Item = &RemoteActor> {
         self.actors.iter()
+    }
+
+    /// Compact entity snapshots for the game view. Skin bytes are fetched separately.
+    pub fn render_entities(&self, center: (f32, f32, f32)) -> Vec<Value> {
+        use bedrock::protocol::v975::enums::ActorFlags;
+
+        enum Entity<'a> {
+            Actor(&'a RemoteActor),
+            Item(&'a crate::actors::TrackedItemActor),
+        }
+        let mut nearby = Vec::new();
+        for actor in self.actors.iter() {
+            let distance = distance_squared(center, actor.feet);
+            let priority = matches!(actor.category(), ActorCategory::Boss | ActorCategory::Crystal | ActorCategory::Player);
+            if priority || distance <= 96.0f32.powi(2) {
+                nearby.push((!priority, distance, Entity::Actor(actor)));
+            }
+        }
+        for item in self.actors.items() {
+            let distance = distance_squared(center, item.feet);
+            if distance <= 96.0f32.powi(2) {
+                nearby.push((true, distance, Entity::Item(item)));
+            }
+        }
+        nearby.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        nearby.into_iter().take(256).map(|(_, distance, entity)| {
+            let distance = (distance.sqrt() * 100.0).round() / 100.0;
+            match entity {
+                Entity::Actor(actor) => {
+                    let id = actor.runtime_id;
+                    let identity = self.remote_player_identity(id);
+                    let extra = self.actors.extra(id);
+                    let flags = self.actors.flags(id).unwrap_or_default();
+                    let has = |flag: ActorFlags| flags & (1i64 << flag as u32) != 0;
+                    let name = |item: Option<&RawItemDescriptor>| item.and_then(|item| {
+                        self.inventory.item_name(item.id)
+                            .or_else(|| crate::registry::state(item.block_runtime_id).map(|block| block.name.as_str()))
+                    });
+                    let equipment = self.actors.equipment_for(id).map(|eq| json!({
+                        "main_hand": name(eq.main_hand.as_ref()),
+                        "offhand": name(eq.offhand.as_ref()),
+                        "head": name(eq.head.as_ref()),
+                        "torso": name(eq.torso.as_ref()),
+                        "legs": name(eq.legs.as_ref()),
+                        "feet": name(eq.feet.as_ref())
+                    }));
+                    let (hw, height) = actor.dimensions();
+                    let block = match actor.kind.as_str() {
+                        "minecraft:falling_block" | "falling_block" => extra
+                            .and_then(|m| m.variant)
+                            .and_then(|id| crate::registry::state(id as u32))
+                            .map(|block| block.name.as_str()),
+                        "minecraft:tnt" | "tnt" => Some("minecraft:tnt"),
+                        _ => None,
+                    };
+                    json!({
+                        "runtime_id": id.to_string(),
+                        "kind": actor.kind,
+                        "category": actor.category().as_str(),
+                        "name": identity.map(|(name, _)| name),
+                        "uuid": identity.map(|(_, uuid)| uuid.to_string()),
+                        "skin_revision": identity.and_then(|(_, uuid)| self.actors.player_skin(&uuid)).map(|skin| skin.revision),
+                        "nametag": extra.and_then(|m| m.nametag.as_deref()),
+                        "feet": actor.feet,
+                        "velocity": actor.velocity,
+                        "yaw": actor.yaw,
+                        "pitch": extra.map(|m| m.pitch),
+                        "head_yaw": extra.map(|m| m.head_yaw),
+                        "variant": extra.and_then(|m| m.variant),
+                        "mark_variant": extra.and_then(|m| m.mark_variant),
+                        "skin_id": extra.and_then(|m| m.skin_id),
+                        "color_index": extra.and_then(|m| m.color_index),
+                        "swell": extra.and_then(|m| m.swell),
+                        "painting": extra.and_then(|m| m.painting.as_deref()),
+                        "item_block_name": block,
+                        "baby": has(ActorFlags::Baby),
+                        "sneaking": has(ActorFlags::Sneaking),
+                        "sprinting": has(ActorFlags::Sprinting),
+                        "swimming": has(ActorFlags::Swimming),
+                        "gliding": has(ActorFlags::Gliding),
+                        "on_fire": has(ActorFlags::OnFire),
+                        "charged": has(ActorFlags::Powered) || has(ActorFlags::Charged),
+                        "sheared": has(ActorFlags::Sheared),
+                        "sitting": has(ActorFlags::Sitting),
+                        "tamed": has(ActorFlags::Tamed),
+                        "saddled": has(ActorFlags::Saddled),
+                        "invisible": has(ActorFlags::Invisible),
+                        "equipment": equipment,
+                        "health": actor.health,
+                        "max_health": actor.max_health,
+                        "scale": actor.scale,
+                        "dimensions": [hw * 2.0, height],
+                        "bounding_box": actor.bounding_box(),
+                        "distance": distance
+                    })
+                }
+                Entity::Item(item) => {
+                    let stack = item.item.as_ref();
+                    json!({
+                        "runtime_id": item.runtime_id.to_string(),
+                        "kind": "minecraft:item",
+                        "category": "item",
+                        "feet": item.feet,
+                        "velocity": item.velocity,
+                        "yaw": 0,
+                        "item_name": stack.and_then(|item| self.inventory.item_name(item.id)),
+                        "item_block_name": stack.and_then(|item| crate::registry::state(item.block_runtime_id)).map(|block| block.name.as_str()),
+                        "item_count": stack.map(|item| item.count),
+                        "dimensions": [0.25, 0.25],
+                        "distance": distance
+                    })
+                }
+            }
+        }).collect()
     }
 
     /// Server-reported name and UUID for a currently visible remote player.
@@ -753,7 +1120,7 @@ impl Session {
     /// Face a nearby named player and drop an existing stack for them to collect.
     /// This does not claim delivery; wait for `ItemPickedUp` from the server.
     pub async fn give_item(&mut self, name: &str, slot: Option<u8>, count: Option<u8>) -> Result<Value> {
-        let eye = self.interaction_eye()?;
+        let eye = self.gameplay_eye()?;
         self.inventory.drop_source(slot.map(usize::from), count)?;
         ensure!(self.teleport_ack.is_none(), "wait for teleport acknowledgement before dropping");
         let (id, center) = {
@@ -779,56 +1146,301 @@ impl Session {
         Ok(result)
     }
 
+    fn eye_height(&self) -> f32 {
+        if self.sneaking {
+            physics::SNEAKING_EYE_HEIGHT
+        } else {
+            physics::STANDING_EYE_HEIGHT
+        }
+    }
+
+    fn eye_position_for_motion(&self, motion: physics::VerticalMotion) -> (f32, f32, f32) {
+        motion.eye_position_with_offset(self.eye_height())
+    }
+
     fn interaction_eye(&self) -> Result<(f32, f32, f32)> {
         self.lifecycle.ensure_active()?;
         ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
-        self.motion.map(|motion| motion.eye_position())
+        self.motion.map(|motion| self.eye_position_for_motion(motion))
             .or_else(|| self.player().map(|player| player.position))
             .context("player position is unavailable")
     }
 
-    /// Queue an empty-hand mining action for the next PlayerAuthInput tick.
-    pub fn mine(&mut self, phase: MinePhase, position: [i32; 3], face: u8) -> Result<()> {
-        let target = (position, face);
-        if phase == MinePhase::Abort && self.mining_target != Some(target) {
+    fn gameplay_eye(&self) -> Result<(f32, f32, f32)> {
+        ensure!(!self.is_spectator(), "spectators cannot interact with the world or inventory");
+        self.interaction_eye()
+    }
+
+    fn is_spectator(&self) -> bool {
+        matches!(self.game_modes.effective(), Some(GameType::Spectator))
+    }
+
+    fn is_adventure(&self) -> bool {
+        matches!(self.game_modes.effective(), Some(GameType::Adventure))
+    }
+
+    /// Whether the server has put the player in Creative mode.
+    pub fn is_creative(&self) -> bool {
+        matches!(self.game_modes.effective(), Some(GameType::Creative))
+    }
+
+    fn ability_not_denied(&self, ability: u32) -> bool {
+        self.world_init.unanimous_ability(ability) != Some(false)
+    }
+
+    fn check_adventure_block(
+        &self,
+        position: [i32; 3],
+        held_item: &NetworkItemStackDescriptorV2,
+        placing: bool,
+    ) -> Result<()> {
+        if !self.is_adventure() {
             return Ok(());
         }
-        let eye = self.interaction_eye()?;
-        ensure!(self.supports_mining(), "mining requires survival/adventure PlayerAuthInput");
-        ensure!(face < 6, "invalid block face");
-        ensure!(self.block_actions.len() < 16, "mining command queue is full");
-        if phase != MinePhase::Abort {
-            let [x, y, z] = position;
-            let center = (x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
-            ensure!(distance_squared(eye, center) <= 36.0, "block is out of reach");
+        let (can_place_on, can_destroy) = subchunk::item_block_permissions(&held_item.user_data_buffer)?;
+        let [x, y, z] = position;
+        let id = self.blocks.runtime_ids(x, y, z).and_then(|ids| ids.first().copied())
+            .context("adventure mode requires a known target block")?;
+        let block = crate::registry::resolve_block(id).context("unknown target block")?;
+        let allowed = if placing { &can_place_on } else { &can_destroy };
+        ensure!(adventure_allows_block(allowed, &block.name), "selected item does not permit this block in adventure mode");
+        Ok(())
+    }
+
+    /// Aim the player's camera at the visible part of a block (falls back to its center).
+    fn face_block(&mut self, position: [i32; 3], face: u8) {
+        let Ok(eye) = self.interaction_eye() else { return };
+        let target = visible_block_target(&self.blocks, eye, position, Some(face), MINING_REACH)
+            .map(|(_, point)| point)
+            .or_else(|| mine_aim_target(eye, position));
+        if let Some(target) = target
+            && distance_squared(eye, (target[0], target[1], target[2])) > 1e-6
+        {
+            let _ = self.look_at(target);
         }
-        let action = match phase {
-            MinePhase::Start => {
-                ensure!(self.mining_target.is_none(), "abort the current mining target first");
-                self.mining_target = Some(target);
-                self.mining_expires_at = self.client_tick.saturating_add(700);
-                PlayerActionType::StartDestroyBlock
-            }
-            MinePhase::Abort | MinePhase::Finish => {
-                ensure!(self.mining_target == Some(target), "mining target has changed");
-                self.mining_target = None;
-                if phase == MinePhase::Abort { PlayerActionType::AbortDestroyBlock }
-                else { PlayerActionType::PredictDestroyBlock }
-            }
+    }
+
+    /// Report how the block at `position` relates to the eye: closest distance to
+    /// its shape, whether it is visible (unobstructed line of sight within 16 blocks),
+    /// whether it is mineable (visible within [`MINING_REACH`]) and the face seen.
+    pub fn inspect_block_visibility(&self, position: [i32; 3]) -> BlockVisibility {
+        let Some(eye) = self.motion.map(|motion| self.eye_position_for_motion(motion)).or_else(|| self.player().map(|p| p.position)) else {
+            return BlockVisibility::default();
         };
-        self.block_actions.push(block_action(action, target));
+        let Some(boxes) = target_boxes_for_cell(&self.blocks, position[0], position[1], position[2]) else {
+            return BlockVisibility::default();
+        };
+        let distance = block_aabb_distance(eye, position, &boxes);
+        if distance > 16.0 {
+            return BlockVisibility { distance: Some(distance), ..BlockVisibility::default() };
+        }
+        let mut hit = visible_block_target(&self.blocks, eye, position, None, 16.0);
+        if distance <= MINING_REACH
+            && hit.as_ref().is_some_and(|(h, _)| h.distance > MINING_REACH)
+            && let Some(near) = visible_block_target(&self.blocks, eye, position, None, MINING_REACH)
+        {
+            hit = Some(near);
+        }
+        BlockVisibility {
+            distance: Some(distance),
+            visible: hit.is_some(),
+            mineable: hit.as_ref().is_some_and(|(h, _)| h.distance <= MINING_REACH),
+            face: hit.as_ref().map(|(h, _)| h.face),
+            hit_distance: hit.as_ref().map(|(h, _)| h.distance),
+        }
+    }
+
+    /// Queue an empty-hand mining action for the next PlayerAuthInput tick with
+    /// default AI/MCP rules (auto-aim at the block face and 3-block reach limit).
+    pub fn mine(&mut self, phase: MinePhase, position: [i32; 3], face: u8) -> Result<()> {
+        self.mine_with_options(phase, position, face, true, true)
+    }
+
+    /// Queue a mining action with explicit control over auto-aim and the 3-block reach check.
+    ///
+    /// - MCP / AI callers pass `auto_aim = true, enforce_reach = true` so the bot faces the block
+    ///   and only mines visible blocks within [`MINING_REACH`] (3 blocks).
+    /// - WebUI / human callers pass `auto_aim = false, enforce_reach = false` so camera aim is
+    ///   never hijacked and standard Bedrock reach is not artificially capped at 3 blocks.
+    pub fn mine_with_options(
+        &mut self,
+        phase: MinePhase,
+        position: [i32; 3],
+        face: u8,
+        auto_aim: bool,
+        enforce_reach: bool,
+    ) -> Result<()> {
+        let target = (position, face);
+        if phase == MinePhase::Abort {
+            let Some(active) = self.mining_target else {
+                return Ok(());
+            };
+            ensure!(self.movement_protocol == MovementProtocol::PlayerAuthInput, "mining requires PlayerAuthInput");
+            ensure!(self.block_actions.len() < 16, "mining command queue is full");
+            self.mining_target = None;
+            self.mining_auto_aim = true;
+            self.mining_enforce_reach = true;
+            self.block_actions.push(block_action(PlayerActionType::AbortDestroyBlock, active));
+            return Ok(());
+        }
+        let eye = self.gameplay_eye()?;
+        ensure!(self.supports_mining(), "mining is not permitted in the current state");
+        ensure!(face < 6, "invalid block face");
+        ensure!(self.block_actions.len() < 15, "mining command queue is full");
+        if self.is_creative() && phase == MinePhase::Finish {
+            return Ok(()); // Creative Start queues the complete destruction.
+        }
+        // For Finish, if the block is already gone and nothing is actively being mined,
+        // treat it as already finished instead of failing with a stale target error.
+        if phase == MinePhase::Finish
+            && self.mining_target.is_none()
+            && target_boxes_for_cell(&self.blocks, position[0], position[1], position[2]).is_none()
+        {
+            return Ok(());
+        }
+        let mut aim = None;
+        let [x, y, z] = position;
+        if self.is_adventure() {
+            let item = self.inventory.equipment(self.inventory.selected).context("no adventure tool selected")?;
+            self.check_adventure_block(position, &item, false)?;
+        }
+        if enforce_reach {
+            match target_boxes_for_cell(&self.blocks, x, y, z) {
+                Some(boxes) => {
+                    ensure!(
+                        block_aabb_distance(eye, position, &boxes) <= MINING_REACH,
+                        "block is out of {MINING_REACH}-block mining reach"
+                    );
+                    let (_, point) = visible_block_target(&self.blocks, eye, position, Some(face), MINING_REACH)
+                        .context("block is not visible within 3 blocks (line of sight is blocked)")?;
+                    if auto_aim {
+                        aim = Some(point);
+                    }
+                }
+                None => {
+                    // Already broken (Finish after the server removed it) or not loaded.
+                    ensure!(phase == MinePhase::Finish, "no mineable block is loaded at this position");
+                    let full = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+                    ensure!(
+                        block_aabb_distance(eye, position, &full) <= MINING_REACH,
+                        "block is out of {MINING_REACH}-block mining reach"
+                    );
+                }
+            }
+        } else if auto_aim {
+            aim = visible_block_target(&self.blocks, eye, position, Some(face), 16.0)
+                .map(|(_, point)| point)
+                .or_else(|| mine_aim_target(eye, position));
+        }
+        if self.is_creative() {
+            let id = self.blocks.runtime_ids(x, y, z).and_then(|ids| ids.first().copied())
+                .context("block is not loaded")?;
+            ensure!(target_boxes_for_cell(&self.blocks, x, y, z).is_some(), "no block at the target");
+            ensure!(self.placement.as_ref().is_none_or(|pending| pending.queued_at.elapsed() > PLACEMENT_EXPIRY),
+                "another block interaction is pending");
+            let slot = self.inventory.selected;
+            let held = self.inventory.equipment(slot).unwrap_or_else(empty_stack);
+            let click = aim.map(|[px, py, pz]| [
+                (px - x as f32).clamp(0.0, 1.0),
+                (py - y as f32).clamp(0.0, 1.0),
+                (pz - z as f32).clamp(0.0, 1.0),
+            ]).unwrap_or([0.5f32; 3]);
+            let transaction = creative_destroy_transaction(position, face, click, slot, held, id, eye)?;
+            self.placement = Some(PendingPlacement {
+                transaction, queued_at: Instant::now(), timing: PlacementTiming::Immediate,
+            });
+            if let Some(point) = aim {
+                let _ = self.look_at([point[0], point[1], point[2]]);
+            }
+            return Ok(());
+        }
+        let (action, effective_target) = match phase {
+            MinePhase::Start => {
+                if self.mining_target == Some(target) {
+                    // Already mining this exact target: refresh expiry and re-aim cleanly.
+                    self.mining_auto_aim = auto_aim;
+                    self.mining_enforce_reach = enforce_reach;
+                    self.mining_expires_at = self.client_tick.saturating_add(700);
+                    if let Some(point) = aim
+                        && distance_squared(eye, (point[0], point[1], point[2])) > 1e-6
+                    {
+                        let _ = self.look_at(point);
+                    }
+                    return Ok(());
+                }
+                if let Some(prev) = self.mining_target.take() {
+                    // Cleanly abort the previous mining target before switching to a new block.
+                    self.block_actions.push(block_action(PlayerActionType::AbortDestroyBlock, prev));
+                }
+                self.mining_target = Some(target);
+                self.mining_auto_aim = auto_aim;
+                self.mining_enforce_reach = enforce_reach;
+                self.mining_expires_at = self.client_tick.saturating_add(700);
+                (PlayerActionType::StartDestroyBlock, target)
+            }
+            MinePhase::Finish => {
+                let active = match self.mining_target {
+                    Some((cur_pos, cur_face)) if cur_pos == position => (cur_pos, cur_face),
+                    Some((cur_pos, _)) => {
+                        anyhow::bail!(
+                            "mining target has changed (active {:?}, requested {:?})",
+                            cur_pos,
+                            position
+                        );
+                    }
+                    None => {
+                        anyhow::bail!("mining target is not active (was aborted or never started)");
+                    }
+                };
+                self.mining_target = None;
+                self.mining_auto_aim = true;
+                self.mining_enforce_reach = true;
+                (PlayerActionType::PredictDestroyBlock, active)
+            }
+            MinePhase::Abort => unreachable!("handled above"),
+        };
+        self.block_actions.push(block_action(action, effective_target));
+        if let Some(point) = aim
+            && distance_squared(eye, (point[0], point[1], point[2])) > 1e-6
+        {
+            let _ = self.look_at(point);
+        }
         Ok(())
     }
 
     /// Whether the current movement mode can carry mining requests.
     pub fn supports_mining(&self) -> bool {
-        self.standing_mode && !self.world_init.possibly_flying()
+        self.can_send_block_interactions() && self.ability_not_denied(ABILITY_MINE)
+            && (!self.is_adventure() || self.adventure_has_allowlist(false))
+    }
+
+    /// Whether placement can be attempted with the current held item.
+    pub fn supports_placement(&self) -> bool {
+        self.can_send_block_interactions() && self.ability_not_denied(ABILITY_BUILD)
+            && (!self.is_adventure() || self.adventure_has_allowlist(true))
+    }
+
+    fn can_send_block_interactions(&self) -> bool {
+        self.standing_mode && (!self.world_init.possibly_flying() || self.supports_flight())
             && self.movement_protocol == MovementProtocol::PlayerAuthInput
     }
 
-    /// Send a main-hand swing and attack transaction against a tracked actor.
+    fn adventure_has_allowlist(&self, placing: bool) -> bool {
+        self.inventory.equipment(self.inventory.selected)
+            .and_then(|item| subchunk::item_block_permissions(&item.user_data_buffer).ok())
+            .is_some_and(|(place, destroy)| if placing { !place.is_empty() } else { !destroy.is_empty() })
+    }
+
+    /// Send a main-hand swing and attack transaction against a tracked actor
+    /// with default AI/MCP 3-block reach enforcement.
     pub async fn attack(&mut self, runtime_id: u64) -> Result<()> {
-        self.entity_interaction(runtime_id, 1, Some(SwingSource::Attack))
+        self.attack_with_options(runtime_id, true).await
+    }
+
+    /// Send a main-hand swing and attack transaction against a tracked actor,
+    /// optionally enforcing the 3-block melee reach & line-of-sight limit.
+    pub async fn attack_with_options(&mut self, runtime_id: u64, enforce_reach: bool) -> Result<()> {
+        self.entity_interaction_with_options(runtime_id, 1, Some(SwingSource::Attack), enforce_reach)
             .await
             .context("sending actor attack")?;
         self.last_attack = Some(Instant::now());
@@ -852,7 +1464,7 @@ impl Session {
         }
         let id = self.actors.iter().filter(|actor| {
             actor.category().as_str() == category && actor.health.is_none_or(|health| health > 0.0)
-                && actor.distance_squared_to_aabb(eye) <= 9.0
+                && actor.distance_squared_to_aabb(eye) <= MELEE_REACH * MELEE_REACH
         }).filter_map(|actor| {
             let center = actor.center();
             let delta = (center.0 - eye.0, center.1 - eye.1, center.2 - eye.2);
@@ -906,6 +1518,7 @@ impl Session {
 
     /// Use the normal interaction transaction to request mounting a nearby vehicle or animal.
     pub async fn ride_actor(&mut self, runtime_id: u64) -> Result<()> {
+        self.gameplay_eye()?;
         ensure!(self.mounted_on.is_none(), "dismount before interacting with another mount");
         let mount = self.actors.get(runtime_id).context("mount is not visible")?;
         ensure!(crate::actors::is_rideable(&mount.kind), "target is not a known mount");
@@ -944,7 +1557,7 @@ impl Session {
 
     /// Submit short-lived forward and steering input to a controlled boat or minecart.
     pub fn drive_vehicle(&mut self, forward: f32, turn: f32, pitch: f32, yaw: f32) -> Result<()> {
-        self.interaction_eye()?;
+        self.gameplay_eye()?;
         ensure!(self.movement_protocol == MovementProtocol::PlayerAuthInput
             && self.teleport_ack.is_none() && self.controlling_mount, "a server-confirmed driving seat is required");
         let mount = self.actors.iter().find(|a| Some(a.unique_id) == self.mounted_on).context("mount is not visible")?;
@@ -962,7 +1575,7 @@ impl Session {
         let player = self.player().context("player is unavailable")?;
         let left = -drive.turn;
         let forward = drive.forward;
-        let active = now.saturating_duration_since(drive.received) <= Duration::from_millis(400);
+        let active = now.saturating_duration_since(drive.received) <= DRIVE_INTENT_TIMEOUT;
         let motion = physics::VerticalMotion::from_eye_position(player.position);
         let mut input = standing_input(self.look.unwrap_or(player.rotation), motion, motion, self.client_tick, false, false);
         input.vehicle_rotation = Some((0.0, mount.yaw));
@@ -1049,15 +1662,58 @@ impl Session {
         action_type: i32,
         swing_source: Option<SwingSource>,
     ) -> Result<()> {
-        let eye = self.interaction_eye()?;
+        self.entity_interaction_with_options(runtime_id, action_type, swing_source, true)
+            .await
+    }
+
+    async fn entity_interaction_with_options(
+        &mut self,
+        runtime_id: u64,
+        action_type: i32,
+        swing_source: Option<SwingSource>,
+        enforce_reach: bool,
+    ) -> Result<()> {
+        let eye = self.gameplay_eye()?;
+        let reach = entity_interaction_reach(action_type).context("unsupported actor interaction")?;
         let actor = self.actors.get(runtime_id).context("actor is no longer tracked")?;
+        if action_type == 1 {
+            let ability = if actor.category() == ActorCategory::Player { ABILITY_ATTACK_PLAYERS } else { ABILITY_ATTACK_MOBS };
+            ensure!(self.ability_not_denied(ability), "the server disallows this attack");
+            ensure!(actor.health.is_none_or(|health| health > 0.0), "target actor is dead");
+        }
         let (hw, h) = actor.dimensions();
-        ensure!(actor.distance_squared_to_aabb(eye) <= 36.0, "actor is out of reach");
+        if enforce_reach {
+            ensure!(
+                actor.distance_squared_to_aabb(eye) <= reach * reach,
+                "actor is out of reach"
+            );
+        }
         let click_pos = (
             eye.0.clamp(actor.feet.0 - hw, actor.feet.0 + hw) - actor.feet.0,
             eye.1.clamp(actor.feet.1, actor.feet.1 + h) - actor.feet.1,
             eye.2.clamp(actor.feet.2 - hw, actor.feet.2 + hw) - actor.feet.2,
         );
+        if action_type == 1 && enforce_reach {
+            let target = (
+                actor.feet.0 + click_pos.0,
+                actor.feet.1 + click_pos.1,
+                actor.feet.2 + click_pos.2,
+            );
+            let delta = (target.0 - eye.0, target.1 - eye.1, target.2 - eye.2);
+            let distance = (delta.0 * delta.0 + delta.1 * delta.1 + delta.2 * delta.2).sqrt();
+            if distance > f32::EPSILON {
+                ensure!(
+                    raycast_blocks(
+                        &self.blocks,
+                        eye,
+                        (delta.0 / distance, delta.1 / distance, delta.2 / distance),
+                        distance,
+                    )
+                    .is_none(),
+                    "target actor is obstructed"
+                );
+            }
+        }
         let player = self.player().context("player is unavailable")?;
         let packets = [
             Protocol::AnimatePacket(Box::new(AnimatePacket {
@@ -1097,7 +1753,7 @@ impl Session {
         face: Option<u8>,
         click: Option<[f32; 3]>,
     ) -> Result<()> {
-        let eye = self.interaction_eye()?;
+        let eye = self.gameplay_eye()?;
         let slot = slot.unwrap_or(self.inventory.selected);
         if slot != self.inventory.selected {
             self.select_hotbar(slot).await?;
@@ -1181,7 +1837,7 @@ impl Session {
 
     /// Release or consume a charged held item (bow, trident, food, potion, shield).
     pub async fn release_item(&mut self, slot: Option<u8>, consume: bool) -> Result<()> {
-        let eye = self.interaction_eye()?;
+        let eye = self.gameplay_eye()?;
         let slot = slot.unwrap_or(self.inventory.selected);
         if slot != self.inventory.selected {
             self.select_hotbar(slot).await?;
@@ -1218,8 +1874,13 @@ impl Session {
 
     /// Last server-reported values for the local survival HUD.
     pub fn player_vitals(&self) -> Option<PlayerVitals> {
-        self.standing_mode.then(|| {
+        matches!(self.game_modes.effective(), Some(GameType::Survival | GameType::Adventure)).then(|| {
             let mut vitals = self.world_init.vitals;
+            if let Some(player) = self.player() {
+                let (air, max_air) = self.actors.air_supply(player.runtime_id);
+                vitals.air = air.or(vitals.air);
+                vitals.max_air = max_air.or(vitals.max_air);
+            }
             if let Some(points) = self.inventory.armor_points() {
                 vitals.armor = Some(points);
             }
@@ -1303,7 +1964,7 @@ impl Session {
     pub async fn use_station(
         &mut self, action: StationAction, destination_slot: u8, option_id: Option<u32>, name: Option<&str>,
     ) -> Result<i32> {
-        self.interaction_eye()?;
+        self.gameplay_eye()?;
         let (id, packet) = self.inventory.begin_station(action, destination_slot, option_id, name)?;
         if let Err(error) = self.connection.send(&[packet]).await {
             self.inventory.move_send_uncertain(id);
@@ -1315,8 +1976,7 @@ impl Session {
 
     /// Equip an armor item from main inventory/hotbar (0..35) into head/torso/legs/feet.
     pub async fn equip_armor(&mut self, slot: u8, armor_slot: Option<ArmorSlot>) -> Result<Value> {
-        self.lifecycle.ensure_active()?;
-        ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
+        self.gameplay_eye()?;
         ensure!(usize::from(slot) < 36, "slot must be in 0..35");
         match self.inventory.begin_equip_armor(usize::from(slot), armor_slot)? {
             EquipArmorPrep::StackRequest { request_id, packet, armor_slot } => {
@@ -1353,6 +2013,24 @@ impl Session {
         destination_slot: Option<u8>,
         filter: Option<&str>,
     ) -> Result<Value> {
+        self.craft_with_events(item, recipe_network_id, count, destination_slot, filter, &mut Vec::new()).await
+    }
+
+    /// Craft a recipe and wait for server confirmation, forwarding events received meanwhile.
+    ///
+    /// Ingredients are first placed into the crafting grid (2x2 player inventory or 3x3
+    /// crafting table), then a `CraftRecipe` request consumes them and places the result
+    /// into the inventory. Every step waits for the matching `ItemStackResponse`.
+    pub async fn craft_with_events(
+        &mut self,
+        item: Option<&str>,
+        recipe_network_id: Option<u32>,
+        count: Option<u8>,
+        destination_slot: Option<u8>,
+        filter: Option<&str>,
+        forward_events: &mut Vec<crate::events::SessionEvent>,
+    ) -> Result<Value> {
+        use bedrock::protocol::v898::packets::{InteractPacket, InteractPacketAction};
         self.lifecycle.ensure_active()?;
         ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
         if item.is_none() && recipe_network_id.is_none() {
@@ -1362,19 +2040,156 @@ impl Session {
                 "count": recipes.len(),
             }));
         }
+        self.gameplay_eye()?;
         let crafts = count.unwrap_or(1);
-        let (request_id, packet, meta) = self.inventory.begin_craft(
+        let plan = self.inventory.prepare_craft_plan(
             item,
             recipe_network_id,
             crafts,
             destination_slot.map(usize::from),
         )?;
+
+        let mut opened_real_inventory = false;
+        if plan.needs_player_inventory_open {
+            let player = self.player().context("player is unavailable")?;
+            let packet = Protocol::InteractPacket(Box::new(InteractPacket {
+                action: InteractPacketAction::OpenInventory,
+                target_runtime_id: ActorRuntimeID(player.runtime_id),
+                mouse_position: None,
+            }));
+            if let Err(error) = self.connection.send(&[packet]).await {
+                self.lifecycle.fail();
+                return Err(error).context("opening player inventory for crafting");
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while !self.inventory.has_open_real_container() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, self.recv_update()).await {
+                    Ok(Ok(update)) => forward_events.extend(update.events),
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => break,
+                }
+            }
+            opened_real_inventory = self.inventory.has_open_real_container();
+            if opened_real_inventory {
+                ensure!(
+                    self.inventory.open_container_is_inventory_or_workbench(),
+                    "server opened an unexpected container while crafting"
+                );
+            } else {
+                self.inventory.ensure_synthetic_player_inventory();
+            }
+        }
+
+        for &(src_slot, grid_slot, take) in &plan.stages {
+            let staged = match self.inventory.begin_craft_stage(src_slot, grid_slot, take) {
+                Ok(v) => v,
+                Err(error) => {
+                    self.abort_craft(opened_real_inventory, forward_events).await;
+                    return Err(error).context("staging crafting ingredient");
+                }
+            };
+            let (stage_id, packet) = staged;
+            if let Err(error) = self.connection.send(&[packet]).await {
+                self.inventory.move_send_uncertain(stage_id);
+                self.inventory.clear_synthetic_container();
+                self.lifecycle.fail();
+                return Err(error).context("sending crafting ingredient placement");
+            }
+            match self.wait_stack_response(stage_id, 2500, forward_events).await? {
+                Some(true) => {}
+                outcome => {
+                    self.abort_craft(opened_real_inventory, forward_events).await;
+                    if outcome.is_none() {
+                        bail!("server did not confirm crafting ingredient placement in time");
+                    }
+                    bail!("server rejected crafting ingredient placement");
+                }
+            }
+        }
+
+        let (craft_id, packet, mut meta) = match self.inventory.begin_craft_execute(&plan) {
+            Ok(v) => v,
+            Err(error) => {
+                self.abort_craft(opened_real_inventory, forward_events).await;
+                return Err(error).context("preparing craft request");
+            }
+        };
         if let Err(error) = self.connection.send(&[packet]).await {
-            self.inventory.move_send_uncertain(request_id);
+            self.inventory.move_send_uncertain(craft_id);
+            self.inventory.clear_synthetic_container();
             self.lifecycle.fail();
             return Err(error).context("sending craft request");
         }
+        let outcome = self.wait_stack_response(craft_id, 2500, forward_events).await?;
+        self.inventory.clear_synthetic_container();
+        if opened_real_inventory {
+            let _ = self.close_container().await;
+        }
+        match outcome {
+            Some(true) => {
+                if !self.inventory.content_is_verified() && self.lifecycle.ensure_active().is_ok() {
+                    self.resync_inventory_verified(true, 1500, forward_events).await?;
+                }
+            }
+            Some(false) => {
+                if self.lifecycle.ensure_active().is_ok() {
+                    let _ = self.resync_inventory_verified(true, 1500, forward_events).await;
+                }
+                bail!("server rejected craft request");
+            }
+            None => {
+                if self.lifecycle.ensure_active().is_ok() {
+                    let _ = self.resync_inventory_verified(true, 1500, forward_events).await;
+                }
+                bail!("server did not confirm craft request in time");
+            }
+        }
+        meta["confirmed"] = json!(self.inventory.content_is_verified());
+        if let Some(dest) = meta["destination_slot"].as_u64().and_then(|d| usize::try_from(d).ok()) {
+            meta["slot_item"] = self.inventory.slot_item_json(dest).unwrap_or(Value::Null);
+        }
         Ok(meta)
+    }
+
+    /// Wait until the server responds to `request_id`; `None` on timeout.
+    async fn wait_stack_response(
+        &mut self,
+        request_id: i32,
+        timeout_ms: u64,
+        forward_events: &mut Vec<crate::events::SessionEvent>,
+    ) -> Result<Option<bool>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let Some((id, ok)) = self.inventory.last_response() {
+                if id == request_id {
+                    return Ok(Some(ok));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match tokio::time::timeout(remaining, self.recv_update()).await {
+                Ok(Ok(update)) => forward_events.extend(update.events),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
+    /// Clean up after a failed crafting step: close temporary windows and resync.
+    async fn abort_craft(&mut self, opened_real_inventory: bool, forward_events: &mut Vec<crate::events::SessionEvent>) {
+        self.inventory.clear_synthetic_container();
+        if opened_real_inventory {
+            let _ = self.close_container().await;
+        }
+        if self.lifecycle.ensure_active().is_ok() {
+            let _ = self.resync_inventory_verified(true, 1500, forward_events).await;
+        }
     }
 
     /// Unified equipment command supporting main hand, offhand, and armor slots.
@@ -1385,8 +2200,7 @@ impl Session {
         target: Option<EquipTarget>,
         hotbar_slot: Option<u8>,
     ) -> Result<Value> {
-        self.lifecycle.ensure_active()?;
-        ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
+        self.gameplay_eye()?;
         let prep = self.inventory.begin_equip_item(
             slot.map(usize::from),
             item,
@@ -1472,8 +2286,7 @@ impl Session {
 
     /// Drop items from an inventory slot (default: selected hotbar slot).
     pub async fn drop_item(&mut self, slot: Option<u8>, count: Option<u8>, randomly: bool) -> Result<Value> {
-        self.lifecycle.ensure_active()?;
-        ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
+        self.gameplay_eye()?;
         let prep = self
             .inventory
             .begin_drop_item(slot.map(usize::from), count, randomly)?;
@@ -1496,6 +2309,7 @@ impl Session {
 
     /// Find nearby dropped item entities and optionally steer toward the nearest target to pick them up.
     pub fn pickup_items(&mut self, radius: Option<f32>, runtime_id: Option<u64>) -> Result<Value> {
+        self.gameplay_eye()?;
         ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
         let radius = radius.unwrap_or(6.0);
         ensure!(radius.is_finite() && (0.5..=16.0).contains(&radius), "radius must be in [0.5, 16]");
@@ -2141,6 +2955,20 @@ impl Session {
         self.scoreboard.snapshot(objective)
     }
 
+    /// Sidebar objective and visible rows in the server's requested sort order.
+    pub fn scoreboard_sidebar(&self) -> Option<Value> {
+        self.scoreboard.sidebar_summary(&self.actors)
+    }
+
+    /// Current boss bars, preserving 64-bit IDs for JavaScript clients.
+    pub fn boss_bars(&self) -> Vec<Value> {
+        self.actors.boss_bars().map(|(id, bar)| json!({
+            "unique_id": id.to_string(),
+            "name": bar.name,
+            "health_percent": bar.health_percent,
+        })).collect()
+    }
+
     /// Send a command using the logged-in player's permissions.
     /// The matching `command_output` event carries the server's result.
     pub async fn execute_command(&mut self, command: &str) -> Result<uuid::Uuid> {
@@ -2430,7 +3258,82 @@ impl Session {
     /// operations remain blocked unless a fully validated success is received
     /// before a timeout; other outcomes require reconciliation or ending the session.
     pub async fn move_inventory_to_empty(&mut self, from: usize, to: usize) -> Result<i32> {
+        self.gameplay_eye()?;
         self.transfer_inventory(from, to, None).await
+    }
+
+    /// Request an atomic swap of two occupied main-inventory slots.
+    pub async fn swap_inventory_slots(&mut self, from: usize, to: usize) -> Result<i32> {
+        self.gameplay_eye()?;
+        let request = self.inventory.begin_swap_slots(from, to)?;
+        self.send_inventory_request(request).await
+    }
+
+    /// List matching entries advertised by the server's creative inventory.
+    pub fn creative_items(&self, category: Option<&str>, query: Option<&str>, limit: usize) -> Value {
+        self.inventory.creative_items_list(category, query, limit)
+    }
+
+    /// Request an advertised creative item for a main-inventory slot.
+    pub async fn take_creative_item(&mut self, id: u32, slot: u8, count: Option<u8>) -> Result<i32> {
+        self.gameplay_eye()?;
+        ensure!(self.is_creative(), "creative mode required");
+        ensure!(count.is_none_or(|n| (1..=64).contains(&n)), "count must be in 1..64");
+        let request = self.inventory.begin_take_creative(id, slot, count)?;
+        self.send_inventory_request(request).await
+    }
+
+    /// Request respawn when dead or in credits.
+    pub async fn respawn(&mut self) -> Result<Value> {
+        self.lifecycle.ensure_active()?;
+        ensure!(self.world_init.initialized, "world is not ready");
+        let player = self.player().context("player is unavailable")?;
+        let packet = Protocol::RespawnPacket(Box::new(bedrock::protocol::v662::packets::RespawnPacket {
+            position: player.position,
+            state: bedrock::protocol::v662::enums::PlayerRespawnState::ReadyToSpawn,
+            player_runtime_id: ActorRuntimeID(player.runtime_id),
+        }));
+        if let Err(error) = self.connection.send(&[packet]).await {
+            self.lifecycle.fail();
+            return Err(error).context("sending respawn request");
+        }
+        Ok(json!({"accepted": true}))
+    }
+
+    /// Submit a JSON response string to an open Bedrock server modal form.
+    pub async fn submit_form(&mut self, form_id: u32, response_json: String) -> Result<Value> {
+        self.lifecycle.ensure_active()?;
+        let packet = Protocol::ModalFormResponsePacket(Box::new(
+            bedrock::protocol::v662::packets::ModalFormResponsePacket {
+                form_id,
+                json_response: Some(response_json),
+                form_cancel_reason: None,
+            },
+        ));
+        if let Err(error) = self.connection.send(&[packet]).await {
+            self.lifecycle.fail();
+            return Err(error).context("sending form response");
+        }
+        Ok(json!({"accepted": true, "form_id": form_id}))
+    }
+
+    /// Close/cancel an open Bedrock server modal form.
+    pub async fn cancel_form(&mut self, form_id: u32) -> Result<Value> {
+        self.lifecycle.ensure_active()?;
+        let packet = Protocol::ModalFormResponsePacket(Box::new(
+            bedrock::protocol::v662::packets::ModalFormResponsePacket {
+                form_id,
+                json_response: None,
+                form_cancel_reason: Some(
+                    bedrock::protocol::v662::enums::ModalFormCancelReason::UserClosed,
+                ),
+            },
+        ));
+        if let Err(error) = self.connection.send(&[packet]).await {
+            self.lifecycle.fail();
+            return Err(error).context("sending form cancel");
+        }
+        Ok(json!({"accepted": true, "form_id": form_id}))
     }
 
     /// Send a transfer of `count` items to an empty or compatible main-inventory slot.
@@ -2463,27 +3366,42 @@ impl Session {
     }
 
     async fn send_slot_transfer(&mut self, from: TransferSlot, to: TransferSlot, count: Option<u8>) -> Result<i32> {
-        self.lifecycle.ensure_active()?;
-        ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
-        let (id, packet) = self.inventory.begin_transfer(from, to, count)
+        self.gameplay_eye()?;
+        let request = self.inventory.begin_transfer(from, to, count)
             .context("inventory move unavailable or invalid")?;
+        self.send_inventory_request(request).await
+    }
+
+    async fn send_inventory_request(&mut self, (id, packet): (i32, Protocol)) -> Result<i32> {
         if let Err(error) = self.connection.send(&[packet]).await {
             self.inventory.move_send_uncertain(id);
             self.lifecycle.fail();
-            return Err(error).context("sending inventory move");
+            return Err(error).context("sending inventory request");
         }
         Ok(id)
     }
 
     /// Queue a main-hand placement against a known server block (full, slab, stair, or replaceable).
     pub fn place_block(&mut self, position: [i32; 3], face: u8, click: [f32; 3], slot: u8) -> Result<()> {
-        let eye = self.interaction_eye()?;
-        ensure!(self.supports_mining(), "placement requires survival/adventure PlayerAuthInput");
+        self.placement = Some(self.prepare_placement(position, face, click, slot)?);
+        Ok(())
+    }
+
+    fn prepare_placement(
+        &self,
+        position: [i32; 3],
+        face: u8,
+        click: [f32; 3],
+        slot: u8,
+    ) -> Result<PendingPlacement> {
+        let eye = self.gameplay_eye()?;
+        ensure!(self.supports_placement(), "placement is not permitted in the current state");
         ensure!(slot == self.inventory.selected, "selected hotbar slot has changed");
-        ensure!(self.placement.as_ref().is_none_or(|pending| pending.queued_at.elapsed() > Duration::from_millis(500)),
+        ensure!(self.placement.as_ref().is_none_or(|pending| pending.queued_at.elapsed() > PLACEMENT_EXPIRY),
             "another placement is pending");
         let block = self.inventory.equipment(slot).context("inventory not received")?;
         ensure!(block.id != 0 && block.block_runtime_id != 0, "selected item is not a block");
+        self.check_adventure_block(position, &block, true)?;
         let [x, y, z] = position;
         let ids = self.blocks.runtime_ids(x, y, z).context("target block is not loaded")?;
         let collision = self.blocks.collision_for_ids(&ids);
@@ -2518,14 +3436,92 @@ impl Session {
         } else {
             placement_transaction_partial(position, face, click, slot, block, target_id, eye)?
         };
-        self.placement = Some(PendingPlacement { transaction, queued_at: Instant::now() });
-        Ok(())
+        Ok(PendingPlacement {
+            transaction,
+            queued_at: Instant::now(),
+            timing: PlacementTiming::Immediate,
+        })
+    }
+
+    /// Queue a jump and place against the top of the block directly below the player.
+    ///
+    /// # Errors
+    ///
+    /// Requires ready ground movement, a selected block, known support and jump clearance.
+    pub fn jump_place_block(&mut self, slot: Option<u8>) -> Result<[i32; 3]> {
+        let [x, y, z] = self.ground_path_start()?;
+        ensure!(
+            self.supports_placement() && self.mounted_on.is_none() && !self.gliding(),
+            "jump placement requires grounded PlayerAuthInput"
+        );
+        let motion = self.motion.context("ground position has not been simulated")?;
+        let floor = y.checked_sub(1).context("support position is out of range")?;
+        ensure!(jump_placement_clear(&self.blocks, [x, y, z], motion.feet),
+            "jump placement requires known full-height support, an empty destination and headroom");
+        let click = [motion.feet.0 - x as f32, 1.0, motion.feet.2 - z as f32];
+        let placement = self.prepare_placement([x, floor, z], 1, click, slot.unwrap_or(self.inventory.selected))?;
+        self.apply(ClientCommand::StopWalking)?;
+        self.jump_pending = 0;
+        self.sprinting = false;
+        self.sneaking = false;
+        self.placement = Some(PendingPlacement { timing: PlacementTiming::BeforeJump, ..placement });
+        Ok([x, y, z])
+    }
+
+    fn cancel_jump_placement(&mut self) {
+        if self.placement.as_ref().is_some_and(|placement| placement.timing != PlacementTiming::Immediate) {
+            self.placement = None;
+        }
+    }
+
+    fn placement_still_valid(&self, placement: &PendingPlacement, eye: (f32, f32, f32)) -> bool {
+        let item = &placement.transaction.item_use;
+        let pos = &item.block_position;
+        let (cx, cy, cz) = item.click_position;
+        placement.queued_at.elapsed() <= PLACEMENT_EXPIRY
+            && distance_squared(eye, (pos.x as f32 + cx, pos.y as f32 + cy, pos.z as f32 + cz)) <= 36.0
+            && i32::from(self.inventory.selected) == item.hotbar_slot
+            && {
+                let current = self.inventory.equipment(self.inventory.selected).unwrap_or_else(empty_stack);
+                let queued = &item.held_item;
+                current.id == queued.id && current.net_id == queued.net_id
+                    && current.stack_size == queued.stack_size && current.aux_value == queued.aux_value
+                    && current.block_runtime_id == queued.block_runtime_id
+                    && current.user_data_buffer == queued.user_data_buffer
+            }
+            && self.blocks.runtime_ids(pos.x, pos.y, pos.z).and_then(|ids| ids.first().copied())
+                == Some(item.block_runtime_id)
+    }
+
+    fn step_jump_placement(&mut self, current: physics::VerticalMotion) -> bool {
+        let Some(placement) = self.placement.as_ref()
+            .filter(|placement| placement.timing != PlacementTiming::Immediate)
+        else { return false };
+        let started = placement.timing == PlacementTiming::Airborne;
+        let pos = &placement.transaction.item_use.block_position;
+        // Support Y is one below the destination Y by construction.
+        let destination = [pos.x, pos.y + 1, pos.z];
+        let valid_phase = if started {
+            !current.on_ground
+        } else {
+            current.on_ground && (current.feet.1 - destination[1] as f32).abs() <= 0.05
+        };
+        if !self.placement_still_valid(placement, self.eye_position_for_motion(current))
+            || !jump_placement_clear(&self.blocks, destination, current.feet)
+            || !valid_phase
+        {
+            self.cancel_jump_placement();
+            return false;
+        }
+        if let Some(placement) = &mut self.placement {
+            placement.timing = PlacementTiming::Airborne;
+        }
+        !started
     }
 
     /// Equip a hotbar slot with its server-provided item descriptor.
     pub async fn select_hotbar(&mut self, slot: u8) -> Result<()> {
-        self.lifecycle.ensure_active()?;
-        ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
+        self.gameplay_eye()?;
         let item = self.inventory.equipment(slot).context("invalid slot or inventory not received")?;
         if self.inventory.selected == slot {
             return Ok(());
@@ -2562,6 +3558,32 @@ impl Session {
         }
     }
 
+    /// Ask the server to select or acquire the targeted block.
+    pub async fn pick_block(&mut self, position: [i32; 3], with_data: bool) -> Result<()> {
+        let eye = self.gameplay_eye()?;
+        ensure!(!with_data || self.is_creative(), "picking block data requires creative mode");
+        let [x, y, z] = position;
+        let boxes = target_boxes_for_cell(&self.blocks, x, y, z).context("no known block to pick")?;
+        ensure!(block_aabb_distance(eye, position, &boxes) <= 6.0, "block is out of pick reach");
+        use bedrock::protocol::v662::packets::BlockPickRequestPacket;
+        let packet = Protocol::BlockPickRequestPacket(Box::new(BlockPickRequestPacket {
+            position: BlockPos { x, y, z },
+            with_data,
+            max_slots: 9,
+        }));
+        if let Err(error) = self.connection.send(&[packet]).await {
+            self.lifecycle.fail();
+            return Err(error).context("sending block pick request");
+        }
+        Ok(())
+    }
+
+    /// Request to use a container, respecting the server's open-container ability.
+    pub async fn open_container_at(&mut self, position: [i32; 3], face: u8) -> Result<()> {
+        ensure!(self.ability_not_denied(ABILITY_OPEN_CONTAINERS), "the server disallows opening containers");
+        self.use_item(None, Some(position), Some(face), Some([0.5; 3])).await
+    }
+
     /// Replace the continuous movement intent. It expires if the UI stops refreshing it.
     pub fn drive(&mut self, x: f32, z: f32, pitch: f32, yaw: f32) -> Result<()> {
         self.drive_with_options(x, z, pitch, yaw, false, false)
@@ -2578,6 +3600,9 @@ impl Session {
         sneak: bool,
     ) -> Result<()> {
         ensure!((-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&z), "invalid move axes");
+        if self.supports_flight() {
+            return self.drive_flight([x, 0.0, z], pitch, yaw);
+        }
         ensure!(
             mode_allows_drive(
                 self.world_init.initialized,
@@ -2588,22 +3613,31 @@ impl Session {
             "movement is not supported for this game mode"
         );
         self.apply(ClientCommand::Look { pitch, yaw })?;
+        let now = Instant::now();
+        let next_sprinting = sprint && !sneak && (x != 0.0 || z != 0.0);
+        if drive_intent_changed(self.drive, (x, z), now)
+            || self.sneaking != sneak
+            || self.sprinting != next_sprinting
+        {
+            // `blocked` describes the previous movement tick; a changed intent
+            // has not been tested against collision yet.
+            self.walk_blocked = false;
+        }
         self.cancel_navigation();
+        self.cancel_jump_placement();
         self.vertical_drive = None;
         self.walk_distance_z = None;
         self.walk_goal_z = None;
-        self.drive = (x != 0.0 || z != 0.0).then(|| ((x, z), Instant::now()));
+        self.drive = (x != 0.0 || z != 0.0).then_some(((x, z), now));
         self.sneaking = sneak;
-        self.sprinting = sprint && !sneak && (x != 0.0 || z != 0.0);
-        if self.drive.is_none() {
-            self.walk_blocked = false;
-        }
+        self.sprinting = next_sprinting;
         Ok(())
     }
 
     /// Request a mode transition; the server remains responsible for validating the action.
     pub async fn set_locomotion(&mut self, mode: Locomotion, enabled: bool) -> Result<()> {
         self.interaction_eye()?;
+        ensure!(!self.is_spectator(), "spectator flight cannot be toggled");
         ensure!(self.movement_protocol == MovementProtocol::PlayerAuthInput
             && self.teleport_ack.is_none() && self.mounted_on.is_none(), "locomotion control is unavailable");
         let player = self.player().context("player is unavailable")?;
@@ -2626,7 +3660,15 @@ impl Session {
             (Locomotion::Glide, false) => PlayerAuthInputData::StopGliding,
         };
         self.apply(ClientCommand::StopWalking)?;
-        let mut input = standing_input(self.look.unwrap_or(player.rotation), motion, motion, self.client_tick, false, false);
+        let mut input = standing_input_with_eye_height(
+            self.look.unwrap_or(player.rotation),
+            motion,
+            motion,
+            self.client_tick,
+            false,
+            false,
+            self.eye_height(),
+        );
         input.input_data.push(flag);
         self.send_locomotion_input(input).await
     }
@@ -2645,6 +3687,23 @@ impl Session {
         self.drive_vertical(VerticalMedium::Flight, axes, pitch, yaw)
     }
 
+    /// Whether flight input is available for the current mode and server abilities.
+    pub fn supports_flight(&self) -> bool {
+        self.world_init.initialized && !self.is_respawning() && self.mounted_on.is_none()
+            && (self.is_spectator() || (self.standing_mode && self.flying() == Some(true)))
+    }
+
+    /// Adventure-mode block allowlists on the selected stack, as advertised by the server.
+    pub fn adventure_block_permissions(&self) -> Option<Value> {
+        if !self.is_adventure() {
+            return None;
+        }
+        let (place_on, destroy) = self.inventory.equipment(self.inventory.selected)
+            .and_then(|item| subchunk::item_block_permissions(&item.user_data_buffer).ok())
+            .unwrap_or_default();
+        Some(json!({"place_on": place_on, "destroy": destroy}))
+    }
+
     /// Move in server-provided water blocks using a short-lived input intent.
     pub fn drive_swim(&mut self, axes: [f32; 3], pitch: f32, yaw: f32) -> Result<()> {
         self.drive_vertical(VerticalMedium::Swim, axes, pitch, yaw)
@@ -2656,12 +3715,15 @@ impl Session {
     }
 
     fn medium_available(&self, medium: VerticalMedium, (x, y, z): (f32, f32, f32)) -> bool {
-        if self.movement_protocol != MovementProtocol::PlayerAuthInput || self.mounted_on.is_some() {
+        if medium == VerticalMedium::Flight {
+            return self.supports_flight();
+        }
+        if self.movement_protocol != MovementProtocol::PlayerAuthInput || self.mounted_on.is_some() || self.is_spectator() {
             return false;
         }
         let (x, y, z) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         match medium {
-            VerticalMedium::Flight => self.world_init.unanimous_ability(1 << 9) == Some(true),
+            VerticalMedium::Flight => self.supports_flight(),
             VerticalMedium::Swim => self.blocks.water_only(x, y, z),
             VerticalMedium::Climb => self.blocks.block(x, y, z) == physics::BlockCollision::Passable,
         }
@@ -2686,7 +3748,7 @@ impl Session {
         next.on_ground = false;
         next.velocity_xz = (0.0, 0.0);
         next.velocity_y = 0.0;
-        let [x, y, z] = if now.saturating_duration_since(drive.received) <= Duration::from_millis(400) {
+        let [x, y, z] = if now.saturating_duration_since(drive.received) <= DRIVE_INTENT_TIMEOUT {
             drive.axes
         } else {
             [0.0; 3]
@@ -2699,16 +3761,51 @@ impl Session {
         };
         let step = speed / norm;
         let proposed = (before.feet.0 + x * step, before.feet.1 + y * step, before.feet.2 + z * step);
-        let moving = if drive.medium == VerticalMedium::Swim {
+        let clear = if drive.medium == VerticalMedium::Flight
+            && (self.is_spectator() || self.world_init.unanimous_ability(ABILITY_NO_CLIP) == Some(true))
+        {
+            true
+        } else if drive.medium == VerticalMedium::Swim {
             body_clear_with_height(proposed, &SwimCollision(&self.blocks), physics::STANDING_HEIGHT).is_some()
         } else {
             body_clear_with_height(proposed, &self.blocks, physics::STANDING_HEIGHT).is_some()
         };
-        if moving {
+        let moving = clear && (x != 0.0 || y != 0.0 || z != 0.0);
+        if clear {
             next.feet = proposed;
         }
-        let mut input = standing_input(self.look.unwrap_or(player.rotation), before, next, self.client_tick, moving, false);
-        drive_input(&mut input, x, z, !moving && (x != 0.0 || z != 0.0));
+        self.walk_blocked = !clear && (x != 0.0 || y != 0.0 || z != 0.0);
+        let rotation = self.look.unwrap_or(player.rotation);
+        if self.movement_protocol == MovementProtocol::MovePlayer {
+            let packet = Protocol::MovePlayerPacket(Box::new(MovePlayerPacket {
+                player_runtime_id: ActorRuntimeID(player.runtime_id),
+                position: next.eye_position(),
+                rotation,
+                y_head_rotation: rotation.1,
+                position_mode: PlayerPositionMode::Normal,
+                on_ground: false,
+                riding_runtime_id: ActorRuntimeID(0),
+                teleport_data: None,
+                tick: self.client_tick,
+            }));
+            if let Err(error) = self.connection.send(&[packet]).await {
+                self.lifecycle.fail();
+                return Err(error).context("sending flight movement");
+            }
+            self.client_tick = self.client_tick.saturating_add(1);
+            self.motion = Some(next);
+            return Ok(true);
+        }
+        let mut input = standing_input_with_eye_height(
+            rotation,
+            before,
+            next,
+            self.client_tick,
+            moving,
+            false,
+            self.eye_height(),
+        );
+        drive_input(&mut input, x, z, self.walk_blocked && (x != 0.0 || z != 0.0));
         if y > 0.0 {
             input.input_data.extend([PlayerAuthInputData::Ascend, PlayerAuthInputData::WantUp]);
             if drive.medium == VerticalMedium::Climb {
@@ -2720,12 +3817,16 @@ impl Session {
                 input.input_data.push(PlayerAuthInputData::DescendBlock);
             }
         }
+        let placement = self.placement.take()
+            .filter(|pending| pending.timing == PlacementTiming::Immediate
+                && self.placement_still_valid(pending, self.eye_position_for_motion(before)));
+        self.attach_gameplay_actions(&mut input, before, placement);
         self.send_locomotion_input(input).await?;
         self.motion = Some(next);
         Ok(true)
     }
 
-    fn ground_path(&self, target: [i32; 3]) -> Result<Option<Vec<[i32; 3]>>> {
+    fn ground_path_start(&self) -> Result<[i32; 3]> {
         self.interaction_eye()?;
         let motion = self.motion.context("ground position has not been simulated")?;
         ensure!(self.standing_mode && !self.world_init.possibly_flying() && motion.on_ground,
@@ -2733,24 +3834,60 @@ impl Session {
         let (x, y, z) = motion.feet;
         let start = [x.floor() as i32, y.round() as i32, z.floor() as i32];
         ensure!((y - y.round()).abs() <= 0.05, "ground pathfinding requires full-height support blocks");
-        Ok(crate::navigation::flat_path(start, target, |cell| crate::navigation::walkable(&self.blocks, cell)))
+        Ok(start)
     }
 
-    /// Plan a route on known, level ground without changing movement.
+    /// Plan a ground route without moving; elevation changes use the 3D planner.
     pub fn plan_path(&self, target: [i32; 3]) -> Result<Value> {
-        let path = self.ground_path(target)?;
+        let start = self.ground_path_start()?;
+        let path = if start[1] == target[1] {
+            crate::navigation::flat_path(start, target, |cell| crate::navigation::walkable(&self.blocks, cell))
+        } else {
+            crate::navigation::path_3d(start, target, &self.blocks)
+        };
+        Ok(json!({"found": path.is_some(), "target": target, "path": path}))
+    }
+
+    /// Plan a 3D route over known full-height terrain without moving.
+    ///
+    /// # Errors
+    ///
+    /// Requires a ready player standing on the ground.
+    pub fn plan_path_3d(&self, target: [i32; 3]) -> Result<Value> {
+        let start = self.ground_path_start()?;
+        let path = crate::navigation::ground_path_3d(start, target, &self.blocks);
         Ok(json!({"found": path.is_some(), "target": target, "path": path}))
     }
 
     /// Begin following a route on the normal movement tick.
     pub fn navigate(&mut self, target: [i32; 3]) -> Result<Value> {
-        let path = self.ground_path(target)?.context("no route on retained level ground")?;
+        let start = self.ground_path_start()?;
+        let path = crate::navigation::flat_path(start, target, |cell| crate::navigation::walkable(&self.blocks, cell))
+            .context("no route on retained level ground")?;
+        self.follow_ground_path(path, false)
+    }
+
+    /// Begin following a 3D route on the normal movement tick.
+    ///
+    /// # Errors
+    ///
+    /// Requires a standing player and a route through retained terrain.
+    pub fn navigate_3d(&mut self, target: [i32; 3]) -> Result<Value> {
+        let start = self.ground_path_start()?;
+        ensure!(self.mounted_on.is_none() && !self.gliding(), "ground navigation is unavailable");
+        let path = crate::navigation::ground_path_3d(start, target, &self.blocks)
+            .context("no 3D route through retained ground")?;
+        self.follow_ground_path(path, true)
+    }
+
+    fn follow_ground_path(&mut self, path: Vec<[i32; 3]>, spatial: bool) -> Result<Value> {
         self.apply(ClientCommand::StopWalking)?;
         self.jump_pending = 0;
         self.sprinting = false;
         self.sneaking = false;
         self.navigation = Some(Navigation {
             path,
+            spatial,
             next: 0,
             status: "moving",
             progress_at: Instant::now(),
@@ -2777,24 +3914,38 @@ impl Session {
         }
     }
 
-    fn step_navigation(&mut self, motion: physics::VerticalMotion, now: Instant) -> bool {
-        let Some(route) = self.navigation.as_mut().filter(|route| route.status == "moving") else {
-            return false;
-        };
+    fn step_navigation(
+        route: &mut Navigation,
+        blocks: &subchunk::BlockWorld,
+        motion: physics::VerticalMotion,
+        now: Instant,
+    ) -> (Option<(f32, f32)>, bool) {
         let (x, y, z) = motion.feet;
-        self.drive = None;
-        while let Some(&[cx, cy, cz]) = route.path.get(route.next) {
-            if (y - cy as f32).abs() > 0.2
-                || !crate::navigation::walkable(&self.blocks, [cx, cy, cz])
-                || !crate::navigation::walkable(&self.blocks, [x.floor() as i32, cy, z.floor() as i32])
-            {
+        while let Some(&target @ [cx, cy, cz]) = route.path.get(route.next) {
+            let previous = route.next.checked_sub(1).map_or(target, |i| route.path[i]);
+            let at_target_height = (y - cy as f32).abs() <= 0.2;
+            let valid_approach = if route.spatial {
+                let lower = previous[1].min(cy) as f32 - 0.2;
+                let upper = previous[1].max(cy) as f32 + 1.4;
+                let player_x = x.floor() as i32;
+                let player_z = z.floor() as i32;
+                (lower..=upper).contains(&y)
+                    && (previous[0].min(cx)..=previous[0].max(cx)).contains(&player_x)
+                    && (previous[2].min(cz)..=previous[2].max(cz)).contains(&player_z)
+                    && crate::navigation::walkable(blocks, previous)
+                    && crate::navigation::edge_clear_3d(blocks, previous, target)
+            } else {
+                at_target_height
+                    && crate::navigation::walkable(blocks, [x.floor() as i32, cy, z.floor() as i32])
+            };
+            if !valid_approach || !crate::navigation::walkable(blocks, target) {
                 route.status = "blocked";
-                return true;
+                return (None, false);
             }
             let dx = cx as f32 + 0.5 - x;
             let dz = cz as f32 + 0.5 - z;
             let distance = dx.hypot(dz);
-            if distance <= 0.04 {
+            if distance <= 0.04 && at_target_height && (!route.spatial || motion.on_ground) {
                 route.next += 1;
                 route.progress_at = now;
                 route.best_distance = f32::INFINITY;
@@ -2805,14 +3956,16 @@ impl Session {
                 route.progress_at = now;
             } else if now.saturating_duration_since(route.progress_at) >= Duration::from_secs(2) {
                 route.status = "blocked";
-                return true;
+                return (None, false);
             }
             let step = distance.max(DRIVE_STEP);
-            self.drive = Some(((dx / step, dz / step), now));
-            return true;
+            let axes = (distance > 0.04).then_some((dx / step, dz / step));
+            let jump = route.spatial && cy > previous[1] && motion.on_ground
+                && (y - previous[1] as f32).abs() <= 0.2;
+            return (axes, jump);
         }
         route.status = "arrived";
-        true
+        (None, false)
     }
 
     /// Send one standing, server-authoritative movement input at 20 Hz.
@@ -2827,6 +3980,7 @@ impl Session {
             return Ok(false);
         }
         let now = Instant::now();
+        self.actors.expire_visuals(now);
         self.inventory.expire_pending_move(now);
         if self.world_init.initialized && self.inventory.take_resync_attempt(now) {
             self.request_inventory_resync().await?;
@@ -2852,6 +4006,7 @@ impl Session {
         }
         self.tick_repeat_interaction(now).await?;
         if self.mounted_on.is_some() {
+            self.cancel_jump_placement();
             return self.tick_vehicle(now).await;
         }
         let Some(player) = self.world_init.player else {
@@ -2862,9 +4017,10 @@ impl Session {
             .unwrap_or_else(|| physics::VerticalMotion::from_eye_position(player.position));
         if let Some(dim) = self.world_init.dimension {
             let (x, y, z) = terrain_eye_position(
-                self.vertical_drive.is_some() || self.standing_mode && !self.world_init.possibly_flying(),
+                self.vertical_drive.is_some() || self.supports_flight() || self.standing_mode && !self.world_init.possibly_flying(),
                 current,
                 player.position,
+                self.sneaking,
             );
             let center = (
                 (x / 16.).floor() as i32,
@@ -2887,21 +4043,39 @@ impl Session {
         if let Some(drive) = self.vertical_drive && self.medium_available(drive.medium, current.feet)
         {
             self.cancel_navigation();
+            self.cancel_jump_placement();
             return self.tick_vertical_drive(drive, player, current, now).await;
         }
         self.vertical_drive = None;
+
         if self.gliding() {
             self.cancel_navigation();
+            self.cancel_jump_placement();
             return self.tick_glide(player, current).await;
         }
-        if !self.standing_mode || self.world_init.possibly_flying() {
+        if !self.supports_flight() && (!self.standing_mode || self.world_init.possibly_flying()) {
             self.cancel_navigation();
+            self.cancel_jump_placement();
             return Ok(false);
         }
-        let navigating = self.step_navigation(current, now);
+        let mut navigation_jump = false;
+        let navigating = if let Some(route) = self.navigation.as_mut().filter(|route| route.status == "moving") {
+            let (axes, jump) = Self::step_navigation(route, &self.blocks, current, now);
+            self.drive = axes.map(|axes| (axes, now));
+            navigation_jump = jump;
+            true
+        } else {
+            false
+        };
+        let placement_jump = self.step_jump_placement(current);
         if let (Some(id), Some(aim)) = (self.tracked_entity, self.tracking_aim) {
             // Tracking may briefly lose the actor as it leaves the server's visibility range.
             let _ = self.look_at_actor(id, aim.lead_ticks, aim.speed, aim.gravity);
+        } else if self.drive.is_none()
+            && self.mining_auto_aim
+            && let Some((pos, face)) = self.mining_target
+        {
+            self.face_block(pos, face);
         }
         let coord = if self.walk_x {
             current.feet.0
@@ -2909,7 +4083,7 @@ impl Session {
             current.feet.2
         };
         let rotation = self.look.unwrap_or(player.rotation);
-        if self.drive.is_some_and(|(_, received)| received.elapsed() > Duration::from_millis(400)) {
+        if self.drive.is_some_and(|(_, received)| received.elapsed() > DRIVE_INTENT_TIMEOUT) {
             self.drive = None;
             self.sprinting = false;
             self.sneaking = false;
@@ -2924,7 +4098,7 @@ impl Session {
         // A single jump happens this tick: either an explicit request or
         // auto-jump when walking into a solid block while standing on the
         // ground. The server is authoritative for the jump itself.
-        let requested_jump = self.jump_pending > 0;
+        let requested_jump = self.jump_pending > 0 || navigation_jump || placement_jump;
         self.jump_pending = self.jump_pending.saturating_sub(1);
         let mut jump_now = requested_jump && current.on_ground;
         let move_yaw = self.drive.map_or(rotation.1, |((x, z), _)| (-x).atan2(z).to_degrees());
@@ -2996,7 +4170,42 @@ impl Session {
             && (self.drive.is_some() || self.walk_goal_z.is_some_and(|goal| (goal - coord).abs() > 0.0001));
         let packet = match self.movement_protocol {
             MovementProtocol::PlayerAuthInput => {
-                let mut input = standing_input(rotation, before, next, self.client_tick, moving, jump_now);
+                let eye_height = if sneaking {
+                    physics::SNEAKING_EYE_HEIGHT
+                } else {
+                    physics::STANDING_EYE_HEIGHT
+                };
+                let eye = before.eye_position_with_offset(eye_height);
+                let placement_ready = self.placement.as_ref().is_some_and(|placement| {
+                    placement.timing == PlacementTiming::Immediate
+                        || jump_placement_ready(placement.transaction.item_use.block_position.y, before, next)
+                });
+                let placement = if placement_ready {
+                    self.placement.take().filter(|placement| self.placement_still_valid(placement, eye))
+                } else {
+                    None
+                };
+                let rotation = placement.as_ref()
+                    .filter(|placement| placement.timing == PlacementTiming::Airborne)
+                    .map_or(rotation, |placement| {
+                        let item = &placement.transaction.item_use;
+                        let pos = &item.block_position;
+                        let (x, y, z) = item.click_position;
+                        let (pitch, yaw) = compute_look_angles(
+                            next.eye_position_with_offset(eye_height),
+                            (pos.x as f32 + x, pos.y as f32 + y, pos.z as f32 + z),
+                        );
+                        (pitch, yaw.rem_euclid(360.0))
+                    });
+                let mut input = standing_input_with_eye_height(
+                    rotation,
+                    before,
+                    next,
+                    self.client_tick,
+                    moving,
+                    jump_now,
+                    eye_height,
+                );
                 if let Some(((x, z), _)) = self.drive {
                     drive_input(&mut input, x, z, self.walk_blocked);
                 }
@@ -3007,59 +4216,17 @@ impl Session {
                     sneaking,
                     self.prev_sneaking,
                 );
-                let actions = if let Some(target) = self.mining_target
-                    && self.block_actions.is_empty()
-                {
-                    let action = if self.client_tick >= self.mining_expires_at {
-                        self.mining_target = None;
-                        PlayerActionType::AbortDestroyBlock
-                    } else {
-                        PlayerActionType::ContinueDestroyBlock
-                    };
-                    vec![block_action(action, target)]
-                } else {
-                    std::mem::take(&mut self.block_actions)
-                };
-                if self.using_item.is_some_and(|(used_slot, started)| {
-                    used_slot == self.inventory.selected && started.elapsed() < Duration::from_secs(5)
-                }) {
-                    input.input_data.push(PlayerAuthInputData::StartUsingItem);
-                } else {
-                    self.using_item = None;
-                }
-                if !actions.is_empty() {
-                    input.input_data.push(PlayerAuthInputData::PerformBlockActions);
-                    input.player_block_actions = Some(actions);
-                }
-                if let Some(PendingPlacement { mut transaction, queued_at }) = self.placement.take() {
-                    let item = &transaction.item_use;
-                    let pos = &item.block_position;
-                    let eye = before.eye_position();
-                    let (cx, cy, cz) = item.click_position;
-                    if queued_at.elapsed() <= Duration::from_millis(500)
-                        && distance_squared(eye, (pos.x as f32 + cx, pos.y as f32 + cy, pos.z as f32 + cz)) <= 36.0
-                        && i32::from(self.inventory.selected) == item.hotbar_slot
-                        && self.inventory.equipment(self.inventory.selected).is_some_and(|current| {
-                            let queued = &item.held_item;
-                            current.id == queued.id && current.net_id == queued.net_id
-                                && current.stack_size == queued.stack_size && current.aux_value == queued.aux_value
-                                && current.block_runtime_id == queued.block_runtime_id
-                                && current.user_data_buffer == queued.user_data_buffer
-                        })
-                        && self.blocks.runtime_ids(pos.x, pos.y, pos.z).and_then(|ids| ids.first().copied())
-                            == Some(item.block_runtime_id)
-                    {
-                        transaction.item_use.player_position = eye;
-                        input.input_data.push(PlayerAuthInputData::PerformItemInteraction);
-                        input.item_use_transaction = Some(transaction);
-                    }
-                }
+                self.attach_gameplay_actions(&mut input, before, placement);
                 Protocol::PlayerAuthInputPacket(Box::new(input))
             }
             MovementProtocol::MovePlayer => {
                 Protocol::MovePlayerPacket(Box::new(MovePlayerPacket {
                     player_runtime_id: ActorRuntimeID(player.runtime_id),
-                    position: next.eye_position(),
+                    position: next.eye_position_with_offset(if sneaking {
+                        physics::SNEAKING_EYE_HEIGHT
+                    } else {
+                        physics::STANDING_EYE_HEIGHT
+                    }),
                     rotation,
                     y_head_rotation: rotation.1,
                     position_mode: PlayerPositionMode::Normal,
@@ -3087,6 +4254,86 @@ impl Session {
             self.jump_pending = 0;
         }
         Ok(true)
+    }
+
+    fn attach_gameplay_actions(
+        &mut self,
+        input: &mut PlayerAuthInputPacket<Protocol>,
+        before: physics::VerticalMotion,
+        pending: Option<PendingPlacement>,
+    ) {
+        if self.is_spectator() {
+            return;
+        }
+        let eye = self.eye_position_for_motion(before);
+        let mut actions = std::mem::take(&mut self.block_actions);
+        if let Some(target) = self.mining_target && actions.is_empty() {
+            let lost_sight = self.mining_enforce_reach && mining_target_lost(&self.blocks, eye, target);
+            let can_continue = self.supports_mining() && (!self.is_adventure()
+                || self.inventory.equipment(self.inventory.selected)
+                    .is_some_and(|item| self.check_adventure_block(target.0, &item, false).is_ok()));
+            let action = if self.client_tick >= self.mining_expires_at || lost_sight || !can_continue {
+                self.mining_target = None;
+                PlayerActionType::AbortDestroyBlock
+            } else {
+                PlayerActionType::ContinueDestroyBlock
+            };
+            actions.push(block_action(action, target));
+        }
+        if self.using_item.is_some_and(|(slot, started)| {
+            slot == self.inventory.selected && started.elapsed() < Duration::from_secs(5)
+        }) {
+            input.input_data.push(PlayerAuthInputData::StartUsingItem);
+        } else {
+            self.using_item = None;
+        }
+        if let Some(PendingPlacement { mut transaction, .. }) = pending {
+            let item = &mut transaction.item_use;
+            let pos = [item.block_position.x, item.block_position.y, item.block_position.z];
+            // Creative has no hold-to-mine phase. Send the start and destruction together.
+            let permitted = if item.action_type == 2 {
+                if self.is_creative() && self.supports_mining() {
+                    actions.push(block_action(PlayerActionType::StartDestroyBlock, (pos, item.block_face)));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                self.supports_placement() && self.check_adventure_block(pos, &item.held_item, true).is_ok()
+            };
+            if permitted {
+                item.player_position = eye;
+                input.input_data.push(PlayerAuthInputData::PerformItemInteraction);
+                input.item_use_transaction = Some(transaction);
+            }
+        }
+        if !actions.is_empty() {
+            input.input_data.push(PlayerAuthInputData::PerformBlockActions);
+            input.player_block_actions = Some(actions);
+        }
+    }
+
+    fn clear_mode_actions(&mut self) {
+        self.cancel_navigation();
+        self.placement = None;
+        self.drive = None;
+        self.vertical_drive = None;
+        self.vehicle_drive = None;
+        self.repeat_interaction = None;
+        self.walk_goal_z = None;
+        self.walk_distance_z = None;
+        self.walk_blocked = false;
+        self.jump_pending = 0;
+        self.mining_target = None;
+        self.block_actions.clear();
+        self.using_item = None;
+        self.sprinting = false;
+        self.sneaking = false;
+        if let Some(motion) = &mut self.motion {
+            motion.velocity_xz = (0.0, 0.0);
+            motion.velocity_y = 0.0;
+            motion.on_ground = false;
+        }
     }
 
     /// Receive one packet and its owned frontend notifications.
@@ -3148,16 +4395,16 @@ impl Session {
         }
         // The CLI's 20 Hz timer may cancel recv(). Keep the packet queued
         // until every required async response has completed successfully.
-        let packet = self.pending.front().expect("non-empty pending packets");
+        let packet = self.pending.front().expect("non-empty pending packets").clone();
         // Disconnect must bypass world-init responses, even if a previous
         // packet left enough state to generate an initialization ACK.
-        if let Protocol::DisconnectPacket(disconnect) = packet {
+        if let Protocol::DisconnectPacket(disconnect) = &packet {
             self.lifecycle
                 .disconnected(crate::lifecycle::disconnect_info_from_packet(disconnect));
             return Ok((self.pending.pop_front().expect("disconnect stays queued"), Vec::new()));
         }
         let mut pack_phase = self.pack_phase;
-        if let Some(response) = pack_response(&mut pack_phase, packet)? {
+        if let Some(response) = pack_response(&mut pack_phase, &packet)? {
             self.connection
                 .send(&[response])
                 .await
@@ -3165,7 +4412,7 @@ impl Session {
         }
         self.pack_phase = pack_phase;
         let mut world_init = self.world_init.clone();
-        if let Some(responses) = world_init.response_batch(packet) {
+        if let Some(responses) = world_init.response_batch(&packet) {
             self.connection
                 .send(&responses)
                 .await
@@ -3189,24 +4436,15 @@ impl Session {
             self.teleport_ack = None;
             self.last_correction_tick = None;
         }
+        let was_flying = self.world_init.possibly_flying();
         self.world_init = world_init;
-        if matches!(packet, Protocol::UpdateAbilitiesPacket(_))
-            && self.world_init.possibly_flying()
-        {
-            self.placement = None;
-            self.motion = None;
-            self.drive = None;
-            self.walk_goal_z = None;
-            self.walk_distance_z = None;
-            self.walk_blocked = false;
-            self.jump_pending = 0;
-            self.mining_target = None;
-            self.block_actions.clear();
+        if matches!(packet, Protocol::UpdateAbilitiesPacket(_)) && was_flying != self.world_init.possibly_flying() {
+            self.clear_mode_actions();
         }
         let previous_inventory_response = self.inventory.last_response();
-        self.inventory.observe(packet, self.world_init.player.map(|player| player.runtime_id));
-        self.scoreboard.observe(packet);
-        let mut events = if notify { self.actor_events(packet) } else { Vec::new() };
+        self.inventory.observe(&packet, self.world_init.player.map(|player| player.runtime_id));
+        self.scoreboard.observe(&packet);
+        let mut events = if notify { self.actor_events(&packet) } else { Vec::new() };
         if notify && let Some((request_id, success)) = self.inventory.last_response()
             && Some((request_id, success)) != previous_inventory_response
         {
@@ -3216,8 +4454,8 @@ impl Session {
                 synchronized: self.inventory.content_is_verified(),
             });
         }
-        self.actors.observe(packet, self.world_init.player.map(|player| player.runtime_id));
-        self.blocks.observe_block_update(packet);
+        self.actors.observe(&packet, self.world_init.player.map(|player| player.runtime_id));
+        self.blocks.observe_block_update(&packet);
         match packet {
             Protocol::SetActorMotionPacket(packet) => {
                 if let Some(player) = self.world_init.player
@@ -3251,6 +4489,12 @@ impl Session {
                 self.tracked_entity = None;
                 self.tracking_aim = None;
                 self.dragon_egg_seen = false;
+                if start.block_properties.is_empty() {
+                    crate::registry::clear_server_block_states();
+                } else {
+                    let custom = crate::packs::parse_server_block_properties(&start.block_properties);
+                    crate::registry::set_server_block_states(custom);
+                }
                 self.blocks.start_game(start.block_network_ids_are_hashes);
                 self.motion = None;
                 self.client_tick = 0;
@@ -3345,17 +4589,18 @@ impl Session {
                     self.actors.clear_effects_for(player.runtime_id);
                 }
             }
-            Protocol::SetPlayerGameTypePacket(_) | Protocol::SetDefaultGameTypePacket(_) => {
-                self.placement = None;
-                self.standing_mode = self.game_modes.observe(packet).unwrap_or(false);
-                self.motion = None;
-                self.drive = None;
-                self.walk_goal_z = None;
-                self.walk_distance_z = None;
-                self.walk_blocked = false;
-                self.jump_pending = 0;
-                self.mining_target = None;
-                self.block_actions.clear();
+            Protocol::SetPlayerGameTypePacket(_) | Protocol::SetDefaultGameTypePacket(_) | Protocol::UpdatePlayerGameTypePacket(_) => {
+                let previous = self.game_mode_name();
+                if let Some(standing) = self.game_modes.observe(&packet, self.world_init.player_unique_id) {
+                    self.standing_mode = standing;
+                    if previous != self.game_mode_name() {
+                        self.clear_mode_actions();
+                        if self.is_spectator() {
+                            self.mounted_on = None;
+                            self.controlling_mount = false;
+                        }
+                    }
+                }
             }
             Protocol::MovePlayerPacket(movement)
                 if self
@@ -3398,8 +4643,8 @@ impl Session {
                 self.motion = Some(motion);
                 self.client_tick = self.client_tick.max(correction.tick);
             }
-            Protocol::BiomeDefinitionListPacket(packet) => self.blocks.observe_biome_definitions(packet),
-            Protocol::DimensionDataPacket(packet) => self.blocks.observe_dimensions(packet),
+            Protocol::BiomeDefinitionListPacket(packet) => self.blocks.observe_biome_definitions(&packet),
+            Protocol::DimensionDataPacket(packet) => self.blocks.observe_dimensions(&packet),
             Protocol::LevelChunkPacket(packet) if self.world_init.dimension == Some(packet.dimension_id) => {
                 if self.world_init.player.is_some_and(|player| {
                     subchunk::is_chunk_in_4x4(
@@ -3407,7 +4652,7 @@ impl Session {
                         player.position.0, player.position.2,
                     )
                 }) {
-                    self.blocks.observe_chunk_biomes(packet);
+                    self.blocks.observe_chunk_biomes(&packet);
                 }
             }
             Protocol::SubChunkPacket(response) if !response.cache_enabled
@@ -3497,6 +4742,11 @@ impl Session {
                 unique_id: packet.target_actor_id.0,
                 kind: packet.actor_type.clone(),
             },
+            Protocol::AddPaintingPacket(packet) => SessionEvent::EntitySpawned {
+                runtime_id: packet.target_runtime_id.0,
+                unique_id: packet.target_actor_id.0,
+                kind: "minecraft:painting".to_owned(),
+            },
             Protocol::AddItemActorPacket(packet) => SessionEvent::ItemSpawned {
                 runtime_id: packet.target_runtime_id.0,
                 unique_id: packet.target_actor_id.0,
@@ -3524,9 +4774,37 @@ impl Session {
             Protocol::ActorEventPacket(packet) if matches!(packet.event_id, ActorEvent::Death) => {
                 SessionEvent::EntityDied { runtime_id: packet.target_runtime_id.0 }
             }
+            Protocol::ActorEventPacket(packet)
+                if matches!(packet.event_id, ActorEvent::Hurt | ActorEvent::HurtWithoutReceivingDamage) =>
+            {
+                SessionEvent::EntityHurt { runtime_id: packet.target_runtime_id.0 }
+            }
+            Protocol::AnimatePacket(packet) if matches!(packet.action, AnimatePacketAction::Swing) => {
+                SessionEvent::EntityAnimated {
+                    runtime_id: packet.target_runtime_id.0,
+                    action: if packet.hand == 1 { "swing_offhand" } else { "swing" }.to_owned(),
+                }
+            }
             _ => return Vec::new(),
         };
         vec![event]
+    }
+
+    /// Send a best-effort client disconnect notice when active, yield briefly so
+    /// the transport can flush it, and close the underlying connection.
+    pub async fn disconnect_and_close(&mut self) {
+        use bedrock::protocol::v712::packets::DisconnectPacket;
+        use bedrock::protocol::v2225::enums::ConnectionFailReason;
+        if self.status() == SessionStatus::Active {
+            let packet = Protocol::DisconnectPacket(Box::new(DisconnectPacket {
+                reason: ConnectionFailReason::Disconnected,
+                message: None,
+            }));
+            if self.connection.send(&[packet]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        self.close().await;
     }
 
     /// Mark the session locally closed before awaiting transport shutdown.
@@ -3565,19 +4843,15 @@ fn has_ground_support(position: (f32, f32, f32), world: &impl physics::Collision
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return false;
     }
-    let min_x = (x - physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let max_x = (x + physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let min_z = (z - physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let max_z = (z + physics::PLAYER_HALF_WIDTH).floor() as i32;
+    let (min_x, max_x) = physics::footprint_bounds(x);
+    let (min_z, max_z) = physics::footprint_bounds(z);
     let min_y = (y - 0.6).floor() as i32;
     let max_y = y.floor() as i32;
     for by in min_y..=max_y {
         for bx in min_x..=max_x {
             for bz in min_z..=max_z {
-                let block = world.block(bx, by, bz);
                 let mut found = false;
-                if block
-                    .intervals(x - bx as f32, z - bz as f32, |_, hi| {
+                if physics::cell_intervals(world, [bx, by, bz], x - bx as f32, z - bz as f32, |_, hi| {
                         let top = by as f32 + hi;
                         if top >= y - 0.6 - 0.001 && top <= y + 0.05 {
                             found = true;
@@ -3644,34 +4918,405 @@ fn choose_standing_step_with_sneak(
     };
     let x_changed = proposed.feet.0 != current.feet.0;
     let z_changed = proposed.feet.2 != current.feet.2;
+    let dx = proposed.feet.0 - current.feet.0;
+    let dz = proposed.feet.2 - current.feet.2;
     if (x_changed || z_changed)
         && allow_candidate(&proposed)
-        && let Some(next) = walk_step_with_height(current, proposed, world, height)
+        && let Some(next) = standing_step_with_height(proposed, world, height)
     {
         return Some((next, true));
     }
+    // Grounded step-up (slabs/stairs <= 0.6) at the full proposed destination.
+    if (x_changed || z_changed)
+        && current.on_ground
+        && current.velocity_y <= 0.0
+        && let Some(next) = try_grounded_step_up(current, proposed, world, height)
+        && allow_candidate(&next)
+    {
+        return Some((next, true));
+    }
+    // Official Bedrock-style axis-separated horizontal slide with Y-first when jumping/rising.
+    // Moving diagonally against a wall clips the blocked axis cleanly to the wall face and
+    // preserves full motion along the free axis, and jumping over a ledge lifts Y before
+    // sweeping X/Z so the player never snags on the ledge corner.
     if x_changed || z_changed {
-        let mut along_x = current;
-        along_x.feet.0 = proposed.feet.0;
-        let mut along_z = current;
-        along_z.feet.2 = proposed.feet.2;
-        let candidates = if (proposed.feet.0 - x).abs() >= (proposed.feet.2 - z).abs() {
-            [along_x, along_z]
-        } else {
-            [along_z, along_x]
-        };
-        for candidate in candidates {
-            if candidate.feet != current.feet
-                && allow_candidate(&candidate)
-                && let Some(next) = walk_step_with_height(current, candidate, world, height)
-            {
-                return Some((next, true));
-            }
+        if let Some(next) = resolve_axis_separated_walk(
+            current,
+            dx,
+            dz,
+            world,
+            height,
+            sneaking,
+            jumping,
+            &allow_candidate,
+        ) {
+            return Some((next, true));
         }
     }
     // A wall or unknown destination must not stop normal stationary input
     // when the player's current position is still completely known.
-    standing_step_with_height(current, world, height).map(|next| (next, false))
+    if let Some(next) = standing_step_with_height(current, world, height) {
+        return Some((next, false));
+    }
+    resolve_shape_overlap(current, world, height, sneaking, jumping)
+        .map(|next| (next, false))
+}
+
+fn try_grounded_step_up(
+    current: physics::VerticalMotion,
+    mut proposed: physics::VerticalMotion,
+    world: &impl physics::CollisionWorld,
+    height: f32,
+) -> Option<physics::VerticalMotion> {
+    if !current.on_ground || current.velocity_y > 0.0 {
+        return None;
+    }
+    const STEP_HEIGHT: f32 = 0.6;
+    let (x, y, z) = proposed.feet;
+    let mut step_top = y;
+    let (min_x, max_x) = physics::footprint_bounds(x);
+    let (min_z, max_z) = physics::footprint_bounds(z);
+    for bx in min_x..=max_x {
+        for bz in min_z..=max_z {
+            for by in y.floor() as i32..=(y + STEP_HEIGHT).floor() as i32 {
+                physics::cell_intervals(world, [bx, by, bz], x - bx as f32, z - bz as f32, |_, top| {
+                    let top = by as f32 + top;
+                    if top <= y + STEP_HEIGHT {
+                        step_top = step_top.max(top);
+                    }
+                })?;
+            }
+        }
+    }
+    if step_top - y > 0.0001 {
+        proposed.feet.1 = step_top;
+        if let Some(next) =
+            standing_step_with_height(proposed, world, height).filter(|next| next.on_ground)
+        {
+            return Some(next);
+        }
+    }
+    None
+}
+
+fn sweep_single_axis_clear(
+    base: physics::VerticalMotion,
+    axis_x: bool,
+    delta: f32,
+    world: &impl physics::CollisionWorld,
+    height: f32,
+    allow_candidate: &impl Fn(&physics::VerticalMotion) -> bool,
+) -> physics::VerticalMotion {
+    if delta.abs() <= 1e-6 {
+        return base;
+    }
+    let is_clear = |cand: &physics::VerticalMotion| -> bool {
+        match body_clear_with_height(cand.feet, world, height) {
+            Some(false) => true,
+            Some(true) => base.on_ground,
+            None => false,
+        }
+    };
+    let mut full = base;
+    if axis_x {
+        full.feet.0 += delta;
+    } else {
+        full.feet.2 += delta;
+    }
+    // Never creep toward a drop-off when sneaking edge-protection rejects the step.
+    if !allow_candidate(&full) {
+        return base;
+    }
+    if is_clear(&full) {
+        return full;
+    }
+    // Binary search the farthest clear point along this single axis up to the wall face.
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    let mut best = base;
+    for _ in 0..12 {
+        let mid = (low + high) * 0.5;
+        let mut cand = base;
+        if axis_x {
+            cand.feet.0 += delta * mid;
+        } else {
+            cand.feet.2 += delta * mid;
+        }
+        if allow_candidate(&cand) && is_clear(&cand) {
+            low = mid;
+            best = cand;
+        } else {
+            high = mid;
+        }
+    }
+    best
+}
+
+fn resolve_axis_separated_walk(
+    current: physics::VerticalMotion,
+    dx: f32,
+    dz: f32,
+    world: &impl physics::CollisionWorld,
+    height: f32,
+    _sneaking: bool,
+    jumping: bool,
+    allow_candidate: &impl Fn(&physics::VerticalMotion) -> bool,
+) -> Option<physics::VerticalMotion> {
+    let axes = if dx.abs() >= dz.abs() {
+        [(true, dx), (false, dz)]
+    } else {
+        [(false, dz), (true, dx)]
+    };
+
+    // 1. When rising / jumping, resolve Y FIRST (official Minecraft order: Y -> X -> Z),
+    //    then sweep X and Z independently at the elevated Y so jumping diagonally onto a
+    //    block never snags on the ledge below.
+    if jumping || current.velocity_y > 0.0 {
+        let after_y = standing_step_with_height(current, world, height)?;
+        let mut slid = after_y;
+        for (axis_x, delta) in axes {
+            slid = sweep_single_axis_clear(slid, axis_x, delta, world, height, allow_candidate);
+        }
+        if (slid.feet.0 - current.feet.0).hypot(slid.feet.2 - current.feet.2) > 0.0001 {
+            return Some(slid);
+        }
+        return None;
+    }
+
+    // 2. When grounded or falling, sweep X and Z independently (with grounded step-up if
+    //    an axis hits a slab/stair) and then apply vertical physics once at the slid XZ.
+    let mut slid = current;
+    for (axis_x, delta) in axes {
+        if delta.abs() <= 1e-6 {
+            continue;
+        }
+        let next_axis =
+            sweep_single_axis_clear(slid, axis_x, delta, world, height, allow_candidate);
+        let moved = if axis_x {
+            (next_axis.feet.0 - slid.feet.0).abs()
+        } else {
+            (next_axis.feet.2 - slid.feet.2).abs()
+        };
+        if moved + 0.0005 < delta.abs() && slid.on_ground && slid.velocity_y <= 0.0 {
+            let mut stepped = slid;
+            if axis_x {
+                stepped.feet.0 += delta;
+            } else {
+                stepped.feet.2 += delta;
+            }
+            if let Some(up) = try_grounded_step_up(slid, stepped, world, height)
+                && allow_candidate(&up)
+            {
+                slid = up;
+                continue;
+            }
+        }
+        slid = next_axis;
+    }
+
+    if (slid.feet.0 - current.feet.0).hypot(slid.feet.2 - current.feet.2) > 0.0001 {
+        if let Some(next) = standing_step_with_height(slid, world, height) {
+            return Some(next);
+        }
+        // If descending onto a lower surface cleared an overhang, fall back to Y-first slide.
+        if !current.on_ground {
+            let after_y = standing_step_with_height(current, world, height)?;
+            let mut y_slid = after_y;
+            for (axis_x, delta) in axes {
+                y_slid =
+                    sweep_single_axis_clear(y_slid, axis_x, delta, world, height, allow_candidate);
+            }
+            if (y_slid.feet.0 - current.feet.0).hypot(y_slid.feet.2 - current.feet.2) > 0.0001 {
+                return Some(y_slid);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyClearance {
+    Clear { passable: bool },
+    Blocked { has_shape: bool },
+    Unknown,
+}
+
+fn body_clearance_status(
+    position: (f32, f32, f32),
+    world: &impl physics::CollisionWorld,
+    height: f32,
+) -> BodyClearance {
+    use physics::BlockCollision;
+    let (x, feet_y, z) = position;
+    if !x.is_finite() || !feet_y.is_finite() || !z.is_finite() {
+        return BodyClearance::Unknown;
+    }
+    let (x0, x1) = physics::footprint_bounds(x);
+    let (z0, z1) = physics::footprint_bounds(z);
+    let y0 = (feet_y + 0.0001).floor() as i32;
+    let y1 = (feet_y + height - 0.0001).floor() as i32;
+    let mut passable = false;
+    let mut blocked = false;
+    let mut has_shape = false;
+    for bx in x0..=x1 {
+        for bz in z0..=z1 {
+            for by in y0..=y1 {
+                let here = world.block(bx, by, bz);
+                passable |= here == BlockCollision::Passable;
+                let mut overlaps = false;
+                let Some(()) = physics::cell_intervals(
+                    world,
+                    [bx, by, bz],
+                    x - bx as f32,
+                    z - bz as f32,
+                    |lo, hi| {
+                        overlaps |= feet_y + 0.0001 < by as f32 + hi
+                            && feet_y + height - 0.0001 > by as f32 + lo;
+                    },
+                ) else {
+                    return BodyClearance::Unknown;
+                };
+                if overlaps {
+                    blocked = true;
+                    let below_shape = by.checked_sub(1).is_some_and(|below| {
+                        matches!(world.block(bx, below, bz), BlockCollision::Shape(_))
+                    });
+                    has_shape |= matches!(here, BlockCollision::Shape(_)) || below_shape;
+                }
+            }
+        }
+    }
+    if blocked {
+        BodyClearance::Blocked { has_shape }
+    } else {
+        BodyClearance::Clear { passable }
+    }
+}
+
+/// Resolve a known `BlockCollision::Shape` overlap (such as a fence, wall, or
+/// gate boundary rounding or server correction) without inventing missing terrain.
+fn resolve_shape_overlap(
+    current: physics::VerticalMotion,
+    world: &impl physics::CollisionWorld,
+    height: f32,
+    sneaking: bool,
+    jumping: bool,
+) -> Option<physics::VerticalMotion> {
+    let BodyClearance::Blocked { has_shape: true } =
+        body_clearance_status(current.feet, world, height)
+    else {
+        return None;
+    };
+    let (px, py, pz) = current.feet;
+    let hw = physics::PLAYER_HALF_WIDTH;
+    let (bx0, bx1) = physics::footprint_bounds(px);
+    let (bz0, bz1) = physics::footprint_bounds(pz);
+    let by0 = (py + 0.0001).floor() as i32;
+    let by1 = (py + height - 0.0001).floor() as i32;
+
+    if current.on_ground {
+        let mut lift_top: Option<f32> = None;
+        for bx in bx0..=bx1 {
+            for bz in bz0..=bz1 {
+                for by in by0.saturating_sub(1)..=by0 {
+                    if let physics::BlockCollision::Shape(_) = world.block(bx, by, bz) {
+                        let _ = world.block(bx, by, bz).intervals(px - bx as f32, pz - bz as f32, |_, hi| {
+                            let top = by as f32 + hi;
+                            if top > py && top <= py + 0.55 {
+                                lift_top = Some(lift_top.map_or(top, |prev| prev.max(top)));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(surface) = lift_top {
+            let mut lifted = current;
+            lifted.feet.1 = surface;
+            if let Some(next) = standing_step_with_height(lifted, world, height) {
+                return Some(next);
+            }
+        }
+    }
+
+    const EPS: f32 = 0.0005;
+    const MAX_NUDGE: f32 = 0.65;
+    let mut x_candidates: Vec<f32> = Vec::new();
+    let mut z_candidates: Vec<f32> = Vec::new();
+    let mut candidates: Vec<(f32, f32, f32)> = Vec::new();
+    for bx in bx0..=bx1 {
+        for bz in bz0..=bz1 {
+            for by in by0.saturating_sub(1)..=by1 {
+                let boxes: Vec<[f32; 6]> = match world.block(bx, by, bz) {
+                    physics::BlockCollision::Shape(shape_id) => {
+                        let Some(b) = crate::registry::boxes(shape_id) else {
+                            continue;
+                        };
+                        b.to_vec()
+                    }
+                    physics::BlockCollision::Dynamic(hash) => {
+                        let Some(b) = crate::registry::resolve_collision_boxes(hash) else {
+                            continue;
+                        };
+                        b
+                    }
+                    _ => continue,
+                };
+                for [x0, y0, z0, x1, y1, z1] in boxes {
+                    let wx0 = bx as f32 + x0;
+                    let wy0 = by as f32 + y0;
+                    let wz0 = bz as f32 + z0;
+                    let wx1 = bx as f32 + x1;
+                    let wy1 = by as f32 + y1;
+                    let wz1 = bz as f32 + z1;
+                    if px + hw > wx0
+                        && px - hw < wx1
+                        && py + height - 0.0001 > wy0
+                        && py + 0.0001 < wy1
+                        && pz + hw > wz0
+                        && pz - hw < wz1
+                    {
+                        for nx in [wx0 - hw - EPS, wx1 + hw + EPS] {
+                            let dist = (nx - px).abs();
+                            if dist <= MAX_NUDGE {
+                                x_candidates.push(nx);
+                                candidates.push((dist, nx, pz));
+                            }
+                        }
+                        for nz in [wz0 - hw - EPS, wz1 + hw + EPS] {
+                            let dist = (nz - pz).abs();
+                            if dist <= MAX_NUDGE {
+                                z_candidates.push(nz);
+                                candidates.push((dist, px, nz));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &nx in x_candidates.iter().take(4) {
+        for &nz in z_candidates.iter().take(4) {
+            let dist = (nx - px).hypot(nz - pz);
+            if dist <= MAX_NUDGE {
+                candidates.push((dist, nx, nz));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, nx, nz) in candidates {
+        let mut adjusted = current;
+        adjusted.feet.0 = nx;
+        adjusted.feet.2 = nz;
+        adjusted.velocity_xz = (0.0, 0.0);
+        if sneaking && current.on_ground && !jumping && !has_ground_support(adjusted.feet, world) {
+            continue;
+        }
+        if let Some(next) = standing_step_with_height(adjusted, world, height) {
+            return Some(next);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3683,6 +5328,7 @@ fn walk_step(
     walk_step_with_height(current, proposed, world, physics::STANDING_HEIGHT)
 }
 
+#[cfg(test)]
 fn walk_step_with_height(
     current: physics::VerticalMotion,
     mut proposed: physics::VerticalMotion,
@@ -3699,26 +5345,50 @@ fn walk_step_with_height(
     const STEP_HEIGHT: f32 = 0.6;
     let (x, y, z) = proposed.feet;
     let mut step_top = y;
-    for bx in (x - physics::PLAYER_HALF_WIDTH).floor() as i32..=(x + physics::PLAYER_HALF_WIDTH).floor() as i32 {
-        for bz in (z - physics::PLAYER_HALF_WIDTH).floor() as i32..=(z + physics::PLAYER_HALF_WIDTH).floor() as i32 {
+    let (min_x, max_x) = physics::footprint_bounds(x);
+    let (min_z, max_z) = physics::footprint_bounds(z);
+    for bx in min_x..=max_x {
+        for bz in min_z..=max_z {
             for by in y.floor() as i32..=(y + STEP_HEIGHT).floor() as i32 {
-                match world.block(bx, by, bz) {
-                    physics::BlockCollision::Air | physics::BlockCollision::Passable => {}
-                    block => block.intervals(x - bx as f32, z - bz as f32, |_, top| {
+                physics::cell_intervals(world, [bx, by, bz], x - bx as f32, z - bz as f32, |_, top| {
                         let top = by as f32 + top;
                         if top <= y + STEP_HEIGHT {
                             step_top = step_top.max(top);
                         }
-                    })?,
-                }
+                    })?;
             }
         }
     }
-    if step_top - y <= 0.0001 {
-        return None;
+    if step_top - y > 0.0001 {
+        proposed.feet.1 = step_top;
+        if let Some(next) = standing_step_with_height(proposed, world, height).filter(|next| next.on_ground) {
+            return Some(next);
+        }
     }
-    proposed.feet.1 = step_top;
-    standing_step_with_height(proposed, world, height).filter(|next| next.on_ground)
+
+    // Clip a drive step at the last known-clear point instead of rejecting the
+    // whole tick. This avoids early `walking_blocked` reports near narrow shapes
+    // and block edges when only the endpoint overlaps a collision box.
+    let dx = proposed.feet.0 - current.feet.0;
+    let dz = proposed.feet.2 - current.feet.2;
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    let mut best = None;
+    for _ in 0..12 {
+        let fraction = (low + high) * 0.5;
+        let mut candidate = current;
+        candidate.feet.0 += dx * fraction;
+        candidate.feet.2 += dz * fraction;
+        if let Some(next) = standing_step_with_height(candidate, world, height) {
+            low = fraction;
+            best = Some(next);
+        } else {
+            high = fraction;
+        }
+    }
+    best.filter(|next: &physics::VerticalMotion| {
+        (next.feet.0 - current.feet.0).hypot(next.feet.2 - current.feet.2) > 0.0001
+    })
 }
 
 fn body_clear_with_height(
@@ -3726,43 +5396,36 @@ fn body_clear_with_height(
     world: &impl physics::CollisionWorld,
     height: f32,
 ) -> Option<bool> {
-    use physics::BlockCollision;
-    let (x, feet_y, z) = position;
-    if !x.is_finite() || !feet_y.is_finite() || !z.is_finite() {
-        return None;
+    match body_clearance_status(position, world, height) {
+        BodyClearance::Clear { passable } => Some(passable),
+        BodyClearance::Blocked { .. } | BodyClearance::Unknown => None,
     }
-    let x0 = (x - physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let x1 = (x + physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let z0 = (z - physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let z1 = (z + physics::PLAYER_HALF_WIDTH).floor() as i32;
-    let y0 = (feet_y + 0.0001).floor() as i32;
-    let y1 = (feet_y + height - 0.0001).floor() as i32;
-    let mut passable = false;
-    for x in x0..=x1 {
-        for z in z0..=z1 {
-            for y in y0..=y1 {
-                match world.block(x, y, z) {
-                    BlockCollision::Air => {}
-                    BlockCollision::Passable => passable = true,
-                    block => {
-                        let mut overlaps = false;
-                        block.intervals(
-                            position.0 - x as f32,
-                            position.2 - z as f32,
-                            |lo, hi| {
-                                overlaps |= feet_y + 0.0001 < y as f32 + hi
-                                    && feet_y + height - 0.0001 > y as f32 + lo;
-                            },
-                        )?;
-                        if overlaps {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Some(passable)
+}
+
+fn jump_placement_clear(
+    world: &subchunk::BlockWorld,
+    [x, y, z]: [i32; 3],
+    (feet_x, _, feet_z): (f32, f32, f32),
+) -> bool {
+    let (Some(floor), Some(top)) = (y.checked_sub(1), y.checked_add(1)) else {
+        return false;
+    };
+    feet_x.floor() as i32 == x && feet_z.floor() as i32 == z
+        && world.block(x, floor, z) == physics::BlockCollision::Solid
+        && world.block(x, y, z) == physics::BlockCollision::Air
+        && world.runtime_ids(x, y, z).is_some_and(|ids| ids.into_iter().all(|id| {
+            crate::registry::state(id).is_some_and(|state| state.name == "minecraft:air")
+        }))
+        && body_clear_with_height((feet_x, top as f32, feet_z), world, physics::STANDING_HEIGHT).is_some()
+}
+
+fn jump_placement_ready(
+    support_y: i32,
+    before: physics::VerticalMotion,
+    next: physics::VerticalMotion,
+) -> bool {
+    let top = support_y as f32 + 2.0;
+    !before.on_ground && before.feet.1 >= top && next.feet.1 >= top
 }
 
 #[cfg(test)]
@@ -3889,6 +5552,25 @@ fn placement_transaction_partial(
     })
 }
 
+fn adventure_allows_block(allowed: &[String], block: &str) -> bool {
+    allowed.iter().any(|name| name == block
+        || block.strip_prefix("minecraft:").is_some_and(|vanilla| name == vanilla))
+}
+
+fn creative_destroy_transaction(
+    position: [i32; 3],
+    face: u8,
+    click: [f32; 3],
+    slot: u8,
+    item: NetworkItemStackDescriptorV2,
+    target: u32,
+    eye: (f32, f32, f32),
+) -> Result<PackedItemUseLegacyInventoryTransaction<Protocol>> {
+    let mut transaction = placement_transaction_partial(position, face, click, slot, item, target, eye)?;
+    transaction.item_use.action_type = 2;
+    Ok(transaction)
+}
+
 fn placement_transaction(
     [x, y, z]: [i32; 3],
     face: u8,
@@ -3940,6 +5622,27 @@ fn block_action(
     }
 }
 
+fn entity_interaction_reach(action_type: i32) -> Option<f32> {
+    match action_type {
+        0 => Some(ENTITY_INTERACTION_REACH),
+        1 => Some(MELEE_REACH),
+        _ => None,
+    }
+}
+
+fn drive_intent_changed(
+    previous: Option<((f32, f32), Instant)>,
+    next: (f32, f32),
+    now: Instant,
+) -> bool {
+    let Some((previous_axes, received)) = previous else {
+        return true;
+    };
+    now.saturating_duration_since(received) > DRIVE_INTENT_TIMEOUT
+        || (previous_axes.0 - next.0).hypot(previous_axes.1 - next.1)
+            > DRIVE_DIRECTION_CHANGE_EPSILON
+}
+
 fn drive_displacement_step(x: f32, z: f32, step: f32) -> (f32, f32) {
     let scale = step / x.hypot(z).max(1.0);
     (x * scale, z * scale)
@@ -3982,6 +5685,130 @@ fn apply_sprint_sneak_input(
     }
 }
 
+fn mine_aim_target(eye: (f32, f32, f32), [x, y, z]: [i32; 3]) -> Option<[f32; 3]> {
+    let target = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
+    (distance_squared(eye, (target[0], target[1], target[2])) > 1e-6).then_some(target)
+}
+
+/// Maximum distance (from the eye to the hit point) for mining a block.
+pub const MINING_REACH: f32 = 3.0;
+
+/// Visibility of a block relative to the local player's eye.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BlockVisibility {
+    /// Closest distance from the eye to the block's shape.
+    pub distance: Option<f32>,
+    /// Unobstructed line of sight to some part of the block.
+    pub visible: bool,
+    /// Visible and the visible point is within [`MINING_REACH`].
+    pub mineable: bool,
+    /// Face hit by the line of sight.
+    pub face: Option<u8>,
+    /// Distance along the line of sight to the visible point.
+    pub hit_distance: Option<f32>,
+}
+
+/// Closest distance from `eye` to any of the block's boxes.
+fn block_aabb_distance(eye: (f32, f32, f32), [x, y, z]: [i32; 3], boxes: &[[f32; 6]]) -> f32 {
+    boxes
+        .iter()
+        .map(|b| {
+            let axis = |p: f32, lo: f32, hi: f32| (lo - p).max(0.0).max(p - hi);
+            let dx = axis(eye.0, x as f32 + b[0], x as f32 + b[3]);
+            let dy = axis(eye.1, y as f32 + b[1], y as f32 + b[4]);
+            let dz = axis(eye.2, z as f32 + b[2], z as f32 + b[5]);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Find an unobstructed point on the block at `position` seen from `eye` within
+/// `max_dist`. Sample points on the faces turned toward the eye (the preferred face
+/// first) and return the first whose ray hits this block before anything else.
+fn visible_block_target(
+    blocks: &subchunk::BlockWorld,
+    eye: (f32, f32, f32),
+    position: [i32; 3],
+    preferred_face: Option<u8>,
+    max_dist: f32,
+) -> Option<(BlockRayHit, [f32; 3])> {
+    let [x, y, z] = position;
+    let boxes = target_boxes_for_cell(blocks, x, y, z)?;
+    if block_aabb_distance(eye, position, &boxes) > max_dist {
+        return None;
+    }
+    const FRACTIONS: [f32; 3] = [0.5, 0.12, 0.88];
+    let mut candidates: Vec<(bool, f32, [f32; 3])> = Vec::new();
+    for b in &boxes {
+        let min = [x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]];
+        let max = [x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]];
+        let e = [eye.0, eye.1, eye.2];
+        for face in 0u8..6 {
+            let axis = match face { 0 | 1 => 1, 2 | 3 => 2, _ => 0 };
+            let positive = matches!(face, 1 | 3 | 5);
+            let plane = if positive { max[axis] } else { min[axis] };
+            // Only faces turned toward the eye can be seen.
+            if (positive && e[axis] <= plane) || (!positive && e[axis] >= plane) {
+                continue;
+            }
+            // A face flush with the cell boundary is hidden by a full-cube neighbor.
+            let boundary = if positive { (b[axis + 3] - 1.0).abs() < 1e-4 } else { b[axis].abs() < 1e-4 };
+            if boundary {
+                let mut n = position;
+                n[axis] += if positive { 1 } else { -1 };
+                if target_boxes_for_cell(blocks, n[0], n[1], n[2])
+                    .is_some_and(|nb| nb.iter().any(|c| c[..3] == [0.0; 3] && c[3..] == [1.0; 3]))
+                {
+                    continue;
+                }
+            }
+            let (u, v) = match axis { 0 => (1, 2), 1 => (0, 2), _ => (0, 1) };
+            // Also include the closest clamped interior point on this face so blocks right at
+            // the edge of MINING_REACH are not missed by the coarse 3x3 sample grid.
+            let eps_u = ((max[u] - min[u]) * 0.02).min(0.02);
+            let eps_v = ((max[v] - min[v]) * 0.02).min(0.02);
+            let mut closest = [0.0; 3];
+            closest[axis] = plane;
+            closest[u] = e[u].clamp(min[u] + eps_u, max[u] - eps_u);
+            closest[v] = e[v].clamp(min[v] + eps_v, max[v] - eps_v);
+            let d_closest = distance_squared(eye, (closest[0], closest[1], closest[2])).sqrt();
+            candidates.push((false, d_closest, closest));
+            for (i, fu) in FRACTIONS.iter().enumerate() {
+                for (j, fv) in FRACTIONS.iter().enumerate() {
+                    let mut p = [0.0; 3];
+                    p[axis] = plane;
+                    p[u] = min[u] + (max[u] - min[u]) * fu;
+                    p[v] = min[v] + (max[v] - min[v]) * fv;
+                    let center = i == 0 && j == 0;
+                    let preferred = preferred_face == Some(face) && center;
+                    let d = distance_squared(eye, (p[0], p[1], p[2])).sqrt();
+                    // Prefer the requested face center, then face centers, then by distance.
+                    let rank = if preferred { -2.0 } else if center { d - 1.0 } else { d };
+                    candidates.push((preferred, rank, p));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    candidates.into_iter().find_map(|(_, _, p)| {
+        let (dx, dy, dz) = (p[0] - eye.0, p[1] - eye.1, p[2] - eye.2);
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if len < 1e-4 {
+            return None;
+        }
+        let dir = (dx / len, dy / len, dz / len);
+        let hit = raycast_blocks(blocks, eye, dir, max_dist)?;
+        (hit.position == position && hit.distance <= max_dist).then_some((hit, p))
+    })
+}
+
+/// Whether an in-progress mining target is no longer visible within reach.
+/// A block that already disappeared is not considered lost (the server broke it).
+fn mining_target_lost(blocks: &subchunk::BlockWorld, eye: (f32, f32, f32), (pos, face): ([i32; 3], u8)) -> bool {
+    target_boxes_for_cell(blocks, pos[0], pos[1], pos[2]).is_some()
+        && visible_block_target(blocks, eye, pos, Some(face), MINING_REACH).is_none()
+}
+
 fn compute_look_angles(eye: (f32, f32, f32), target: (f32, f32, f32)) -> (f32, f32) {
     let dx = target.0 - eye.0;
     let dy = target.1 - eye.1;
@@ -3992,7 +5819,7 @@ fn compute_look_angles(eye: (f32, f32, f32), target: (f32, f32, f32)) -> (f32, f
     let horiz = dx.hypot(dz);
     let yaw = (-dx).atan2(dz).to_degrees().rem_euclid(360.0);
     let pitch = (-dy).atan2(horiz).to_degrees().clamp(-90.0, 90.0);
-    (yaw, pitch)
+    (pitch, yaw)
 }
 
 fn look_vector(pitch_deg: f32, yaw_deg: f32) -> (f32, f32, f32) {
@@ -4017,14 +5844,18 @@ impl BlockRayHit {
         let ids = blocks.runtime_ids(self.position[0], self.position[1], self.position[2]);
         let runtime_id = ids.as_ref().and_then(|list| {
             list.iter().copied().find(|&id| {
-                crate::registry::state(id).is_none_or(|s| s.name != "minecraft:air")
+                crate::registry::resolve_block(id).is_none_or(|s| s.name != "minecraft:air")
             }).or_else(|| list.first().copied())
         });
-        let state = runtime_id.and_then(crate::registry::state);
-        let name = state.map(|s| s.name.clone());
-        let boxes = state
-            .and_then(|s| crate::registry::boxes(s.shape))
-            .map(|b| b.to_vec());
+        let resolved = runtime_id.and_then(crate::registry::resolve_block);
+        let name = resolved.as_ref().map(|s| s.name.clone());
+        let boxes = resolved.map(|s| {
+            if let Some(ob) = s.outline_box {
+                vec![ob]
+            } else {
+                s.collision_boxes
+            }
+        });
         RaycastHit::Block {
             position: self.position,
             face: self.face,
@@ -4040,10 +5871,12 @@ impl BlockRayHit {
 fn target_boxes_for_cell(blocks: &subchunk::BlockWorld, x: i32, y: i32, z: i32) -> Option<Vec<[f32; 6]>> {
     let ids = blocks.runtime_ids(x, y, z)?;
     for &id in &ids {
-        if let Some(state) = crate::registry::state(id) {
+        if let Some(state) = crate::registry::resolve_block(id) {
             if matches!(
                 state.name.as_str(),
                 "minecraft:air"
+                    | "minecraft:cave_air"
+                    | "minecraft:void_air"
                     | "minecraft:water"
                     | "minecraft:flowing_water"
                     | "minecraft:lava"
@@ -4052,20 +5885,26 @@ fn target_boxes_for_cell(blocks: &subchunk::BlockWorld, x: i32, y: i32, z: i32) 
             ) {
                 continue;
             }
-            if let Some(boxes) = crate::registry::boxes(state.shape)
-                && !boxes.is_empty()
-            {
-                return Some(boxes.to_vec());
+            // Prefer official Bedrock outline/selection box, then collision boxes, then visual box.
+            if let Some(ob) = state.outline_box {
+                return Some(vec![ob]);
             }
-            return Some(vec![[0.15, 0.0, 0.15, 0.85, 0.85, 0.85]]);
+            if !state.collision_boxes.is_empty() {
+                return Some(state.collision_boxes);
+            }
+            if let Some(vb) = state.visual_box {
+                return Some(vec![vb]);
+            }
+            return Some(vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]);
         }
     }
     match blocks.collision_for_ids(&ids) {
-        physics::BlockCollision::Air | physics::BlockCollision::Unknown => None,
+        physics::BlockCollision::Air | physics::BlockCollision::Fluid | physics::BlockCollision::Unknown => None,
         physics::BlockCollision::BottomSlab => Some(vec![[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]]),
         physics::BlockCollision::TopSlab => Some(vec![[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]]),
         physics::BlockCollision::DirtPath => Some(vec![[0.0, 0.0, 0.0, 1.0, 0.9375, 1.0]]),
         physics::BlockCollision::Shape(shape) => crate::registry::boxes(shape).map(|b| b.to_vec()),
+        physics::BlockCollision::Dynamic(hash) => crate::registry::resolve_collision_boxes(hash),
         physics::BlockCollision::Solid | physics::BlockCollision::Passable => {
             Some(vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]])
         }
@@ -4299,6 +6138,26 @@ fn standing_input(
     moving: bool,
     jumping: bool,
 ) -> PlayerAuthInputPacket<Protocol> {
+    standing_input_with_eye_height(
+        rotation,
+        before,
+        after,
+        tick,
+        moving,
+        jumping,
+        physics::STANDING_EYE_HEIGHT,
+    )
+}
+
+fn standing_input_with_eye_height(
+    rotation: (f32, f32),
+    before: physics::VerticalMotion,
+    after: physics::VerticalMotion,
+    tick: u64,
+    moving: bool,
+    jumping: bool,
+    eye_height: f32,
+) -> PlayerAuthInputPacket<Protocol> {
     let dz = after.feet.2 - before.feet.2;
     let yaw = rotation.1.to_radians();
     let pitch = rotation.0.to_radians();
@@ -4332,7 +6191,7 @@ fn standing_input(
     }
     PlayerAuthInputPacket {
         player_rotation: rotation,
-        player_position: after.eye_position(),
+        player_position: after.eye_position_with_offset(eye_height),
         move_vector: (left, forward),
         player_head_rotation: rotation.1,
         input_data,
@@ -4409,8 +6268,15 @@ mod tests {
     fn terrain_requests_use_server_position_when_movement_mode_is_unsupported() {
         let motion = physics::VerticalMotion::from_eye_position((17.0, 70.0, 2.0));
         let server = (-9.0, 80.0, 4.0);
-        assert_eq!(terrain_eye_position(false, motion, server), server);
-        assert_eq!(terrain_eye_position(true, motion, server), motion.eye_position());
+        assert_eq!(terrain_eye_position(false, motion, server, false), server);
+        assert_eq!(
+            terrain_eye_position(true, motion, server, false),
+            motion.eye_position()
+        );
+        assert_eq!(
+            terrain_eye_position(true, motion, server, true),
+            motion.eye_position_with_offset(physics::SNEAKING_EYE_HEIGHT)
+        );
     }
 
     #[test]
@@ -4436,12 +6302,12 @@ mod tests {
         let player = |mode| Protocol::SetPlayerGameTypePacket(Box::new(
             SetPlayerGameTypePacket { player_game_type: mode }
         ));
-        assert_eq!(modes.observe(&default(GameType::Creative)), Some(false));
-        assert_eq!(modes.observe(&player(GameType::Adventure)), Some(true));
-        assert_eq!(modes.observe(&default(GameType::Creative)), Some(true));
-        assert_eq!(modes.observe(&player(GameType::Default)), Some(false));
-        assert_eq!(modes.observe(&default(GameType::Survival)), Some(true));
-        assert_eq!(modes.observe(&player(GameType::Spectator)), Some(false));
+        assert_eq!(modes.observe(&default(GameType::Creative), None), Some(true));
+        assert_eq!(modes.observe(&player(GameType::Adventure), None), Some(true));
+        assert_eq!(modes.observe(&default(GameType::Creative), None), Some(true));
+        assert_eq!(modes.observe(&player(GameType::Default), None), Some(true));
+        assert_eq!(modes.observe(&default(GameType::Survival), None), Some(true));
+        assert_eq!(modes.observe(&player(GameType::Spectator), None), Some(false));
     }
 
     #[test]
@@ -4673,6 +6539,93 @@ mod tests {
     }
 
     #[test]
+    fn spatial_navigation_jumps_and_lands_after_a_three_block_drop() {
+        const STONE: u32 = 3_727_763_636;
+        let mut world = subchunk::BlockWorld::default();
+        world.start_game(true);
+        world.insert(0, 0, 4, 0, subchunk::SubChunk::all_air()).unwrap();
+        for (x, floor) in [(0, 66), (1, 67), (2, 64)] {
+            world.update(x, floor, 0, 0, STONE);
+        }
+        let path = crate::navigation::ground_path_3d([0, 67, 0], [2, 65, 0], &world).unwrap();
+        assert_eq!(path, [[0, 67, 0], [1, 68, 0], [2, 65, 0]]);
+
+        let start = Instant::now();
+        let mut route = Navigation {
+            path,
+            spatial: true,
+            next: 0,
+            status: "moving",
+            progress_at: start,
+            best_distance: f32::INFINITY,
+        };
+        let mut state = physics::VerticalMotion::from_eye_position((0.5, 68.62, 0.5));
+        state.feet.1 = 67.0;
+        state.on_ground = true;
+        let mut jumps = 0;
+        for tick in 0..40 {
+            let now = start + Duration::from_millis(tick * 50);
+            let (axes, jump) = Session::step_navigation(&mut route, &world, state, now);
+            if route.status != "moving" {
+                break;
+            }
+            if jump {
+                jumps += 1;
+                state.velocity_y = physics::JUMP_VELOCITY;
+            }
+            let mut proposed = state;
+            if let Some((x, z)) = axes {
+                let (dx, dz) = drive_displacement_step(x, z, DRIVE_STEP);
+                proposed.feet.0 += dx;
+                proposed.feet.2 += dz;
+            }
+            (state, _) = choose_standing_step_with_sneak(state, proposed, &world, false, jump).unwrap();
+        }
+        assert_eq!(route.status, "arrived");
+        assert_eq!(jumps, 1);
+        assert!(state.on_ground);
+        assert!((state.feet.1 - 65.0).abs() < 0.01);
+
+        world.update(0, 69, 0, 0, STONE);
+        assert!(crate::navigation::ground_path_3d([0, 67, 0], [2, 65, 0], &world).is_none());
+    }
+
+    #[test]
+    fn jump_placement_waits_until_the_body_clears_the_new_block() {
+        const STONE: u32 = 3_727_763_636;
+        let mut world = subchunk::BlockWorld::default();
+        world.start_game(true);
+        world.insert(0, 0, 4, 0, subchunk::SubChunk::all_air()).unwrap();
+        world.update(0, 64, 0, 0, STONE);
+        let mut state = physics::VerticalMotion {
+            feet: (0.5, 65.0, 0.5),
+            velocity_xz: (0.0, 0.0),
+            velocity_y: physics::JUMP_VELOCITY,
+            on_ground: true,
+        };
+        let destination = [0, 65, 0];
+        assert!(jump_placement_clear(&world, destination, state.feet));
+        let mut sent_at = None;
+        for tick in 0..20 {
+            let next = choose_standing_step_with_sneak(state, state, &world, false, tick == 0)
+                .unwrap().0;
+            if sent_at.is_none() && jump_placement_ready(64, state, next) {
+                sent_at = Some(tick);
+                world.update(0, 65, 0, 0, STONE);
+            }
+            state = next;
+            if state.on_ground {
+                break;
+            }
+        }
+        assert_eq!(sent_at, Some(3));
+        assert!(state.on_ground && (state.feet.1 - 66.0).abs() < 0.01);
+        assert!(!jump_placement_clear(&world, destination, state.feet));
+        world.update(0, 68, 0, 0, STONE);
+        assert!(!jump_placement_clear(&world, [0, 66, 0], state.feet));
+    }
+
+    #[test]
     fn jump_prediction_leaves_ground_and_lands_back() {
         let mut state = VerticalMotion {
             feet: (0.5, 1.0, 0.5),
@@ -4781,7 +6734,32 @@ mod tests {
         proposed.feet.2 += DRIVE_STEP;
         let slab = walk_step(current, proposed, &Edge(BlockCollision::BottomSlab)).unwrap();
         assert_eq!(slab.feet.1, 1.5);
-        assert!(walk_step(current, proposed, &Edge(BlockCollision::Solid)).is_none());
+        let wall = walk_step(current, proposed, &Edge(BlockCollision::Solid)).unwrap();
+        assert!(wall.feet.2 > current.feet.2);
+        assert!(wall.feet.2 + physics::PLAYER_HALF_WIDTH <= 1.0);
+    }
+
+    #[test]
+    fn attack_range_is_shorter_than_entity_interaction_range() {
+        assert_eq!(entity_interaction_reach(1), Some(3.0));
+        assert_eq!(entity_interaction_reach(0), Some(6.0));
+        assert_eq!(entity_interaction_reach(2), None);
+    }
+
+    #[test]
+    fn blocked_drive_status_resets_for_a_new_direction_but_not_refreshes() {
+        let now = Instant::now();
+        let active = Some(((1.0, 0.0), now - Duration::from_millis(100)));
+
+        assert!(!drive_intent_changed(active, (1.0, 0.0), now));
+        assert!(!drive_intent_changed(active, (0.98, 0.0), now));
+        assert!(drive_intent_changed(active, (0.0, 1.0), now));
+        assert!(drive_intent_changed(
+            Some(((1.0, 0.0), now - DRIVE_INTENT_TIMEOUT - Duration::from_millis(1))),
+            (1.0, 0.0),
+            now,
+        ));
+        assert!(drive_intent_changed(None, (1.0, 0.0), now));
     }
 
     #[test]
@@ -4889,6 +6867,23 @@ mod tests {
     }
 
     #[test]
+    fn sneaking_movement_packet_uses_sneaking_eye_height() {
+        let motion = VerticalMotion::from_eye_position((0.5, 70.62, 151.5));
+        let packet = standing_input_with_eye_height(
+            (0.0, 0.0),
+            motion,
+            motion,
+            27,
+            false,
+            false,
+            physics::SNEAKING_EYE_HEIGHT,
+        );
+
+        assert!((packet.player_position.1 - (motion.feet.1 + 1.27)).abs() < 1e-5);
+        assert!((packet.player_position.1 - 70.27).abs() < 1e-5);
+    }
+
+    #[test]
     fn standing_input_uses_eye_coordinates_and_monotonic_tick() {
         struct GrassFloor;
         impl CollisionWorld for GrassFloor {
@@ -4967,6 +6962,8 @@ mod tests {
         }
         let mut near_edge = next;
         near_edge.feet.2 = 151.7;
+        assert!(standing_step(near_edge, &UnloadedNeighbor).is_some());
+        near_edge.feet.2 = 151.71;
         assert!(standing_step(near_edge, &UnloadedNeighbor).is_none());
         struct GroundedVines;
         impl CollisionWorld for GroundedVines {
@@ -4982,7 +6979,7 @@ mod tests {
         }
         assert_eq!(
             standing_step(near_edge, &GroundedVines).unwrap().feet.2,
-            151.7
+            near_edge.feet.2
         );
         let mut airborne = near_edge;
         airborne.on_ground = false;
@@ -5003,9 +7000,10 @@ mod tests {
         at_step.feet.2 = 152.6;
         let mut blocked = at_step;
         blocked.feet.2 = 152.7;
-        let (stationary, moved) = choose_standing_step(at_step, blocked, &RaisedGrass).unwrap();
-        assert!(!moved);
-        assert_eq!(stationary.feet, at_step.feet);
+        let (clipped, moved) = choose_standing_step(at_step, blocked, &RaisedGrass).unwrap();
+        assert!(moved);
+        assert!(clipped.feet.2 > at_step.feet.2);
+        assert!(clipped.feet.2 <= 152.7);
         assert!(choose_standing_step(at_step, blocked, &Missing).is_none());
     }
 
@@ -5210,10 +7208,62 @@ mod tests {
             yaw: 0.0,
             health: Some(10.0),
             max_health: Some(10.0),
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
         });
         let actor_hit = raycast_actors(actors.iter(), (0.5, 65.5, 0.5), dir, 5.0).expect("actor hit");
         assert_eq!(actor_hit.0, 99);
         assert!(actor_hit.3 < hit.distance);
+    }
+
+    #[test]
+    fn visible_block_target_requires_line_of_sight_within_three_blocks() {
+        const STONE: u32 = 3727763636;
+        let mut world = subchunk::BlockWorld::default();
+        world.start_game(true);
+        let air = subchunk::decode(&[9, 1, 4, 1, 191, 251, 221, 192, 4]).unwrap();
+        world.insert(0, 0, 4, 0, air).unwrap();
+        let eye = (0.5, 65.62, 0.5);
+
+        // Third block ahead: near face at 2.5 (center is just over 3.0) is reachable.
+        world.update(3, 65, 0, 0, STONE);
+        let (hit, point) = visible_block_target(&world, eye, [3, 65, 0], Some(4), MINING_REACH).expect("visible");
+        assert_eq!(hit.position, [3, 65, 0]);
+        assert_eq!(hit.face, 4);
+        assert!(hit.distance <= MINING_REACH);
+        assert!((point[0] - 3.0).abs() < 1e-4);
+        assert!(!mining_target_lost(&world, eye, ([3, 65, 0], 4)));
+
+        // Fourth block ahead (near face at 3.5) is out of reach but still visible farther.
+        world.update(3, 65, 0, 0, 0);
+        world.update(4, 65, 0, 0, STONE);
+        assert!(visible_block_target(&world, eye, [4, 65, 0], Some(4), MINING_REACH).is_none());
+        assert!(visible_block_target(&world, eye, [4, 65, 0], Some(4), 16.0).is_some());
+        assert!(mining_target_lost(&world, eye, ([4, 65, 0], 4)));
+
+        // A block hidden behind another block is not a mining target.
+        world.update(1, 65, 0, 0, STONE);
+        world.update(2, 65, 0, 0, STONE);
+        world.update(1, 64, 0, 0, STONE);
+        world.update(1, 66, 0, 0, STONE);
+        world.update(2, 66, 0, 0, STONE);
+        world.update(2, 64, 0, 0, STONE);
+        world.update(2, 65, 1, 0, STONE);
+        world.update(2, 65, -1, 0, STONE);
+        assert!(visible_block_target(&world, eye, [1, 65, 0], Some(4), MINING_REACH).is_some());
+        assert!(visible_block_target(&world, eye, [2, 65, 0], Some(4), MINING_REACH).is_none());
+        assert!(visible_block_target(&world, eye, [2, 65, 0], None, 16.0).is_none());
+
+        // An adjacent block whose only exposed face is visible gets aimed at that face.
+        world.update(1, 65, 0, 0, 0);
+        let (hit, _) = visible_block_target(&world, eye, [2, 65, 0], Some(1), MINING_REACH).expect("west face visible");
+        assert_eq!((hit.position, hit.face), ([2, 65, 0], 4));
+
+        // Already-broken blocks do not count as lost.
+        world.update(2, 65, 0, 0, 0);
+        assert!(!mining_target_lost(&world, eye, ([2, 65, 0], 4)));
+        assert!((block_aabb_distance(eye, [3, 65, 0], &[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]) - 2.5).abs() < 1e-4);
     }
 
     #[test]
@@ -5285,9 +7335,12 @@ mod tests {
         };
         let mut into_low = standing;
         into_low.feet.2 = 0.2;
-        // Standing (1.8 tall) hits ceiling at y=2.5 (since 1.0 + 1.8 = 2.8 > 2.5)
-        assert!(!choose_standing_step_with_sneak(standing, into_low, &LowCeilingAndLedge, false, false).unwrap().1);
-        // Sneaking (1.5 tall: 1.0 + 1.5 = 2.5) clears!
+        // Standing clips at the low ceiling; sneaking (1.5 tall) clears it.
+        let (standing_clip, standing_moved) =
+            choose_standing_step_with_sneak(standing, into_low, &LowCeilingAndLedge, false, false).unwrap();
+        assert!(standing_moved);
+        assert!(standing_clip.feet.2 > standing.feet.2);
+        assert!(standing_clip.feet.2 < into_low.feet.2);
         assert!(choose_standing_step_with_sneak(standing, into_low, &LowCeilingAndLedge, true, false).unwrap().1);
 
         // Moving past ledge z=1 while sneaking on ground does not step off edge
@@ -5316,6 +7369,9 @@ mod tests {
             yaw: 0.0,
             health: Some(200.0),
             max_health: Some(200.0),
+            scale: 1.0,
+            bb_width: None,
+            bb_height: None,
         });
         let dragon = actors.get(500).unwrap();
         // AABB extends 4 blocks around center -> eye at (15.5, 82.0, 0.0) has distance_sq to AABB <= 0.25 (hittable!)
@@ -5324,5 +7380,229 @@ mod tests {
         let hit = raycast_actors(actors.iter(), (14.0, 82.0, 0.0), dir, 10.0).expect("hit dragon wing");
         assert_eq!(hit.0, 500);
         assert!(hit.3 <= 2.1);
+    }
+
+    #[test]
+    fn horizontal_drive_moves_through_known_water_without_marking_collision_blocked() {
+        struct Water;
+        impl physics::CollisionWorld for Water {
+            fn block(&self, _x: i32, y: i32, _z: i32) -> BlockCollision {
+                match y {
+                    64 => BlockCollision::Solid,
+                    65 => BlockCollision::Fluid,
+                    _ => BlockCollision::Air,
+                }
+            }
+        }
+
+        let current = VerticalMotion {
+            feet: (0.5, 65.0, 0.5),
+            velocity_xz: (0.0, 0.0),
+            velocity_y: 0.0,
+            on_ground: true,
+        };
+        let mut proposed = current;
+        proposed.feet.0 += DRIVE_STEP;
+
+        let (next, moved) = choose_standing_step(current, proposed, &Water).unwrap();
+        assert!(moved);
+        assert!(next.feet.0 > current.feet.0);
+        assert_eq!(next.feet.1, current.feet.1);
+    }
+
+    #[test]
+    fn horizontal_drive_moves_through_registry_tall_grass() {
+        const TALL_GRASS_LOWER: u32 = 4_175_527_249;
+        let mut world = subchunk::BlockWorld::default();
+        world.start_game(true);
+        let air = subchunk::decode(&[9, 1, 4, 1, 191, 251, 221, 192, 4]).unwrap();
+        world.insert(0, 0, 4, 0, air).unwrap();
+        for x in 0..=2 {
+            world.update(x, 64, 0, 0, 3_727_763_636); // grass-block floor
+        }
+        world.update(1, 65, 0, 0, TALL_GRASS_LOWER);
+
+        let current = VerticalMotion {
+            feet: (0.5, 65.0, 0.5),
+            velocity_xz: (0.0, 0.0),
+            velocity_y: 0.0,
+            on_ground: true,
+        };
+        let mut proposed = current;
+        proposed.feet.0 += DRIVE_STEP;
+
+        let (next, moved) = choose_standing_step(current, proposed, &world).unwrap();
+        assert!(moved);
+        assert!(next.feet.0 > current.feet.0);
+        assert_eq!(world.block(1, 65, 0), BlockCollision::Air);
+    }
+
+    #[test]
+    fn fence_collision_blocks_horizontal_walk_and_recovers_from_edge_penetration() {
+        // Unconnected oak_fence state hash in vanilla-2225.json (shape 87: [0.375, 0, 0.375, 0.625, 1.5, 0.625]).
+        const OAK_FENCE_HASH: u32 = 425458381;
+        let mut world = subchunk::BlockWorld::default();
+        world.start_game(true);
+        let air = subchunk::decode(&[9, 1, 4, 1, 191, 251, 221, 192, 4]).unwrap();
+        world.insert(0, 0, 4, 0, air).unwrap();
+        for x in 0..=3 {
+            for z in 0..=3 {
+                world.update(x, 64, z, 0, 3727763636); // stone floor
+            }
+        }
+        world.update(1, 65, 2, 0, OAK_FENCE_HASH);
+        assert!(matches!(world.block(1, 65, 2), BlockCollision::Shape(_)));
+
+        // Movement clips to the fence's real collision edge instead of stopping
+        // one whole drive tick early, then reports blocked on the following tick.
+        let mut state = VerticalMotion {
+            feet: (1.5, 65.0, 1.9),
+            velocity_xz: (0.0, 0.0),
+            velocity_y: 0.0,
+            on_ground: true,
+        };
+        let mut into_fence = state;
+        into_fence.feet.2 += DRIVE_STEP;
+        let (at_edge, moved) = choose_standing_step(state, into_fence, &world).unwrap();
+        assert!(moved);
+        assert!((at_edge.feet.2 - 2.075).abs() < 0.001);
+        let mut further_into_fence = at_edge;
+        further_into_fence.feet.2 += DRIVE_STEP;
+        let (blocked, moved) = choose_standing_step(at_edge, further_into_fence, &world).unwrap();
+        assert!(!moved);
+        assert_eq!(blocked.feet, at_edge.feet);
+
+        // Even if server correction or float rounding leaves feet slightly overlapping the fence,
+        // choose_standing_step nudges cleanly clear rather than returning None and stalling tick().
+        state.feet.2 = 2.07505;
+        let (recovered, _) = choose_standing_step(state, state, &world).unwrap();
+        assert!(body_clear_with_height(recovered.feet, &world, physics::STANDING_HEIGHT).is_some());
+        assert!(recovered.feet.2 + physics::PLAYER_HALF_WIDTH <= 2.375);
+
+        // Landing from above rests on top of the 1.5-tall fence (y = 66.5).
+        let mut above = VerticalMotion {
+            feet: (1.5, 67.2, 2.5),
+            velocity_xz: (0.0, 0.0),
+            velocity_y: 0.0,
+            on_ground: false,
+        };
+        for _ in 0..30 {
+            above = choose_standing_step(above, above, &world).unwrap().0;
+        }
+        assert!(above.on_ground);
+        assert_eq!(above.feet.1, 66.5);
+    }
+
+    #[test]
+    fn compute_look_angles_returns_pitch_then_yaw_and_matches_look_vector() {
+        let eye = (0.5, 65.62, 0.5);
+        for target in [
+            (0.5, 65.62, 4.5),   // +Z (south) -> pitch 0, yaw 0
+            (4.5, 65.62, 0.5),   // +X (east) -> pitch 0, yaw 270
+            (0.5, 65.62, -3.5),  // -Z (north) -> pitch 0, yaw 180
+            (-3.5, 65.62, 0.5),  // -X (west) -> pitch 0, yaw 90
+            (2.5, 68.62, 2.5),   // elevated diagonal
+        ] {
+            let (pitch, yaw) = compute_look_angles(eye, target);
+            assert!((-90.0..=90.0).contains(&pitch), "pitch {pitch} out of range");
+            assert!((0.0..360.0).contains(&yaw), "yaw {yaw} out of range");
+            let dir = look_vector(pitch, yaw);
+            let dx = target.0 - eye.0;
+            let dy = target.1 - eye.1;
+            let dz = target.2 - eye.2;
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            assert!((dir.0 - dx / len).abs() < 1e-4);
+            assert!((dir.1 - dy / len).abs() < 1e-4);
+            assert!((dir.2 - dz / len).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn mining_aim_target_faces_block_and_skips_coincident_eye() {
+        let eye = (0.5, 65.62, 0.5);
+        let target = mine_aim_target(eye, [2, 65, 0]).unwrap();
+        let (pitch, yaw) = compute_look_angles(eye, (target[0], target[1], target[2]));
+        assert!((-90.0..=90.0).contains(&pitch));
+        assert!((yaw - 270.0).abs() < 0.5, "expected yaw ~270 (+X), got {yaw}");
+        assert!(mine_aim_target((2.5, 65.5, 0.5), [2, 65, 0]).is_none());
+    }
+
+    #[test]
+    fn diagonal_walk_into_wall_slides_full_speed_along_open_axis() {
+        struct WallWorld;
+        impl physics::CollisionWorld for WallWorld {
+            fn block(&self, x: i32, y: i32, _z: i32) -> physics::BlockCollision {
+                if y <= 63 || (x >= 1 && y <= 65) {
+                    physics::BlockCollision::Solid
+                } else {
+                    physics::BlockCollision::Air
+                }
+            }
+        }
+        let world = WallWorld;
+        let current = physics::VerticalMotion {
+            feet: (0.65, 64.0, 0.5),
+            velocity_y: 0.0,
+            velocity_xz: (0.0, 0.0),
+            on_ground: true,
+        };
+        let mut proposed = current;
+        proposed.feet.0 += 0.15;
+        proposed.feet.2 += 0.15;
+
+        let (next, moving) =
+            choose_standing_step_with_sneak(current, proposed, &world, false, false)
+                .expect("diagonal slide should succeed");
+        assert!(moving);
+        // X must clip cleanly up against the wall face (1.0 - 0.3 = 0.7)
+        assert!(next.feet.0 > 0.69 && next.feet.0 <= 0.7001, "x={}", next.feet.0);
+        // Z must slide the FULL +0.15 along the wall without being truncated by X's clip!
+        assert!(
+            (next.feet.2 - 0.65).abs() < 1e-4,
+            "expected full Z slide to 0.65, got {}",
+            next.feet.2
+        );
+    }
+
+    #[test]
+    fn diagonal_jump_onto_one_block_ledge_does_not_stick() {
+        struct LedgeWorld;
+        impl physics::CollisionWorld for LedgeWorld {
+            fn block(&self, x: i32, y: i32, _z: i32) -> physics::BlockCollision {
+                if y <= 63 || (x >= 1 && y == 64) {
+                    physics::BlockCollision::Solid
+                } else {
+                    physics::BlockCollision::Air
+                }
+            }
+        }
+        let world = LedgeWorld;
+        let mut state = physics::VerticalMotion {
+            feet: (0.69, 64.0, 0.5),
+            velocity_y: physics::JUMP_VELOCITY,
+            velocity_xz: (0.0, 0.0),
+            on_ground: true,
+        };
+        let mut landed_on_ledge = false;
+        for tick in 0..16 {
+            let mut proposed = state;
+            proposed.feet.0 += 0.15;
+            proposed.feet.2 += 0.15;
+            let jumping = tick == 0;
+            let (next, moving) =
+                choose_standing_step_with_sneak(state, proposed, &world, false, jumping)
+                    .expect("jump tick should succeed");
+            assert!(moving, "tick {tick} should keep moving diagonally while jumping");
+            state = next;
+            if state.on_ground && state.feet.1 >= 64.99 && state.feet.0 > 0.75 {
+                landed_on_ledge = true;
+                break;
+            }
+        }
+        assert!(
+            landed_on_ledge,
+            "player failed to climb 1-block ledge diagonally: final state = {state:?}"
+        );
+        assert!(state.feet.2 > 1.5, "should keep sliding along Z while climbing: z={}", state.feet.2);
     }
 }

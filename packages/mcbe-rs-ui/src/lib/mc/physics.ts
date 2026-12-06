@@ -72,7 +72,8 @@ function aabbOverlapsWorld(
   const minZ = z - WIDTH / 2 + EPSILON;
   const maxZ = z + WIDTH / 2 - EPSILON;
 
-  for (let by = Math.floor(minY); by <= Math.floor(maxY); by++) {
+  // Include y - 1 to cover 1.5-tall blocks such as fences, fence gates, and walls.
+  for (let by = Math.floor(minY) - 1; by <= Math.floor(maxY); by++) {
     for (let bz = Math.floor(minZ); bz <= Math.floor(maxZ); bz++) {
       for (let bx = Math.floor(minX); bx <= Math.floor(maxX); bx++) {
         for (const box of boxesAt(world, bx, by, bz)) {
@@ -103,7 +104,7 @@ function hasGroundBelow(
   const maxX = x + WIDTH / 2 - EPSILON;
   const minZ = z - WIDTH / 2 + EPSILON;
   const maxZ = z + WIDTH / 2 - EPSILON;
-  const lowY = Math.floor(feetY - 0.6 - EPSILON);
+  const lowY = Math.floor(feetY - 0.6 - EPSILON) - 1;
   const highY = Math.floor(feetY);
 
   for (let by = highY; by >= lowY; by--) {
@@ -142,7 +143,7 @@ function moveAxis(
   const k = (i + 2) % 3;
   const min = [pos.x - WIDTH / 2, pos.y - eye, pos.z - WIDTH / 2];
   const max = [pos.x + WIDTH / 2, pos.y - eye + height, pos.z + WIDTH / 2];
-  const low = min.map((v, dim) => Math.floor(v + (dim === i ? Math.min(0, delta) : 0) - EPSILON));
+  const low = min.map((v, dim) => Math.floor(v + (dim === i ? Math.min(0, delta) : 0) - EPSILON) - (dim === 1 ? 1 : 0));
   const high = max.map((v, dim) => Math.floor(v + (dim === i ? Math.max(0, delta) : 0) + EPSILON));
   let clipped = delta;
   for (let y = low[1]; y <= high[1]; y++) {
@@ -156,9 +157,12 @@ function moveAxis(
           const near = cell[i] + box[i];
           const far = cell[i] + box[i + 3];
           if (delta > 0 && max[i] <= near + EPSILON) {
-            clipped = Math.min(clipped, Math.max(0, near - max[i]));
+            const dist = near - max[i];
+            clipped = Math.min(clipped, Math.max(0, dist > 1e-5 ? dist - 1e-5 : dist));
           } else if (delta < 0 && min[i] >= far - EPSILON) {
-            clipped = Math.max(clipped, Math.min(0, far - min[i]));
+            const dist = far - min[i];
+            // Land on the support surface; the horizontal clearance must not lift the feet.
+            clipped = Math.max(clipped, Math.min(0, axis !== "y" && dist < -1e-5 ? dist + 1e-5 : dist));
           }
         }
       }
@@ -281,29 +285,57 @@ export function stepPlayer(
     }
   }
 
-  const start = { ...body.pos };
-  let movedX = moveAxis(world, body.pos, "x", dx, hitboxHeight, nextEye);
-  let movedZ = moveAxis(world, body.pos, "z", dz, hitboxHeight, nextEye);
-  if (body.onGround && (Math.abs(movedX - dx) > EPSILON || Math.abs(movedZ - dz) > EPSILON)) {
-    const step = { ...start };
-    const up = moveAxis(world, step, "y", 0.6, hitboxHeight, nextEye);
-    const stepX = moveAxis(world, step, "x", dx, hitboxHeight, nextEye);
-    const stepZ = moveAxis(world, step, "z", dz, hitboxHeight, nextEye);
-    if (up > EPSILON && Math.hypot(stepX, stepZ) > Math.hypot(movedX, movedZ) + EPSILON) {
-      const canStepWithoutDrop =
-        !effectiveSneak || hasGroundBelow(world, step.x, step.y - nextEye, step.z);
-      if (canStepWithoutDrop) {
-        moveAxis(world, step, "y", -up, hitboxHeight, nextEye);
-        body.pos = step;
-        movedX = stepX;
-        movedZ = stepZ;
+  const wishY = body.vel.y * dt;
+  let movedY: number;
+  let movedX: number;
+  let movedZ: number;
+  const xFirst = Math.abs(dx) >= Math.abs(dz);
+
+  if (wishY > 0) {
+    // Official Minecraft order when rising/jumping: resolve Y FIRST so jumping
+    // diagonally onto a ledge clears the block top before sweeping X/Z.
+    movedY = moveAxis(world, body.pos, "y", wishY, hitboxHeight, nextEye);
+    if (xFirst) {
+      movedX = moveAxis(world, body.pos, "x", dx, hitboxHeight, nextEye);
+      movedZ = moveAxis(world, body.pos, "z", dz, hitboxHeight, nextEye);
+    } else {
+      movedZ = moveAxis(world, body.pos, "z", dz, hitboxHeight, nextEye);
+      movedX = moveAxis(world, body.pos, "x", dx, hitboxHeight, nextEye);
+    }
+  } else {
+    const start = { ...body.pos };
+    if (xFirst) {
+      movedX = moveAxis(world, body.pos, "x", dx, hitboxHeight, nextEye);
+      movedZ = moveAxis(world, body.pos, "z", dz, hitboxHeight, nextEye);
+    } else {
+      movedZ = moveAxis(world, body.pos, "z", dz, hitboxHeight, nextEye);
+      movedX = moveAxis(world, body.pos, "x", dx, hitboxHeight, nextEye);
+    }
+    if (body.onGround && (Math.abs(movedX - dx) > EPSILON || Math.abs(movedZ - dz) > EPSILON)) {
+      const step = { ...start };
+      const up = moveAxis(world, step, "y", 0.6, hitboxHeight, nextEye);
+      const stepX = xFirst
+        ? moveAxis(world, step, "x", dx, hitboxHeight, nextEye)
+        : 0;
+      const stepZ = moveAxis(world, step, "z", dz, hitboxHeight, nextEye);
+      const finalStepX = xFirst
+        ? stepX
+        : moveAxis(world, step, "x", dx, hitboxHeight, nextEye);
+      if (up > EPSILON && Math.hypot(finalStepX, stepZ) > Math.hypot(movedX, movedZ) + EPSILON) {
+        const canStepWithoutDrop =
+          !effectiveSneak || hasGroundBelow(world, step.x, step.y - nextEye, step.z);
+        if (canStepWithoutDrop) {
+          moveAxis(world, step, "y", -up, hitboxHeight, nextEye);
+          body.pos = step;
+          movedX = finalStepX;
+          movedZ = stepZ;
+        }
       }
     }
+    movedY = moveAxis(world, body.pos, "y", wishY, hitboxHeight, nextEye);
   }
   body.vel.x = movedX / dt;
   body.vel.z = movedZ / dt;
-  const wishY = body.vel.y * dt;
-  const movedY = moveAxis(world, body.pos, "y", wishY, hitboxHeight, nextEye);
   if (Math.abs(movedY - wishY) > 1e-8) {
     if (body.vel.y < 0) {
       body.onGround = true;

@@ -45,26 +45,27 @@ game version, a stable cached device ID and NetherNet's
 `http://host:port:port` address format. These compatibility adjustments have
 not yet been confirmed against a real dedicated server.
 
-## WebUI: optional vanilla mob assets
+## WebUI: Bedrock entity rendering
 
 ```sh
 npm run prepare-vanilla-packs
 npm run dev:webui
 ```
 
-The preparation script fetches only the required files from pinned Bedrock
-1.26.60 revisions of the [YozakuraStudios Resource Pack][vanilla-rp] and
-[Behavior Pack][vanilla-bp]. Resource-pack cuboids and textures render pigs,
-cows, chickens, zombies, creepers and skeletons. Behavior-pack collision boxes
-set their client-side target bounds. The server still runs the AI and decides
-whether an attack hits. Walk animation follows network movement; Molang,
-render controllers and mob variants are not evaluated. The script also prepares
-Japanese translations for common server messages; core death and join/leave
-messages have built-in fallbacks.
+The preparation script exports models, textures and Japanese translations from the
+pinned Bedrock 1.26.60 [Resource Pack][vanilla-rp]. It requires `tar` when downloading
+the pack; set `MCBE_RESOURCE_PACK_DIR` to use a local extracted copy. Generated
+assets go under `public/vanilla-packs/` in WebUI and desktop. Run preparation
+before building a production bundle that includes the vanilla assets.
 
-Generated assets stay under the ignored `apps/mcbe-rs-webui/public/vanilla-packs/`
-directory. Without them, the WebUI uses its built-in models. Prepare the assets
-before `npm run build:webui` if you want them in a local production build.
+The game view uses server hitboxes, movement, rotation and appearance metadata.
+Player skins are loaded on demand; dropped items, projectiles, vehicles and
+paintings are drawn in the same scene. The server decides gameplay outcomes.
+The renderer supports cuboid models and common render-controller selectors
+(such as variants, babies, tame textures and sheared models). Bedrock's full
+Molang and animation-controller runtime, persona geometry, and server add-on
+visuals are outside this renderer. Entities without compatible assets have a
+built-in fallback.
 The source repositories identify Mojang/Microsoft as the asset owners; check
 their terms before redistributing a build containing the assets.
 

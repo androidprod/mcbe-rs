@@ -3,7 +3,6 @@ import {
   AIR_VISUAL,
   isAirLikeBlockName,
   isLiquidBlockName,
-  normalizeRawBoxes,
   resolveBlockVisual,
   type ResolvedBlockVisual,
 } from "./blockVisuals";
@@ -13,6 +12,8 @@ export type OnlinePaletteEntry = {
   name?: string | null;
   properties?: Record<string, unknown> | null;
   boxes?: number[][] | null;
+  outline_box?: number[] | null;
+  visual_box?: number[] | null;
   break_seconds?: number | null;
 };
 
@@ -135,6 +136,8 @@ export class VoxelWorld {
           entry.boxes,
           fallbackId,
           entry.break_seconds,
+          entry.outline_box,
+          entry.visual_box,
         );
         this.visualCache.set(cacheKey, resolved);
         return resolved;
@@ -205,11 +208,7 @@ export class VoxelWorld {
   }
 
   isSolid(x: number, y: number, z: number): boolean {
-    const id = this.get(x, y, z);
-    if (BLOCKS[id]?.solid) return true;
-    const runtimeId = this.runtimeIdAt(x, y, z);
-    if (runtimeId === null) return false;
-    return this.visualAt(x, y, z).solid;
+    return this.collisionBoxes(x, y, z).length > 0;
   }
 
   collisionBoxes(x: number, y: number, z: number): readonly CollisionBox[] {
@@ -217,6 +216,7 @@ export class VoxelWorld {
     const override = this.collisionOverrides.get(this.index(x, y, z));
     if (override) return override;
     const visual = this.visualAt(x, y, z);
+    if (visual.collisionBoxes) return visual.collisionBoxes;
     if (visual.name === "air" || !visual.solid) return EMPTY_COLLISION;
     if (visual.boxes && visual.boxes.length > 0) return visual.boxes;
     return FULL_BLOCK;
@@ -227,6 +227,7 @@ export class VoxelWorld {
     if (!this.inBounds(x, y, z)) return null;
     const visual = this.visualAt(x, y, z);
     if (visual.name === "air" || visual.kind === "liquid") return null;
+    if (visual.outlineBox) return [visual.outlineBox];
     if (visual.boxes && visual.boxes.length > 0) return visual.boxes;
     if (visual.kind === "torch") return TORCH_TARGET_BOX;
     if (visual.kind === "cross") return CROSS_TARGET_BOX;
@@ -312,7 +313,6 @@ export class VoxelWorld {
     nextRuntime.fill(NO_RUNTIME);
     nextWaterlogged.fill(0);
     this.collisionOverrides.clear();
-    const shapes = new Map<number, readonly CollisionBox[]>();
     this.onlineSpawn = terrain.player
       ? {
           x: ox + terrain.player[0],
@@ -357,24 +357,13 @@ export class VoxelWorld {
           next[index] = id;
           nextRuntime[index] = primaryRuntime;
           nextWaterlogged[index] = isWaterlogged;
+          if (primaryRuntime !== NO_RUNTIME && palette?.[String(primaryRuntime)]?.boxes != null) continue;
           if (symbol === "-") this.collisionOverrides.set(index, BOTTOM_SLAB);
           else if (symbol === "^") this.collisionOverrides.set(index, TOP_SLAB);
           else if (symbol === "=") this.collisionOverrides.set(index, DIRT_PATH);
           else if (".+gu?".includes(symbol)) {
             // Visual proxies must not make passable cells into invisible walls.
             this.collisionOverrides.set(index, EMPTY_COLLISION);
-          } else if (primaryRuntime !== NO_RUNTIME && palette) {
-            let boxes = shapes.get(primaryRuntime);
-            if (!boxes) {
-              const normalized = normalizeRawBoxes(palette[String(primaryRuntime)]?.boxes);
-              if (normalized) {
-                boxes = normalized;
-                shapes.set(primaryRuntime, boxes);
-              }
-            }
-            if (boxes?.length) {
-              this.collisionOverrides.set(index, boxes);
-            }
           }
         }
       }
@@ -419,8 +408,11 @@ export class VoxelWorld {
     const idx = this.index(lx, ly, lz);
 
     if (typeof runtimeId === "number" && Number.isFinite(runtimeId) && paletteEntry) {
-      this.onlinePalette[String(runtimeId >>> 0)] = paletteEntry;
-      this.visualCache.clear();
+      const key = String(runtimeId >>> 0);
+      if (this.onlinePalette[key] !== paletteEntry) {
+        this.onlinePalette[key] = paletteEntry;
+        this.visualCache.clear();
+      }
     }
 
     if (layer > 0) {
@@ -442,18 +434,6 @@ export class VoxelWorld {
     this.cells[idx] = blockId;
     this.runtimeIds[idx] = nextRt;
     this.collisionOverrides.delete(idx);
-    if (nextRt !== NO_RUNTIME) {
-      const entry = paletteEntry ?? this.onlinePalette[String(nextRt)];
-      const normalized = normalizeRawBoxes(entry?.boxes);
-      if (normalized) {
-        this.collisionOverrides.set(idx, normalized);
-      } else {
-        const visual = this.visualAt(lx, ly, lz);
-        if (!visual.solid) {
-          this.collisionOverrides.set(idx, EMPTY_COLLISION);
-        }
-      }
-    }
     return prev;
   }
 

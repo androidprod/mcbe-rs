@@ -1,28 +1,25 @@
 import type { PlayerVitals } from "@mcbe-rs/api-types";
 
 type Stat = "health" | "hunger" | "armor" | "air" | "absorption";
+const statLabels: Record<Stat, string> = {
+  health: "体力",
+  hunger: "空腹度",
+  armor: "防御力",
+  air: "酸素",
+  absorption: "衝撃吸収",
+};
 
 function StatRow({ kind, value, max }: { kind: Stat; value: number; max: number }) {
   const icons =
     kind === "air"
       ? 10
       : Math.min(40, Math.ceil(max / 2));
-  const label =
-    kind === "health"
-      ? "体力"
-      : kind === "hunger"
-        ? "空腹度"
-        : kind === "armor"
-          ? "防御力"
-          : kind === "air"
-            ? "酸素"
-            : "衝撃吸収";
 
   return (
     <div
       className={`ore-survival-stat ore-survival-stat--${kind}`}
       role="img"
-      aria-label={`${label}: ${value} / ${max}`}
+      aria-label={`${statLabels[kind]}: ${value} / ${max}`}
     >
       {Array.from({ length: icons }, (_, index) => {
         if (kind === "air") {
@@ -48,7 +45,7 @@ export function SurvivalHud({
   const health = vitals?.health;
   const maxHealth = vitals?.max_health;
   const hunger = vitals?.hunger;
-  const experience = vitals?.experience;
+  const experience = vitals?.experience == null ? null : Math.min(1, Math.max(0, vitals.experience));
   const level = vitals?.level;
   const armor = vitals?.armor ?? 0;
   const absorption = vitals?.absorption ?? 0;
@@ -62,6 +59,7 @@ export function SurvivalHud({
     experience == null &&
     level == null &&
     armor <= 0 &&
+    absorption <= 0 &&
     !showAir
   ) {
     return null;

@@ -4,14 +4,18 @@ use anyhow::{Context, Result, bail};
 use mcbe_rs_core::events::SessionEvent;
 use mcbe_rs_core::{
     ConnectOptions, Session, chat::ChatText, control::ClientCommand,
-    physics::BlockCollision, state::SessionPhase,
+    physics::{BlockCollision, CollisionWorld}, state::{SessionPhase, SessionStatus},
 };
 use mcbe_rs_types::state::PlayerVitalsDto;
 use mcbe_rs_types::chat::TextMessageDto;
 use mcbe_rs_types::command::{Command, MinePhase, OPERATIONS};
 use mcbe_rs_types::events::SessionEventDto;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, time::{Duration, Instant}};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// The operator chooses the server and identity at startup.
@@ -82,7 +86,279 @@ impl Controller {
                 }
             })),
             Command::BlockState { runtime_id } => {
-                return block_state_record(runtime_id).context("unregistered block hash").context(Failure::NotFound);
+                return block_state_record(runtime_id)
+                    .context("unregistered block hash")
+                    .context(Failure::NotFound);
+            }
+            Command::LoadPacks { paths } => {
+                if paths.is_empty() {
+                    return Err(anyhow::anyhow!("paths must not be empty"))
+                        .context(Failure::Input);
+                }
+                let overlay = tokio::task::spawn_blocking(move || {
+                    mcbe_rs_core::packs::load_and_install_packs(&paths)
+                })
+                .await
+                .context("pack loader task panicked")
+                .context(Failure::Unavailable)?
+                .context(Failure::Input)?;
+                return Ok(pack_overlay_summary_value(&overlay));
+            }
+            Command::GetPacks => {
+                let overlay = mcbe_rs_core::registry::pack_overlay_snapshot();
+                return Ok(pack_overlay_summary_value(&overlay));
+            }
+            Command::EntityHitbox { kind } => {
+                return entity_hitbox_record(&kind)
+                    .context("unknown entity kind")
+                    .context(Failure::NotFound);
+            }
+            Command::LevelBlock {
+                world_dir,
+                position,
+                dimension,
+            } => {
+                let dim = dimension.unwrap_or_else(|| "overworld".to_owned());
+                let info = tokio::task::spawn_blocking(move || {
+                    mcbe_rs_core::level_world::inspect_level_block(
+                        std::path::Path::new(&world_dir),
+                        position,
+                        &dim,
+                    )
+                })
+                .await
+                .context("level reader task panicked")
+                .context(Failure::Unavailable)?
+                .context(Failure::Input)?;
+                return serde_json::to_value(info).context("failed to serialize level block");
+            }
+            Command::ExecuteSequence {
+                steps,
+                stop_on_error,
+                step_delay_ms,
+                timeout_ms,
+            } => {
+                if steps.is_empty() || steps.len() > 64 {
+                    return Err(anyhow::anyhow!("steps must contain 1..=64 commands"))
+                        .context(Failure::Input);
+                }
+                let stop_err = stop_on_error.unwrap_or(true);
+                let delay = Duration::from_millis(step_delay_ms.unwrap_or(0).min(5_000));
+                let budget = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(100, 120_000));
+                let started = Instant::now();
+                let mut parsed: Vec<(String, Command)> = Vec::with_capacity(steps.len());
+                for (idx, raw) in steps.into_iter().enumerate() {
+                    let op = raw
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let step_cmd: Command = serde_json::from_value(raw)
+                        .with_context(|| format!("invalid command at step {idx}"))
+                        .context(Failure::Input)?;
+                    if matches!(step_cmd, Command::ExecuteSequence { .. }) {
+                        return Err(anyhow::anyhow!(
+                            "nested execute_sequence is not allowed (step {idx})"
+                        ))
+                        .context(Failure::Input);
+                    }
+                    parsed.push((op, step_cmd));
+                }
+                let total_steps = parsed.len();
+                let mut results = Vec::with_capacity(total_steps);
+                let mut overall_status = "completed";
+                for (index, (op, step_cmd)) in parsed.into_iter().enumerate() {
+                    if started.elapsed() >= budget {
+                        overall_status = "timed_out";
+                        break;
+                    }
+                    let step_start = Instant::now();
+                    let remaining = budget.saturating_sub(started.elapsed());
+                    let step_res =
+                        tokio::time::timeout(remaining, Box::pin(self.call(step_cmd))).await;
+                    let step_ms = step_start.elapsed().as_millis() as u64;
+                    match step_res {
+                        Ok(Ok(val)) => {
+                            results.push(json!({
+                                "index": index,
+                                "op": op,
+                                "status": "completed",
+                                "duration_ms": step_ms,
+                                "result": val
+                            }));
+                        }
+                        Ok(Err(err)) => {
+                            results.push(json!({
+                                "index": index,
+                                "op": op,
+                                "status": "failed",
+                                "duration_ms": step_ms,
+                                "error": format!("{err:#}")
+                            }));
+                            overall_status = "failed";
+                            if stop_err {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            results.push(json!({
+                                "index": index,
+                                "op": op,
+                                "status": "timed_out",
+                                "duration_ms": step_ms,
+                                "error": "sequence timeout exceeded"
+                            }));
+                            overall_status = "timed_out";
+                            break;
+                        }
+                    }
+                    if !delay.is_zero() && index + 1 < total_steps && started.elapsed() < budget {
+                        tokio::time::sleep(delay.min(budget.saturating_sub(started.elapsed())))
+                            .await;
+                    }
+                }
+                return Ok(json!({
+                    "completed": overall_status == "completed",
+                    "status": overall_status,
+                    "total_steps": total_steps,
+                    "executed_steps": results.len(),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "steps": results
+                }));
+            }
+            Command::WaitUntil {
+                condition,
+                item,
+                count,
+                value,
+                position,
+                distance,
+                timeout_ms,
+                poll_interval_ms,
+            } => {
+                let cond = condition.trim().to_ascii_lowercase();
+                if !matches!(
+                    cond.as_str(),
+                    "connected"
+                        | "initialized"
+                        | "on_ground"
+                        | "not_mining"
+                        | "mining_idle"
+                        | "navigation_idle"
+                        | "container_open"
+                        | "container_closed"
+                        | "item_count_at_least"
+                        | "health_at_least"
+                        | "health_at_most"
+                        | "near_position"
+                ) {
+                    return Err(anyhow::anyhow!("unsupported wait_until condition `{condition}`"))
+                        .context(Failure::Input);
+                }
+                let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(50, 60_000));
+                let interval = Duration::from_millis(poll_interval_ms.unwrap_or(100).clamp(50, 2_000));
+                let started = Instant::now();
+                let mut checks = 0u32;
+                let mut last_state = Value::Null;
+                loop {
+                    checks += 1;
+                    let matched = match cond.as_str() {
+                        "connected" | "initialized" => {
+                            let st = Box::pin(self.call(Command::Observation)).await?;
+                            let is_conn = st["connected"].as_bool().unwrap_or(false);
+                            let is_init = st["phase"].as_str() == Some("Initialized");
+                            last_state = json!({"connected": is_conn, "phase": st["phase"]});
+                            if cond == "connected" { is_conn } else { is_conn && is_init }
+                        }
+                        "on_ground" => {
+                            let st = Box::pin(self.call(Command::GetPlayerPosition)).await?;
+                            last_state = st.clone();
+                            st["on_ground"].as_bool().unwrap_or(false)
+                        }
+                        "not_mining" | "mining_idle" => {
+                            let st = Box::pin(self.call(Command::GetActionStatus)).await?;
+                            last_state = st.clone();
+                            st["mining"].is_null()
+                        }
+                        "navigation_idle" => {
+                            let st = Box::pin(self.call(Command::GetNavigationStatus)).await?;
+                            last_state = st.clone();
+                            !st["active"].as_bool().unwrap_or(false)
+                        }
+                        "container_open" | "container_closed" => {
+                            let st = Box::pin(self.call(Command::GetContainerContents)).await?;
+                            last_state = st.clone();
+                            let open = st["open"].as_bool().unwrap_or(false);
+                            if cond == "container_open" { open } else { !open }
+                        }
+                        "item_count_at_least" => {
+                            let st = Box::pin(self.call(Command::GetInventorySummary)).await?;
+                            last_state = st.clone();
+                            let target = item.as_deref().unwrap_or("").to_ascii_lowercase();
+                            let need = u64::from(count.unwrap_or(1));
+                            let total: u64 = st["by_item"]
+                                .as_object()
+                                .map(|map| {
+                                    map.iter()
+                                        .filter(|(name, _)| {
+                                            target.is_empty()
+                                                || name.to_ascii_lowercase().contains(&target)
+                                        })
+                                        .filter_map(|(_, entry)| entry["count"].as_u64())
+                                        .sum()
+                                })
+                                .unwrap_or(0);
+                            total >= need
+                        }
+                        "health_at_least" | "health_at_most" => {
+                            let st = Box::pin(self.call(Command::GetPlayerVitals)).await?;
+                            last_state = st.clone();
+                            let hp = st["vitals"]["health"].as_f64().unwrap_or(0.0) as f32;
+                            let threshold = value.unwrap_or(10.0);
+                            if cond == "health_at_least" { hp >= threshold } else { hp <= threshold }
+                        }
+                        "near_position" => {
+                            let target = position
+                                .context("near_position requires `position: [x, y, z]`")
+                                .context(Failure::Input)?;
+                            let st = Box::pin(self.call(Command::GetPlayerPosition)).await?;
+                            last_state = st.clone();
+                            let max_d = distance.unwrap_or(2.0).max(0.1);
+                            if let Some(arr) = st["feet"].as_array()
+                                && arr.len() == 3
+                            {
+                                let dx = arr[0].as_f64().unwrap_or(0.0) as f32 - target[0];
+                                let dy = arr[1].as_f64().unwrap_or(0.0) as f32 - target[1];
+                                let dz = arr[2].as_f64().unwrap_or(0.0) as f32 - target[2];
+                                (dx * dx + dy * dy + dz * dz).sqrt() <= max_d
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        return Ok(json!({
+                            "matched": true,
+                            "timed_out": false,
+                            "condition": cond,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "checks": checks,
+                            "last_state": last_state
+                        }));
+                    }
+                    if started.elapsed() >= timeout {
+                        return Ok(json!({
+                            "matched": false,
+                            "timed_out": true,
+                            "condition": cond,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "checks": checks,
+                            "last_state": last_state
+                        }));
+                    }
+                    tokio::time::sleep(interval.min(timeout.saturating_sub(started.elapsed()))).await;
+                }
             }
             other => other,
         };
@@ -103,14 +379,31 @@ impl Controller {
 }
 
 fn block_state_record(id: u32) -> Option<Value> {
-    let state = mcbe_rs_core::registry::state(id)?;
-    Some(json!({
+    let state = mcbe_rs_core::registry::resolve_block(id)?;
+    let mut obj = json!({
         "id": id,
         "name": state.name,
         "properties": state.properties,
-        "boxes": mcbe_rs_core::registry::boxes(state.shape),
-        "break_seconds": mcbe_rs_core::registry::empty_hand_break_seconds(&state.name)
-    }))
+        "boxes": state.collision_boxes,
+        "outline_box": state.outline_box,
+        "visual_box": state.visual_box,
+        "hardness": state.hardness,
+        "friction": state.friction,
+        "is_solid": state.is_solid,
+        "requires_correct_tool": state.requires_correct_tool,
+        "light_dampening": state.light_dampening,
+        "light_emission": state.light_emission,
+        "can_contain_liquid": state.can_contain_liquid,
+        "break_seconds": state.break_seconds,
+        "source": state.source
+    });
+    if let Some(gid) = state.geometry_id {
+        obj["geometry_id"] = json!(gid);
+    }
+    if let Some(cs) = state.culling_shape {
+        obj["culling_shape"] = json!(cs);
+    }
+    Some(obj)
 }
 
 pub fn block_state_json(id: u32) -> std::result::Result<Value, Value> {
@@ -121,6 +414,45 @@ pub fn block_state_json(id: u32) -> std::result::Result<Value, Value> {
             "code": "not_found",
             "registry_size": mcbe_rs_core::registry::state_count()
         }))
+}
+
+fn entity_hitbox_record(kind: &str) -> Option<Value> {
+    let hb = mcbe_rs_core::registry::resolve_entity_hitbox(kind)?;
+    serde_json::to_value(hb).ok()
+}
+
+pub fn entity_hitbox_json(kind: &str) -> std::result::Result<Value, Value> {
+    entity_hitbox_record(kind)
+        .map(|hitbox| json!({"result": hitbox}))
+        .ok_or_else(|| json!({
+            "error": "unknown entity kind",
+            "code": "not_found"
+        }))
+}
+
+fn pack_overlay_summary_value(overlay: &mcbe_rs_core::registry::PackOverlay) -> Value {
+    let mut block_names: Vec<&str> = overlay.blocks_by_name.keys().map(String::as_str).collect();
+    block_names.sort_unstable();
+    let mut shape_names: Vec<&str> = overlay.voxel_shapes.keys().map(String::as_str).collect();
+    shape_names.sort_unstable();
+    let mut entity_names: Vec<&str> = overlay.entities.keys().map(String::as_str).collect();
+    entity_names.sort_unstable();
+    let mut geometry_names: Vec<&str> = overlay.geometries.keys().map(String::as_str).collect();
+    geometry_names.sort_unstable();
+    json!({
+        "packs": overlay.loaded_packs,
+        "custom_block_states": overlay.block_states.len(),
+        "custom_blocks": block_names,
+        "voxel_shapes": shape_names,
+        "entities": entity_names,
+        "geometries": geometry_names,
+        "diagnostics": overlay.diagnostics
+    })
+}
+
+pub fn packs_summary_json() -> Value {
+    let overlay = mcbe_rs_core::registry::pack_overlay_snapshot();
+    json!({"result": pack_overlay_summary_value(&overlay)})
 }
 
 fn to_event_dto(event: &SessionEvent) -> Option<SessionEventDto> {
@@ -174,6 +506,12 @@ fn to_event_dto(event: &SessionEvent) -> Option<SessionEventDto> {
         }
         SessionEvent::EntityDied { runtime_id } => {
             Some(SessionEventDto::EntityDied { runtime_id: runtime_id.to_string() })
+        }
+        SessionEvent::EntityHurt { runtime_id } => {
+            Some(SessionEventDto::EntityHurt { runtime_id: runtime_id.to_string() })
+        }
+        SessionEvent::EntityAnimated { runtime_id, action } => {
+            Some(SessionEventDto::EntityAnimated { runtime_id: runtime_id.to_string(), action: action.clone() })
         }
         SessionEvent::CommandOutput { request_id, success_count, messages } => {
             Some(SessionEventDto::CommandOutput {
@@ -305,17 +643,32 @@ mod terrain_tests {
         assert_eq!(terrain_anchor(-4.01), -8);
         assert_eq!(terrain_anchor(4.0), 8);
     }
+
+    #[test]
+    fn transient_reconnect_error_classifier_matches_session_teardown_races() {
+        assert!(super::is_transient_reconnect_error(&anyhow::anyhow!(
+            "server disconnected while waiting for login status: reason=LoggedInOtherLocation"
+        )));
+        assert!(super::is_transient_reconnect_error(&anyhow::anyhow!(
+            "NetherNet connection timed out"
+        )));
+        assert!(!super::is_transient_reconnect_error(&anyhow::anyhow!(
+            "no cached account"
+        )));
+    }
 }
 
 fn collision_name(collision: BlockCollision) -> &'static str {
     match collision {
         BlockCollision::Air => "air",
         BlockCollision::Passable => "passable",
+        BlockCollision::Fluid => "fluid",
         BlockCollision::Solid => "solid",
         BlockCollision::DirtPath => "dirt_path",
         BlockCollision::BottomSlab => "bottom_slab",
         BlockCollision::TopSlab => "top_slab",
         BlockCollision::Shape(_) => "shape",
+        BlockCollision::Dynamic(_) => "dynamic",
         BlockCollision::Unknown => "unknown",
     }
 }
@@ -360,20 +713,30 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
                                         if s.blocks().uses_hashed_ids() {
                                             for &id in ids.iter().flatten() {
                                                 if let Some(state) =
-                                                    mcbe_rs_core::registry::state(id)
+                                                    mcbe_rs_core::registry::resolve_block(id)
                                                 {
+                                                    let is_air = state.name == "minecraft:air";
+                                                    let state_name = if visible.is_none() && !is_air {
+                                                        Some(state.name.clone())
+                                                    } else {
+                                                        None
+                                                    };
                                                     palette.entry(id).or_insert_with(|| {
                                                         json!({
                                                             "name": state.name,
                                                             "properties": state.properties,
-                                                            "boxes": mcbe_rs_core::registry::boxes(state.shape),
-                                                            "break_seconds": mcbe_rs_core::registry::empty_hand_break_seconds(&state.name)
+                                                            "boxes": state.collision_boxes,
+                                                            "outline_box": state.outline_box,
+                                                            "visual_box": state.visual_box,
+                                                            "hardness": state.hardness,
+                                                            "friction": state.friction,
+                                                            "is_solid": state.is_solid,
+                                                            "break_seconds": state.break_seconds,
+                                                            "source": state.source
                                                         })
                                                     });
-                                                    if visible.is_none()
-                                                        && state.name != "minecraft:air"
-                                                    {
-                                                        visible = Some(state.name.as_str());
+                                                    if state_name.is_some() {
+                                                        visible = state_name;
                                                     }
                                                 }
                                             }
@@ -385,7 +748,7 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
                                             ids.as_ref().is_some_and(|ids| !ids.is_empty());
                                         cells.push(ids);
                                         if matches!(
-                                            visible,
+                                            visible.as_deref(),
                                             Some(
                                                 "minecraft:short_grass"
                                                     | "minecraft:tall_grass"
@@ -395,7 +758,7 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
                                         ) {
                                             return 'g';
                                         }
-                                        if visible == Some("minecraft:grass_block") {
+                                        if visible.as_deref() == Some("minecraft:grass_block") {
                                             return 'b';
                                         }
                                         match collision {
@@ -406,7 +769,8 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
                                             BlockCollision::Air if visible.is_some() => '+',
                                             BlockCollision::Air => '.',
                                             BlockCollision::Passable => '+',
-                                            BlockCollision::Shape(_) => 's',
+                                            BlockCollision::Fluid => '~',
+                                            BlockCollision::Shape(_) | BlockCollision::Dynamic(_) => 's',
                                             BlockCollision::Unknown
                                                 if s.blocks().uses_hashed_ids() && known_ids =>
                                             {
@@ -443,48 +807,7 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
     } else {
         None
     };
-    let mut actors: Vec<_> = feet.map_or_else(Vec::new, |(x, y, z)| {
-        let mut nearby: Vec<_> = s
-            .remote_actors()
-            .filter_map(|actor| {
-                let (ax, ay, az) = actor.feet;
-                let dist = ((ax - x).powi(2) + (ay - y).powi(2) + (az - z).powi(2)).sqrt();
-                let cat = actor.category().as_str();
-                let priority = matches!(cat, "boss" | "crystal" | "player");
-                (priority || (dist <= 96.0 && (ay - y).abs() <= 96.0)).then_some((
-                    !priority,
-                    dist,
-                    actor,
-                ))
-            })
-            .collect();
-        nearby.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        nearby
-            .into_iter()
-            .take(256)
-            .map(|(_, dist, actor)| {
-                let (hw, h) = actor.dimensions();
-                let identity = s.remote_player_identity(actor.runtime_id);
-                json!({
-                    "runtime_id": actor.runtime_id.to_string(),
-                    "kind": actor.kind.as_str(),
-                    "category": actor.category().as_str(),
-                    "name": identity.map(|(name, _)| name),
-                    "uuid": identity.map(|(_, uuid)| uuid.to_string()),
-                    "feet": actor.feet,
-                    "velocity": actor.velocity,
-                    "yaw": actor.yaw,
-                    "health": actor.health,
-                    "max_health": actor.max_health,
-                    "dimensions": [hw * 2.0, h],
-                    "distance": (dist * 100.0).round() / 100.0
-                })
-            })
-            .collect()
-    });
-    if actors.capacity() > 256 {
-        actors.shrink_to_fit();
-    }
+    let actors = feet.map_or_else(Vec::new, |center| s.render_entities(center));
     let mut payload = json!({
         "connected": true,
         "phase": format!("{:?}", snap.phase),
@@ -500,11 +823,17 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
         "drive_unavailable": s.drive_unavailable_reason(),
         "may_fly": s.may_fly(),
         "flying": s.flying(),
+        "flight_control": s.supports_flight(),
         "can_mine": s.supports_mining(),
+        "can_place": s.supports_placement(),
+        "instant_mine": s.is_creative(),
+        "adventure_blocks": s.adventure_block_permissions(),
         "dimension": s.dimension(),
         "game_mode": s.game_mode_name(),
         "player_box": s.player_aabb(),
         "vitals": s.player_vitals(),
+        "boss_bars": s.boss_bars(),
+        "scoreboard_sidebar": s.scoreboard_sidebar(),
         "difficulty": s.difficulty(),
         "last_server_time": s.last_server_time(),
         "inventory": s.inventory(),
@@ -521,15 +850,149 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
     payload
 }
 
+fn is_transient_reconnect_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("LoggedInOtherLocation")
+        || msg.contains("Disconnected")
+        || msg.contains("ConnectionLost")
+        || msg.contains("ZombieConnection")
+        || msg.contains("NetherNet")
+        || msg.contains("timed out")
+        || msg.contains("Timeout")
+        || msg.contains("ConnectionClosed")
+        || msg.contains("server query")
+}
+
+async fn login_with_reconnect_retry(server: SocketAddr, login: &Login) -> Result<Session> {
+    let backoffs = [Duration::from_millis(1000), Duration::from_millis(2000)];
+    let mut attempt = 0;
+    loop {
+        match login_to(server, login).await {
+            Ok(session) => return Ok(session),
+            Err(err) if attempt < backoffs.len() && is_transient_reconnect_error(&err) => {
+                tokio::time::sleep(backoffs[attempt]).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 async fn operate(
     cmd: Command,
     session: &mut Option<Session>,
     server: SocketAddr,
     login: &Login,
     last_error: &mut Option<String>,
+    last_action: &Option<Value>,
+    action_history: &VecDeque<Value>,
     events: &broadcast::Sender<SessionEventDto>,
 ) -> Result<Value> {
     match cmd {
+        Command::GetActionResult => {
+            return Ok(last_action
+                .clone()
+                .unwrap_or_else(|| json!({"has_result": false})));
+        }
+        Command::GetActionHistory { limit } => {
+            let cap = usize::from(limit.unwrap_or(50).min(256));
+            let items: Vec<Value> = action_history.iter().rev().take(cap).cloned().collect();
+            return Ok(json!({
+                "total_recorded": action_history.len(),
+                "count": items.len(),
+                "history": items
+            }));
+        }
+        Command::GetActionStatus => {
+            let Some(s) = session else {
+                return Ok(json!({
+                    "connected": false,
+                    "active": false,
+                    "last_action": last_action
+                }));
+            };
+            let mining = s.mining_target().map(|(pos, face)| json!({"position": pos, "face": face}));
+            let navigation = s.navigation_active();
+            let using_item = s.is_using_item();
+            let driving = s.drive_axes().is_some();
+            let repeat_interaction = s.has_repeat_interaction();
+            let tracked = s.tracked_entity_summary();
+            let active = mining.is_some()
+                || navigation
+                || using_item
+                || driving
+                || repeat_interaction
+                || tracked.is_some();
+            return Ok(json!({
+                "connected": true,
+                "active": active,
+                "mining": mining,
+                "navigation_active": navigation,
+                "using_item": using_item,
+                "driving": driving,
+                "repeat_interaction": repeat_interaction,
+                "tracked_entity": tracked,
+                "last_action": last_action
+            }));
+        }
+        Command::SubscribeEvents { types, since_seq, limit } => {
+            return Ok(json!({
+                "subscribed": true,
+                "types": types.unwrap_or_default(),
+                "since_seq": since_seq.unwrap_or(0),
+                "limit": limit.unwrap_or(64),
+                "available_events": [
+                    "text_received", "status_changed", "disconnected", "phase_changed",
+                    "player_changed", "world_reset", "inventory_content_received",
+                    "inventory_updated", "vitals_changed", "respawning_changed",
+                    "motion_updated", "local_swing", "time_updated",
+                    "sub_chunks_received", "block_updated", "events_lagged",
+                    "entity_spawned", "entity_removed", "entity_died",
+                    "entity_hurt", "entity_animated",
+                    "item_spawned", "item_picked_up", "command_output"
+                ]
+            }));
+        }
+        Command::GetDebugState => {
+            let packs = mcbe_rs_core::registry::pack_overlay_snapshot();
+            let Some(s) = session else {
+                return Ok(json!({
+                    "connected": false,
+                    "protocol_version": mcbe_rs_core::PROTOCOL_VERSION,
+                    "game_version": mcbe_rs_core::GAME_VERSION,
+                    "registry_states": mcbe_rs_core::registry::state_count(),
+                    "loaded_packs": packs.loaded_packs.len(),
+                    "last_error": last_error
+                }));
+            };
+            let snap = s.snapshot();
+            let (actors_count, items_count) = s.tracked_counts();
+            return Ok(json!({
+                "connected": true,
+                "phase": format!("{:?}", snap.phase),
+                "client_tick": s.client_tick(),
+                "loaded_sub_chunks": snap.loaded_sub_chunks,
+                "protocol_version": mcbe_rs_core::PROTOCOL_VERSION,
+                "game_version": mcbe_rs_core::GAME_VERSION,
+                "registry_states": mcbe_rs_core::registry::state_count(),
+                "loaded_packs": packs.loaded_packs.len(),
+                "custom_block_states": packs.block_states.len(),
+                "last_error": last_error,
+                "player_box": s.player_aabb(),
+                "feet": s.simulated_position().map(|m| m.feet),
+                "eye": s.eye_position(),
+                "on_ground": s.simulated_position().map(|m| m.on_ground),
+                "walking_blocked": s.walking_blocked(),
+                "drive_unavailable": s.drive_unavailable_reason(),
+                "mining_target": s.mining_target().map(|(pos, face)| json!({"position": pos, "face": face})),
+                "navigation_active": s.navigation_active(),
+                "tracked_actors_count": actors_count,
+                "tracked_items_count": items_count,
+                "camera_mode": s.camera_mode(),
+                "dimension": s.dimension(),
+                "game_mode": s.game_mode_name()
+            }));
+        }
         Command::Status => {
             let Some(s) = session else {
                 return Ok(json!({"connected":false,"last_error":last_error}));
@@ -543,6 +1006,11 @@ async fn operate(
             Ok(build_status_payload(s, false))
         }
         Command::Connect => {
+            if session.as_ref().is_some_and(|s| s.status() != SessionStatus::Active)
+                && let Some(mut stale) = session.take()
+            {
+                stale.disconnect_and_close().await;
+            }
             if session.is_none() {
                 *session = Some(login_to(server, login).await.context(Failure::Login)?);
             }
@@ -550,22 +1018,26 @@ async fn operate(
             Ok(json!({"connected":true}))
         }
         Command::Disconnect => {
-            if let Some(s) = session.take() {
-                s.close().await;
+            if let Some(mut s) = session.take() {
+                s.disconnect_and_close().await;
             }
             Ok(json!({"connected":false}))
         }
         Command::Reconnect => {
-            if let Some(s) = session.take() {
-                s.close().await;
+            let had_session = session.is_some();
+            if let Some(mut s) = session.take() {
+                s.disconnect_and_close().await;
+            }
+            if had_session {
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
             *last_error = None;
-            *session = Some(login_to(server, login).await.context(Failure::Login)?);
+            *session = Some(login_with_reconnect_retry(server, login).await.context(Failure::Login)?);
             Ok(json!({"connected":true}))
         }
         Command::ClearAccount => {
-            if let Some(s) = session.take() {
-                s.close().await;
+            if let Some(mut s) = session.take() {
+                s.disconnect_and_close().await;
             }
             *last_error = None;
             mcbe_rs_core::storage::clear_default_account()?;
@@ -623,17 +1095,27 @@ async fn operate(
                     let ids_slice = ids.as_deref().unwrap_or_default();
                     let collision = collision_name(s.blocks().collision_for_ids(ids_slice));
                     let primary = ids_slice.iter().copied().find(|&id| {
-                        mcbe_rs_core::registry::state(id).is_none_or(|st| st.name != "minecraft:air")
+                        mcbe_rs_core::registry::resolve_block(id)
+                            .is_none_or(|st| st.name != "minecraft:air")
                     }).or_else(|| ids_slice.first().copied());
-                    let state = primary.and_then(mcbe_rs_core::registry::state);
+                    let state = primary.and_then(mcbe_rs_core::registry::resolve_block);
                     return Ok(json!({
                         "position": [x, y, z],
                         "loaded": loaded,
                         "runtime_ids": ids,
-                        "name": state.map(|st| st.name.as_str()),
-                        "properties": state.map(|st| &st.properties),
-                        "boxes": state.and_then(|st| mcbe_rs_core::registry::boxes(st.shape)),
-                        "break_seconds": state.map(|st| mcbe_rs_core::registry::empty_hand_break_seconds(&st.name)),
+                        "name": state.as_ref().map(|st| st.name.as_str()),
+                        "properties": state.as_ref().map(|st| &st.properties),
+                        "boxes": state.as_ref().map(|st| &st.collision_boxes),
+                        "outline_box": state.as_ref().and_then(|st| st.outline_box),
+                        "visual_box": state.as_ref().and_then(|st| st.visual_box),
+                        "hardness": state.as_ref().map(|st| st.hardness),
+                        "friction": state.as_ref().map(|st| st.friction),
+                        "is_solid": state.as_ref().map(|st| st.is_solid),
+                        "requires_correct_tool": state.as_ref().map(|st| st.requires_correct_tool),
+                        "light_dampening": state.as_ref().map(|st| st.light_dampening),
+                        "light_emission": state.as_ref().map(|st| st.light_emission),
+                        "break_seconds": state.as_ref().map(|st| st.break_seconds),
+                        "source": state.as_ref().map(|st| st.source),
                         "collision": collision
                     }));
                 }
@@ -677,20 +1159,37 @@ async fn operate(
                                     break 'scan;
                                 }
                                 let collision = collision_name(s.blocks().collision_for_ids(&ids));
+                                let vis = s.inspect_block_visibility([bx, by, bz]);
                                 found.push(json!({
                                     "position": [bx, by, bz],
                                     "runtime_id": id,
                                     "name": name,
-                                    "collision": collision
+                                    "collision": collision,
+                                    "distance": vis.distance.map(|d| (d * 100.0).round() / 100.0),
+                                    "visible": vis.visible,
+                                    "mineable": vis.mineable,
+                                    "face": vis.face
                                 }));
                             }
                         }
                     }
+                    // Mineable (visible within 3 blocks) first, nearest first.
+                    found.sort_by(|a, b| {
+                        let key = |v: &serde_json::Value| {
+                            (!v["mineable"].as_bool().unwrap_or(false), v["distance"].as_f64().unwrap_or(f64::MAX))
+                        };
+                        let (ma, da) = key(a);
+                        let (mb, db) = key(b);
+                        ma.cmp(&mb).then(da.total_cmp(&db))
+                    });
+                    let mineable_count = found.iter().filter(|v| v["mineable"] == true).count();
                     return Ok(json!({
                         "center": center,
                         "radius": r,
                         "height": h,
                         "count": found.len(),
+                        "mineable_count": mineable_count,
+                        "mining_reach": mcbe_rs_core::MINING_REACH,
                         "truncated": truncated,
                         "blocks": found
                     }));
@@ -712,7 +1211,7 @@ async fn operate(
                 Command::Drive { x, z, pitch, yaw, sprint, sneak } => {
                     s.drive_with_options(x, z, pitch, yaw, sprint, sneak).context(Failure::Input)?;
                     return Ok(json!({
-                        "eye": s.simulated_position().map(|motion| motion.eye_position())
+                        "eye": s.simulated_eye_position()
                             .or_else(|| s.player().map(|player| player.position)),
                         "grounded": s.simulated_position().map(|motion| motion.on_ground),
                         "blocked": s.walking_blocked(),
@@ -826,6 +1325,15 @@ async fn operate(
                         None => Ok(s.navigation_status()),
                     };
                 }
+                Command::PlanPath3d { target } => {
+                    return s.plan_path_3d(target);
+                }
+                Command::Navigate3d { target } => {
+                    return match target {
+                        Some(target) => s.navigate_3d(target),
+                        None => Ok(s.navigation_status()),
+                    };
+                }
                 Command::GetBiome { position } => {
                     return Ok(s.blocks().biome_info(position));
                 }
@@ -900,6 +1408,11 @@ async fn operate(
                     s.place_block(position, face, click, slot).context(Failure::Input)?;
                     let _ = events.send(SessionEventDto::LocalSwing);
                 }
+                Command::JumpPlaceBlock { slot } => {
+                    let position = s.jump_place_block(slot)?;
+                    let _ = events.send(SessionEventDto::LocalSwing);
+                    return Ok(json!({"accepted": true, "status": "queued", "position": position}));
+                }
                 Command::UseItem { slot, position, face, click } => {
                     s.use_item(slot, position, face, click).await?;
                     let _ = events.send(SessionEventDto::LocalSwing);
@@ -907,15 +1420,101 @@ async fn operate(
                 Command::ReleaseItem { slot, consume } => {
                     s.release_item(slot, consume.unwrap_or(false)).await?;
                 }
-                Command::Mine { phase, position, face } => {
-                    s.mine(phase, position, face).context(Failure::Input)?;
-                    if matches!(phase, MinePhase::Start | MinePhase::Finish) {
-                        let _ = events.send(SessionEventDto::LocalSwing);
+                Command::Mine { phase, position, face, aim, enforce_reach } => {
+                    let phase = phase.unwrap_or(MinePhase::Start);
+                    let auto_aim = aim.unwrap_or(true);
+                    let strict = enforce_reach.unwrap_or(true);
+                    match phase {
+                        MinePhase::Abort => {
+                            let aborted = s.cancel_mining().context(Failure::Input)?;
+                            return Ok(json!({
+                                "accepted": true,
+                                "mining": false,
+                                "aborted": aborted,
+                                "phase": phase
+                            }));
+                        }
+                        MinePhase::Finish => {
+                            let Some((pos, resolved_face)) = position
+                                .map(|p| {
+                                    let f = face
+                                        .or_else(|| {
+                                            s.mining_target()
+                                                .filter(|(cur, _)| *cur == p)
+                                                .map(|(_, f)| f)
+                                        })
+                                        .unwrap_or_else(|| {
+                                            s.preferred_mine_face(
+                                                p,
+                                                if strict { mcbe_rs_core::MINING_REACH } else { 16.0 },
+                                            )
+                                        });
+                                    (p, f)
+                                })
+                                .or_else(|| s.mining_target().map(|(p, f)| (p, face.unwrap_or(f))))
+                            else {
+                                return Ok(json!({
+                                    "accepted": true,
+                                    "mining": false,
+                                    "finished": false,
+                                    "phase": phase,
+                                    "reason": "not_mining"
+                                }));
+                            };
+                            s.mine_with_options(MinePhase::Finish, pos, resolved_face, auto_aim, strict)
+                                .context(Failure::Input)?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "accepted": true,
+                                "mining": false,
+                                "finished": true,
+                                "phase": phase,
+                                "position": pos,
+                                "face": resolved_face
+                            }));
+                        }
+                        MinePhase::Start => {
+                            let (pos, resolved_face) = if let Some(p) = position {
+                                let f = face.unwrap_or_else(|| {
+                                    s.preferred_mine_face(
+                                        p,
+                                        if strict { mcbe_rs_core::MINING_REACH } else { 16.0 },
+                                    )
+                                });
+                                (p, f)
+                            } else {
+                                let dist = if strict { mcbe_rs_core::MINING_REACH } else { 5.0 };
+                                match s.raycast(dist).context(Failure::Input)? {
+                                    mcbe_rs_core::session::RaycastHit::Block { position, face: hit_face, .. } => {
+                                        (position, face.unwrap_or(hit_face))
+                                    }
+                                    _ => {
+                                        return Ok(json!({
+                                            "accepted": false,
+                                            "mining": false,
+                                            "phase": phase,
+                                            "reason": "no_block_in_view"
+                                        }));
+                                    }
+                                }
+                            };
+                            s.mine_with_options(MinePhase::Start, pos, resolved_face, auto_aim, strict)
+                                .context(Failure::Input)?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "accepted": true,
+                                "mining": !s.is_creative(),
+                                "instant": s.is_creative(),
+                                "phase": phase,
+                                "position": pos,
+                                "face": resolved_face
+                            }));
+                        }
                     }
                 }
-                Command::Attack { runtime_id } => {
+                Command::Attack { runtime_id, enforce_reach } => {
                     let id = runtime_id.parse::<u64>().context(Failure::Input)?;
-                    s.attack(id).await?;
+                    s.attack_with_options(id, enforce_reach.unwrap_or(true)).await?;
                     let _ = events.send(SessionEventDto::LocalSwing);
                 }
                 Command::InteractActor { runtime_id } => {
@@ -939,16 +1538,24 @@ async fn operate(
                     count,
                     destination_slot,
                     filter,
-                } => {
-                    return s
-                        .craft(
+                } =>  {
+                    let mut forward = Vec::new();
+                    let res = s
+                        .craft_with_events(
                             item.as_deref(),
                             recipe_network_id,
                             count,
                             destination_slot,
                             filter.as_deref(),
+                            &mut forward,
                         )
                         .await;
+                    for ev in forward {
+                        if let Some(dto) = to_event_dto(&ev) {
+                            let _ = events.send(dto);
+                        }
+                    }
+                    return res;
                 }
                 Command::DropItem {
                     slot,
@@ -1097,6 +1704,1127 @@ async fn operate(
                 Command::CheckDragonDefeated => {
                     return Ok(s.check_dragon_defeated());
                 }
+                Command::GetCameraState => {
+                    let rot = s.view_rotation();
+                    return Ok(json!({
+                        "pitch": rot.map(|(p, _)| p),
+                        "yaw": rot.map(|(_, y)| y),
+                        "eye_position": s.eye_position(),
+                        "look_direction": s.look_direction_vec(),
+                        "mode": s.camera_mode()
+                    }));
+                }
+                Command::SetCameraMode { mode } => {
+                    let active = s.set_camera_mode(&mode).context(Failure::Input)?;
+                    return Ok(json!({"mode": active}));
+                }
+                Command::LookDelta { delta_pitch, delta_yaw } => {
+                    if !delta_pitch.is_finite() || !delta_yaw.is_finite() {
+                        anyhow::bail!(Failure::Input);
+                    }
+                    let (cur_pitch, cur_yaw) = s.view_rotation().unwrap_or((0.0, 0.0));
+                    let pitch = (cur_pitch + delta_pitch).clamp(-90.0, 90.0);
+                    let yaw = (cur_yaw + delta_yaw).rem_euclid(360.0);
+                    let look = ClientCommand::Look { pitch, yaw };
+                    look.validate().context(Failure::Input)?;
+                    s.apply(look)?;
+                    return Ok(json!({"pitch": pitch, "yaw": yaw}));
+                }
+                Command::Sprint { enabled } => {
+                    s.set_sprinting(enabled);
+                    return Ok(json!({"sprinting": s.is_sprinting()}));
+                }
+                Command::Sneak { enabled } => {
+                    s.set_sneaking(enabled);
+                    return Ok(json!({"sneaking": s.is_sneaking()}));
+                }
+                Command::DriveLocal { forward, strafe, pitch, yaw, sprint, sneak } => {
+                    if !forward.is_finite() || !strafe.is_finite()
+                        || !(-1.0..=1.0).contains(&forward)
+                        || !(-1.0..=1.0).contains(&strafe)
+                    {
+                        anyhow::bail!(Failure::Input);
+                    }
+                    let (cur_pitch, cur_yaw) = s.view_rotation().unwrap_or((0.0, 0.0));
+                    let eff_pitch = pitch.unwrap_or(cur_pitch);
+                    let eff_yaw = yaw.unwrap_or(cur_yaw);
+                    let (wx, wz) = Session::local_to_world_move(forward, strafe, eff_yaw);
+                    s.drive_with_options(wx, wz, eff_pitch, eff_yaw, sprint, sneak)
+                        .context(Failure::Input)?;
+                    return Ok(json!({
+                        "eye": s.eye_position(),
+                        "grounded": s.simulated_position().map(|m| m.on_ground),
+                        "blocked": s.walking_blocked(),
+                        "world_x": wx,
+                        "world_z": wz,
+                        "pitch": eff_pitch,
+                        "yaw": eff_yaw,
+                        "sprinting": s.is_sprinting(),
+                        "sneaking": s.is_sneaking()
+                    }));
+                }
+                Command::SetInput { forward, strafe, jump, sprint, sneak } => {
+                    let fwd = forward.unwrap_or(0.0);
+                    let strf = strafe.unwrap_or(0.0);
+                    if !fwd.is_finite() || !strf.is_finite()
+                        || !(-1.0..=1.0).contains(&fwd)
+                        || !(-1.0..=1.0).contains(&strf)
+                    {
+                        anyhow::bail!(Failure::Input);
+                    }
+                    let eff_sneak = sneak.unwrap_or_else(|| s.is_sneaking());
+                    let eff_sprint = sprint.unwrap_or_else(|| s.is_sprinting()) && !eff_sneak;
+                    let (cur_pitch, cur_yaw) = s.view_rotation().unwrap_or((0.0, 0.0));
+                    let (wx, wz) = Session::local_to_world_move(fwd, strf, cur_yaw);
+                    s.drive_with_options(wx, wz, cur_pitch, cur_yaw, eff_sprint, eff_sneak)
+                        .context(Failure::Input)?;
+                    let jumped = if jump.unwrap_or(false) {
+                        s.apply(ClientCommand::Jump)?;
+                        true
+                    } else {
+                        false
+                    };
+                    return Ok(json!({
+                        "eye": s.eye_position(),
+                        "grounded": s.simulated_position().map(|m| m.on_ground),
+                        "blocked": s.walking_blocked(),
+                        "pitch": cur_pitch,
+                        "yaw": cur_yaw,
+                        "sprinting": s.is_sprinting(),
+                        "sneaking": s.is_sneaking(),
+                        "jumped": jumped
+                    }));
+                }
+                Command::AttackAtView { max_distance, enforce_reach } => {
+                    let strict = enforce_reach.unwrap_or(true);
+                    let default_dist = if strict { 3.0 } else { 5.0 };
+                    let dist = max_distance.unwrap_or(default_dist);
+                    let dist = if strict { dist.min(3.0) } else { dist };
+                    let hit = s.raycast(dist).context(Failure::Input)?;
+                    match hit {
+                        mcbe_rs_core::session::RaycastHit::Actor {
+                            runtime_id,
+                            actor_kind,
+                            distance,
+                            ..
+                        } => {
+                            let id = runtime_id.parse::<u64>().context(Failure::Input)?;
+                            s.attack_with_options(id, strict).await?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "attacked": true,
+                                "runtime_id": runtime_id,
+                                "actor_kind": actor_kind,
+                                "distance": (distance * 100.0).round() / 100.0
+                            }));
+                        }
+                        _ => {
+                            return Ok(json!({"attacked": false, "reason": "no_actor_in_view"}));
+                        }
+                    }
+                }
+                Command::InteractAtView { max_distance, slot } => {
+                    let hit = s.raycast(max_distance.unwrap_or(5.0)).context(Failure::Input)?;
+                    match hit {
+                        mcbe_rs_core::session::RaycastHit::Actor {
+                            runtime_id,
+                            actor_kind,
+                            distance,
+                            ..
+                        } => {
+                            let id = runtime_id.parse::<u64>().context(Failure::Input)?;
+                            s.interact_actor(id).await?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "interacted": true,
+                                "kind": "actor",
+                                "runtime_id": runtime_id,
+                                "actor_kind": actor_kind,
+                                "distance": (distance * 100.0).round() / 100.0
+                            }));
+                        }
+                        mcbe_rs_core::session::RaycastHit::Block {
+                            position,
+                            face,
+                            click,
+                            name,
+                            distance,
+                            ..
+                        } => {
+                            s.use_item(slot, Some(position), Some(face), Some(click)).await?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "interacted": true,
+                                "kind": "block",
+                                "position": position,
+                                "face": face,
+                                "name": name,
+                                "distance": (distance * 100.0).round() / 100.0
+                            }));
+                        }
+                        mcbe_rs_core::session::RaycastHit::None => {
+                            return Ok(json!({"interacted": false, "reason": "no_target_in_view"}));
+                        }
+                    }
+                }
+                Command::BreakBlockAtView { max_distance, phase, aim, enforce_reach } => {
+                    let strict = enforce_reach.unwrap_or(true);
+                    let auto_aim = aim.unwrap_or(true);
+                    let p = phase.unwrap_or(MinePhase::Start);
+                    if p == MinePhase::Abort {
+                        if let Some((pos, face)) = s.mining_target() {
+                            s.mine_with_options(MinePhase::Abort, pos, face, false, false)
+                                .context(Failure::Input)?;
+                            return Ok(json!({
+                                "mining": false,
+                                "aborted": true,
+                                "phase": p,
+                                "position": pos,
+                                "face": face
+                            }));
+                        }
+                        return Ok(json!({
+                            "mining": false,
+                            "aborted": false,
+                            "phase": p
+                        }));
+                    }
+                    if p == MinePhase::Finish {
+                        if let Some((pos, face)) = s.mining_target() {
+                            s.mine_with_options(MinePhase::Finish, pos, face, auto_aim, strict)
+                                .context(Failure::Input)?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "mining": false,
+                                "finished": true,
+                                "phase": p,
+                                "position": pos,
+                                "face": face
+                            }));
+                        }
+                        return Ok(json!({
+                            "mining": false,
+                            "finished": false,
+                            "phase": p,
+                            "reason": "not_mining"
+                        }));
+                    }
+                    let default_dist = if strict { mcbe_rs_core::MINING_REACH } else { 5.0 };
+                    let dist = max_distance.unwrap_or(default_dist);
+                    let dist = if strict { dist.min(mcbe_rs_core::MINING_REACH) } else { dist };
+                    let hit = s.raycast(dist).context(Failure::Input)?;
+                    match hit {
+                        mcbe_rs_core::session::RaycastHit::Block {
+                            position,
+                            face,
+                            name,
+                            runtime_id,
+                            distance,
+                            ..
+                        } => {
+                            s.mine_with_options(MinePhase::Start, position, face, auto_aim, strict)
+                                .context(Failure::Input)?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            let break_seconds = runtime_id
+                                .and_then(mcbe_rs_core::registry::resolve_block)
+                                .map(|b| b.break_seconds);
+                            return Ok(json!({
+                                "mining": !s.is_creative(),
+                                "instant": s.is_creative(),
+                                "phase": p,
+                                "position": position,
+                                "face": face,
+                                "name": name,
+                                "distance": (distance * 100.0).round() / 100.0,
+                                "break_seconds": if s.is_creative() { Some(0.0) } else { break_seconds }
+                            }));
+                        }
+                        _ => {
+                            return Ok(json!({"mining": false, "reason": "no_block_in_view"}));
+                        }
+                    }
+                }
+                Command::PlaceBlockAtView { slot, max_distance } => {
+                    let hit = s.raycast(max_distance.unwrap_or(5.0)).context(Failure::Input)?;
+                    match hit {
+                        mcbe_rs_core::session::RaycastHit::Block {
+                            position,
+                            face,
+                            click,
+                            name,
+                            distance,
+                            ..
+                        } => {
+                            let use_slot = slot.unwrap_or_else(|| s.inventory_selected());
+                            s.place_block(position, face, click, use_slot).context(Failure::Input)?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "placed": true,
+                                "target_position": position,
+                                "face": face,
+                                "click": click,
+                                "target_name": name,
+                                "distance": (distance * 100.0).round() / 100.0
+                            }));
+                        }
+                        _ => {
+                            return Ok(json!({"placed": false, "reason": "no_block_in_view"}));
+                        }
+                    }
+                }
+                Command::GetPlayerState => {
+                    let snap = s.snapshot();
+                    let rot = s.view_rotation();
+                    return Ok(json!({
+                        "connected": true,
+                        "phase": format!("{:?}", snap.phase),
+                        "respawning": s.is_respawning(),
+                        "game_mode": s.game_mode_name(),
+                        "dimension": s.dimension(),
+                        "feet": s.simulated_position().map(|m| m.feet),
+                        "eye": s.eye_position(),
+                        "server_eye": snap.player.map(|p| p.position),
+                        "rotation": rot,
+                        "on_ground": s.simulated_position().map(|m| m.on_ground),
+                        "sprinting": s.is_sprinting(),
+                        "sneaking": s.is_sneaking(),
+                        "using_item": s.is_using_item(),
+                        "may_fly": s.may_fly(),
+                        "flying": s.flying(),
+                        "walking_blocked": s.walking_blocked(),
+                        "vitals": s.player_vitals(),
+                        "player_box": s.player_aabb(),
+                        "camera_mode": s.camera_mode(),
+                        "selected_slot": s.inventory_selected()
+                    }));
+                }
+                Command::GetPlayerPosition => {
+                    let feet = s.simulated_position().map(|m| m.feet);
+                    let eye = s.eye_position();
+                    let block = feet.or(eye).map(|(x, y, z)| {
+                        [x.floor() as i32, y.floor() as i32, z.floor() as i32]
+                    });
+                    return Ok(json!({
+                        "feet": feet,
+                        "eye": eye,
+                        "server_eye": s.player().map(|p| p.position),
+                        "block": block,
+                        "dimension": s.dimension(),
+                        "on_ground": s.simulated_position().map(|m| m.on_ground)
+                    }));
+                }
+                Command::GetPlayerRotation => {
+                    let rot = s.view_rotation();
+                    return Ok(json!({
+                        "pitch": rot.map(|(p, _)| p),
+                        "yaw": rot.map(|(_, y)| y),
+                        "look_direction": s.look_direction_vec()
+                    }));
+                }
+                Command::GetPlayerVitals => {
+                    return Ok(json!({
+                        "vitals": s.player_vitals(),
+                        "respawning": s.is_respawning(),
+                        "game_mode": s.game_mode_name()
+                    }));
+                }
+                Command::GetHotbar => {
+                    let inv = s.detailed_inventory();
+                    let selected = s.inventory_selected();
+                    let hotbar: Vec<Value> = inv["slots"]
+                        .as_array()
+                        .map(|slots| {
+                            slots
+                                .iter()
+                                .filter(|slot| {
+                                    slot["slot"].as_u64().is_some_and(|idx| idx < 9)
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let held = hotbar
+                        .iter()
+                        .find(|slot| slot["slot"].as_u64() == Some(u64::from(selected)))
+                        .cloned();
+                    return Ok(json!({
+                        "selected_slot": selected,
+                        "held_item": held,
+                        "slots": hotbar
+                    }));
+                }
+                Command::GetTargetAtView { max_distance } => {
+                    let hit = s.raycast(max_distance.unwrap_or(5.0)).context(Failure::Input)?;
+                    return Ok(serde_json::to_value(hit)?);
+                }
+                Command::GetBlockAtView { max_distance } => {
+                    let hit = s.raycast(max_distance.unwrap_or(5.0)).context(Failure::Input)?;
+                    match hit {
+                        mcbe_rs_core::session::RaycastHit::Block {
+                            position: [x, y, z],
+                            face,
+                            click,
+                            distance,
+                            runtime_id,
+                            ..
+                        } => {
+                            let ids = s.blocks().runtime_ids(x, y, z);
+                            let ids_slice = ids.as_deref().unwrap_or_default();
+                            let collision = collision_name(s.blocks().collision_for_ids(ids_slice));
+                            let resolved = runtime_id.and_then(mcbe_rs_core::registry::resolve_block);
+                            return Ok(json!({
+                                "hit": true,
+                                "position": [x, y, z],
+                                "face": face,
+                                "click": click,
+                                "distance": (distance * 100.0).round() / 100.0,
+                                "runtime_id": runtime_id,
+                                "name": resolved.as_ref().map(|st| st.name.as_str()),
+                                "properties": resolved.as_ref().map(|st| &st.properties),
+                                "boxes": resolved.as_ref().map(|st| &st.collision_boxes),
+                                "outline_box": resolved.as_ref().and_then(|st| st.outline_box),
+                                "visual_box": resolved.as_ref().and_then(|st| st.visual_box),
+                                "hardness": resolved.as_ref().map(|st| st.hardness),
+                                "friction": resolved.as_ref().map(|st| st.friction),
+                                "break_seconds": resolved.as_ref().map(|st| st.break_seconds),
+                                "collision": collision
+                            }));
+                        }
+                        _ => return Ok(json!({"hit": false})),
+                    }
+                }
+                Command::SwapInventorySlots { slot_a, slot_b } => {
+                    if slot_a == slot_b || slot_a >= 36 || slot_b >= 36 {
+                        anyhow::bail!(Failure::Input);
+                    }
+                    let inv = s.detailed_inventory();
+                    let occupied = |idx: u8| -> bool {
+                        inv["slots"]
+                            .as_array()
+                            .is_some_and(|arr| {
+                                arr.iter().any(|it| {
+                                    it["slot"].as_u64() == Some(u64::from(idx))
+                                        && it["count"].as_u64().unwrap_or(0) > 0
+                                })
+                            })
+                    };
+                    let occ_a = occupied(slot_a);
+                    let occ_b = occupied(slot_b);
+                    if !occ_a && !occ_b {
+                        return Ok(json!({"swapped": false, "reason": "both_slots_empty"}));
+                    }
+                    if occ_a && !occ_b {
+                        let req = s.move_inventory_to_empty(usize::from(slot_a), usize::from(slot_b)).await?;
+                        return Ok(json!({"swapped": true, "request_ids": [req]}));
+                    }
+                    if !occ_a && occ_b {
+                        let req = s.move_inventory_to_empty(usize::from(slot_b), usize::from(slot_a)).await?;
+                        return Ok(json!({"swapped": true, "request_ids": [req]}));
+                    }
+                    let req = s.swap_inventory_slots(usize::from(slot_a), usize::from(slot_b)).await?;
+                    return Ok(json!({"swapped": true, "request_ids": [req]}));
+                }
+                Command::GetCreativeItems { category, query, limit } => {
+                    return Ok(s.creative_items(category.as_deref(), query.as_deref(), usize::from(limit.unwrap_or(100))));
+                }
+                Command::TakeCreativeItem { creative_net_id, destination_slot, count } => {
+                    let id = s.take_creative_item(creative_net_id, destination_slot, count).await?;
+                    return Ok(json!({"accepted": true, "request_id": id}));
+                }
+                Command::PickBlock { position, with_data } => {
+                    s.pick_block(position, with_data.unwrap_or(false)).await.context(Failure::Input)?;
+                    return Ok(json!({"accepted": true, "position": position}));
+                }
+                Command::Respawn => {
+                    s.respawn().await.context(Failure::Input)?;
+                    return Ok(json!({"accepted": true}));
+                }
+                Command::SubmitForm {
+                    form_id,
+                    response_json,
+                } => {
+                    s.submit_form(form_id, response_json)
+                        .await
+                        .context(Failure::Input)?;
+                    return Ok(json!({"accepted": true, "form_id": form_id}));
+                }
+                Command::CancelForm { form_id } => {
+                    s.cancel_form(form_id).await.context(Failure::Input)?;
+                    return Ok(json!({"accepted": true, "form_id": form_id}));
+                }
+                Command::GetAvailableCommands { filter } => {
+                    let filter = filter.as_deref().unwrap_or("");
+                    let filter_lc = filter.to_lowercase();
+                    let mut available: Vec<String> = mcbe_rs_types::command::OPERATIONS
+                        .iter()
+                        .copied()
+                        .filter(|op| *op != "execute_sequence")
+                        .map(|s| s.to_string())
+                        .collect();
+                    if filter_lc.is_empty() {
+                        return Ok(json!({"commands": available}));
+                    }
+                    available.retain(|cmd| cmd.to_lowercase().contains(filter_lc.as_str()));
+                    return Ok(json!({"commands": available, "filter": filter}));
+                }
+                Command::MoveItem { from, to, count } => {
+                    let req = if let Some(c) = count {
+                        s.transfer_inventory(usize::from(from), usize::from(to), Some(c)).await?
+                    } else {
+                        s.move_inventory_to_empty(usize::from(from), usize::from(to)).await?
+                    };
+                    return Ok(json!({"accepted": true, "request_id": req}));
+                }
+                Command::OpenContainer { position, face } => {
+                    s.open_container_at(position, face.unwrap_or(1)).await?;
+                    let _ = events.send(SessionEventDto::LocalSwing);
+                    return Ok(json!({
+                        "opened": true,
+                        "position": position,
+                        "container": s.open_container_info()
+                    }));
+                }
+                Command::GetContainerContents => {
+                    return Ok(s.open_container_info());
+                }
+                Command::FollowEntity { runtime_id, min_distance, max_distance, sprint } => {
+                    let id = runtime_id.parse::<u64>().context(Failure::Input)?;
+                    let min_dist = min_distance.unwrap_or(2.5).max(0.5);
+                    let max_dist = max_distance.unwrap_or(32.0).max(min_dist);
+                    let (pitch, yaw, dist, target) = s
+                        .look_at_actor(id, None, None, None)
+                        .context(Failure::NotFound)?;
+                    if dist > max_dist {
+                        s.apply(ClientCommand::StopWalking)?;
+                        return Ok(json!({
+                            "following": false,
+                            "reason": "out_of_max_distance",
+                            "runtime_id": runtime_id,
+                            "distance": (dist * 100.0).round() / 100.0
+                        }));
+                    }
+                    if dist <= min_dist {
+                        s.apply(ClientCommand::StopWalking)?;
+                        return Ok(json!({
+                            "following": true,
+                            "arrived": true,
+                            "moving": false,
+                            "runtime_id": runtime_id,
+                            "distance": (dist * 100.0).round() / 100.0
+                        }));
+                    }
+                    let (wx, wz) = Session::local_to_world_move(1.0, 0.0, yaw);
+                    s.drive_with_options(wx, wz, pitch, yaw, sprint.unwrap_or(false), false)
+                        .context(Failure::Input)?;
+                    return Ok(json!({
+                        "following": true,
+                        "arrived": false,
+                        "moving": true,
+                        "runtime_id": runtime_id,
+                        "target": target,
+                        "distance": (dist * 100.0).round() / 100.0
+                    }));
+                }
+                Command::AvoidObstacle { distance } => {
+                    let check_dist = distance.unwrap_or(1.2).clamp(0.5, 4.0);
+                    let feet = s
+                        .simulated_position()
+                        .map(|m| m.feet)
+                        .or_else(|| {
+                            s.player().map(|p| {
+                                (
+                                    p.position.0,
+                                    p.position.1 - mcbe_rs_core::physics::STANDING_EYE_HEIGHT,
+                                    p.position.2,
+                                )
+                            })
+                        })
+                        .context("player position is unavailable")?;
+                    let (pitch, yaw) = s.view_rotation().unwrap_or((0.0, 0.0));
+                    let is_solid_at = |wx: f32, wy: f32, wz: f32| -> bool {
+                        let col = s.blocks().block(wx.floor() as i32, wy.floor() as i32, wz.floor() as i32);
+                        !matches!(
+                            col,
+                            BlockCollision::Air
+                                | BlockCollision::Passable
+                                | BlockCollision::Fluid
+                                | BlockCollision::Unknown
+                        )
+                    };
+                    let (fx, fz) = Session::local_to_world_move(1.0, 0.0, yaw);
+                    let front_low = is_solid_at(feet.0 + fx * check_dist, feet.1 + 0.1, feet.2 + fz * check_dist);
+                    let front_high = is_solid_at(feet.0 + fx * check_dist, feet.1 + 1.1, feet.2 + fz * check_dist);
+                    let front_above = is_solid_at(feet.0 + fx * check_dist, feet.1 + 2.1, feet.2 + fz * check_dist);
+                    if !front_low && !front_high {
+                        return Ok(json!({
+                            "obstacle_detected": false,
+                            "action": "none"
+                        }));
+                    }
+                    // If only 1-block tall obstacle with clear headroom, jump over it.
+                    if front_low && !front_high && !front_above {
+                        s.apply(ClientCommand::Jump)?;
+                        return Ok(json!({
+                            "obstacle_detected": true,
+                            "action": "jump"
+                        }));
+                    }
+                    // Otherwise check left and right sidesteps.
+                    let (rx, rz) = Session::local_to_world_move(0.0, 1.0, yaw);
+                    let right_clear = !is_solid_at(feet.0 + rx * check_dist, feet.1 + 0.1, feet.2 + rz * check_dist)
+                        && !is_solid_at(feet.0 + rx * check_dist, feet.1 + 1.1, feet.2 + rz * check_dist);
+                    let left_clear = !is_solid_at(feet.0 - rx * check_dist, feet.1 + 0.1, feet.2 - rz * check_dist)
+                        && !is_solid_at(feet.0 - rx * check_dist, feet.1 + 1.1, feet.2 - rz * check_dist);
+                    if right_clear {
+                        s.drive_with_options(rx, rz, pitch, yaw, false, false)
+                            .context(Failure::Input)?;
+                        return Ok(json!({
+                            "obstacle_detected": true,
+                            "action": "strafe_right",
+                            "clear_directions": if left_clear { vec!["right", "left"] } else { vec!["right"] }
+                        }));
+                    }
+                    if left_clear {
+                        s.drive_with_options(-rx, -rz, pitch, yaw, false, false)
+                            .context(Failure::Input)?;
+                        return Ok(json!({
+                            "obstacle_detected": true,
+                            "action": "strafe_left",
+                            "clear_directions": ["left"]
+                        }));
+                    }
+                    s.apply(ClientCommand::StopWalking)?;
+                    return Ok(json!({
+                        "obstacle_detected": true,
+                        "action": "stop",
+                        "clear_directions": []
+                    }));
+                }
+                Command::ScanArea { min, max, filter, limit } => {
+                    let x0 = min[0].min(max[0]);
+                    let y0 = min[1].min(max[1]);
+                    let z0 = min[2].min(max[2]);
+                    let x1 = min[0].max(max[0]);
+                    let y1 = min[1].max(max[1]);
+                    let z1 = min[2].max(max[2]);
+                    if (x1 - x0) > 32 || (y1 - y0) > 32 || (z1 - z0) > 32 {
+                        anyhow::bail!(Failure::Input);
+                    }
+                    let max_items = usize::from(limit.unwrap_or(512).min(2048));
+                    let filter_lc = filter.as_deref().map(str::to_lowercase);
+                    let mut found = Vec::new();
+                    let mut truncated = false;
+                    'area: for by in y0..=y1 {
+                        for bz in z0..=z1 {
+                            for bx in x0..=x1 {
+                                let Some(ids) = s.blocks().runtime_ids(bx, by, bz) else { continue };
+                                let primary = ids.iter().copied().find(|&id| {
+                                    mcbe_rs_core::registry::resolve_block(id)
+                                        .is_none_or(|st| st.name != "minecraft:air")
+                                });
+                                let Some(id) = primary else { continue };
+                                let name = mcbe_rs_core::registry::resolve_block(id).map(|st| st.name);
+                                if let Some(pat) = filter_lc.as_deref()
+                                    && pat != "*"
+                                {
+                                    if !name.as_deref().is_some_and(|n| n.to_lowercase().contains(pat)) {
+                                        continue;
+                                    }
+                                }
+                                if found.len() >= max_items {
+                                    truncated = true;
+                                    break 'area;
+                                }
+                                let collision = collision_name(s.blocks().collision_for_ids(&ids));
+                                found.push(json!({
+                                    "position": [bx, by, bz],
+                                    "runtime_id": id,
+                                    "name": name,
+                                    "collision": collision
+                                }));
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "min": [x0, y0, z0],
+                        "max": [x1, y1, z1],
+                        "count": found.len(),
+                        "truncated": truncated,
+                        "blocks": found
+                    }));
+                }
+                Command::GetCombatState => {
+                    let eye = s.eye_position();
+                    let inv = s.detailed_inventory();
+                    let selected = s.inventory_selected();
+                    let held = inv["slots"]
+                        .as_array()
+                        .and_then(|slots| {
+                            slots
+                                .iter()
+                                .find(|slot| slot["slot"].as_u64() == Some(u64::from(selected)))
+                                .cloned()
+                        });
+                    let mut hostiles = 0usize;
+                    let mut players = 0usize;
+                    let mut nearest_hostile: Option<(f32, Value)> = None;
+                    let mut in_reach: Vec<Value> = Vec::new();
+                    for actor in s.remote_actors() {
+                        if actor.health.is_some_and(|h| h <= 0.0) {
+                            continue;
+                        }
+                        let cat = actor.category().as_str();
+                        if matches!(cat, "hostile" | "boss") {
+                            hostiles += 1;
+                        } else if cat == "player" {
+                            players += 1;
+                        }
+                        if let Some(eye) = eye {
+                            let d = actor.distance_squared_to_aabb(eye).sqrt();
+                            let entry = json!({
+                                "runtime_id": actor.runtime_id.to_string(),
+                                "kind": actor.kind,
+                                "category": cat,
+                                "health": actor.health,
+                                "max_health": actor.max_health,
+                                "distance": (d * 100.0).round() / 100.0
+                            });
+                            if d <= 3.0 && matches!(cat, "hostile" | "boss" | "player" | "crystal") {
+                                in_reach.push(entry.clone());
+                            }
+                            if matches!(cat, "hostile" | "boss")
+                                && nearest_hostile.as_ref().is_none_or(|(best, _)| d < *best)
+                            {
+                                nearest_hostile = Some((d, entry));
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "vitals": s.player_vitals(),
+                        "respawning": s.is_respawning(),
+                        "selected_slot": selected,
+                        "held_item": held,
+                        "tracked_entity": s.tracked_entity_summary(),
+                        "last_attack_ms_ago": s.last_attack_elapsed_ms(),
+                        "nearby_hostiles_count": hostiles,
+                        "nearby_players_count": players,
+                        "nearest_hostile": nearest_hostile.map(|(_, v)| v),
+                        "in_melee_reach": in_reach,
+                        "effects": s.effects_info(None).ok()
+                    }));
+                }
+                Command::GetPlayerList => {
+                    return Ok(json!({"players": s.player_list()}));
+                }
+                Command::GetWorldInfo => {
+                    let ws = s.world_state_info();
+                    let packs = mcbe_rs_core::registry::pack_overlay_snapshot();
+                    return Ok(json!({
+                        "dimension": s.dimension_info(),
+                        "difficulty": s.difficulty(),
+                        "time": s.world_time_info(),
+                        "weather": ws["weather"],
+                        "game_rules": ws["game_rules"],
+                        "loaded_sub_chunks": s.snapshot().loaded_sub_chunks,
+                        "loaded_packs": packs.loaded_packs.len()
+                    }));
+                }
+                Command::GetTime => {
+                    return Ok(s.world_time_info());
+                }
+                Command::GetWeather => {
+                    let ws = s.world_state_info();
+                    return Ok(ws["weather"].clone());
+                }
+                Command::GetInputState => {
+                    let (_, yaw) = s.view_rotation().unwrap_or((0.0, 0.0));
+                    let axes = s.drive_axes();
+                    let (wx, wz) = axes.unwrap_or((0.0, 0.0));
+                    let (forward, strafe) = Session::world_to_local_move(wx, wz, yaw);
+                    return Ok(json!({
+                        "driving": axes.is_some(),
+                        "forward": (forward * 1000.0).round() / 1000.0,
+                        "strafe": (strafe * 1000.0).round() / 1000.0,
+                        "world_x": wx,
+                        "world_z": wz,
+                        "jump": s.jump_pending(),
+                        "sprint": s.is_sprinting(),
+                        "sneak": s.is_sneaking(),
+                        "using_item": s.is_using_item(),
+                        "mining": s.mining_target().is_some()
+                    }));
+                }
+                Command::GetMovementState => {
+                    let motion = s.simulated_position();
+                    let (vx, vz) = motion.map(|m| m.velocity_xz).unwrap_or((0.0, 0.0));
+                    let vy = motion.map(|m| m.velocity_y).unwrap_or(0.0);
+                    let speed_xz = vx.hypot(vz);
+                    return Ok(json!({
+                        "feet": motion.map(|m| m.feet),
+                        "eye": s.eye_position(),
+                        "velocity": [vx, vy, vz],
+                        "velocity_y": vy,
+                        "speed_xz": (speed_xz * 1000.0).round() / 1000.0,
+                        "on_ground": motion.map(|m| m.on_ground),
+                        "sprinting": s.is_sprinting(),
+                        "sneaking": s.is_sneaking(),
+                        "flying": s.flying(),
+                        "may_fly": s.may_fly(),
+                        "walking_blocked": s.walking_blocked(),
+                        "drive_unavailable": s.drive_unavailable_reason(),
+                        "mounted_on": s.mounted_on().map(|id| id.to_string()),
+                        "navigation_active": s.navigation_active()
+                    }));
+                }
+                Command::GetViewState { max_distance } => {
+                    let rot = s.view_rotation();
+                    let target = s
+                        .raycast(max_distance.unwrap_or(5.0))
+                        .ok()
+                        .and_then(|hit| serde_json::to_value(hit).ok())
+                        .unwrap_or_else(|| json!({"kind": "none"}));
+                    return Ok(json!({
+                        "pitch": rot.map(|(p, _)| p),
+                        "yaw": rot.map(|(_, y)| y),
+                        "eye_position": s.eye_position(),
+                        "look_direction": s.look_direction_vec(),
+                        "camera_mode": s.camera_mode(),
+                        "target": target
+                    }));
+                }
+                Command::CancelAction { action } => {
+                    let kind = action
+                        .as_deref()
+                        .unwrap_or("all")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let mut cancelled = Vec::new();
+                    match kind.as_str() {
+                        "all" => {
+                            if s.cancel_mining()? {
+                                cancelled.push("mine");
+                            }
+                            if s.cancel_navigation_public() {
+                                cancelled.push("navigate");
+                            }
+                            if s.drive_axes().is_some() {
+                                s.apply(ClientCommand::StopWalking)?;
+                                cancelled.push("drive");
+                            } else {
+                                let _ = s.apply(ClientCommand::StopWalking);
+                            }
+                            if s.is_using_item() {
+                                let _ = s.release_item(None, false).await;
+                                cancelled.push("use_item");
+                            }
+                            if s.cancel_tracking() {
+                                cancelled.push("track");
+                            }
+                            if s.cancel_repeat_interaction() {
+                                cancelled.push("interact");
+                            }
+                        }
+                        "mine" => {
+                            if s.cancel_mining()? {
+                                cancelled.push("mine");
+                            }
+                        }
+                        "navigate" => {
+                            if s.cancel_navigation_public() {
+                                cancelled.push("navigate");
+                            }
+                        }
+                        "drive" | "move" => {
+                            s.apply(ClientCommand::StopWalking)?;
+                            cancelled.push("drive");
+                        }
+                        "use_item" => {
+                            if s.is_using_item() {
+                                s.release_item(None, false).await?;
+                                cancelled.push("use_item");
+                            }
+                        }
+                        "track" => {
+                            if s.cancel_tracking() {
+                                cancelled.push("track");
+                            }
+                        }
+                        "interact" => {
+                            if s.cancel_repeat_interaction() {
+                                cancelled.push("interact");
+                            }
+                        }
+                        _ => anyhow::bail!(Failure::Input),
+                    }
+                    return Ok(json!({
+                        "cancelled": cancelled,
+                        "action": kind
+                    }));
+                }
+                Command::InteractBlockAtView { max_distance, slot } => {
+                    let hit = s.raycast(max_distance.unwrap_or(5.0)).context(Failure::Input)?;
+                    match hit {
+                        mcbe_rs_core::session::RaycastHit::Block {
+                            position,
+                            face,
+                            click,
+                            name,
+                            distance,
+                            ..
+                        } => {
+                            s.use_item(slot, Some(position), Some(face), Some(click)).await?;
+                            let _ = events.send(SessionEventDto::LocalSwing);
+                            return Ok(json!({
+                                "interacted": true,
+                                "position": position,
+                                "face": face,
+                                "click": click,
+                                "name": name,
+                                "distance": (distance * 100.0).round() / 100.0
+                            }));
+                        }
+                        _ => {
+                            return Ok(json!({
+                                "interacted": false,
+                                "reason": "no_block_in_view"
+                            }));
+                        }
+                    }
+                }
+                Command::GetEntityState { runtime_id } => {
+                    let id = runtime_id.parse::<u64>().context(Failure::Input)?;
+                    return s.entity_state(id).context(Failure::NotFound);
+                }
+                Command::GetWorldSnapshot { radius, entity_radius } => {
+                    let ws = s.world_state_info();
+                    let r = i32::from(radius.unwrap_or(6).min(12));
+                    let er = entity_radius.unwrap_or(24.0).clamp(1.0, 64.0);
+                    let feet = s.simulated_position().map(|m| m.feet);
+                    let center = feet
+                        .or_else(|| s.eye_position())
+                        .map(|(x, y, z)| [x.floor() as i32, y.floor() as i32, z.floor() as i32])
+                        .unwrap_or([0, 64, 0]);
+                    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for dy in -3..=4 {
+                        for dz in -r..=r {
+                            for dx in -r..=r {
+                                let Some(ids) = s.blocks().runtime_ids(center[0] + dx, center[1] + dy, center[2] + dz) else {
+                                    continue;
+                                };
+                                for &id in &ids {
+                                    if let Some(st) = mcbe_rs_core::registry::resolve_block(id)
+                                        && st.name != "minecraft:air"
+                                    {
+                                        *block_counts.entry(st.name).or_insert(0) += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let entities = s.nearby_entities(er, None, None, true, 64).ok();
+                    return Ok(json!({
+                        "dimension": s.dimension_info(),
+                        "difficulty": s.difficulty(),
+                        "time": s.world_time_info(),
+                        "weather": ws["weather"],
+                        "loaded_sub_chunks": s.snapshot().loaded_sub_chunks,
+                        "player": {
+                            "feet": feet,
+                            "eye": s.eye_position(),
+                            "rotation": s.view_rotation(),
+                            "on_ground": s.simulated_position().map(|m| m.on_ground),
+                            "vitals": s.player_vitals(),
+                            "game_mode": s.game_mode_name()
+                        },
+                        "nearby_block_counts": block_counts,
+                        "nearby_entities": entities
+                    }));
+                }
+                Command::GetNearbyBlocks {
+                    center,
+                    radius,
+                    height,
+                    filter,
+                    only_mineable,
+                    limit,
+                } => {
+                    let center = center.unwrap_or_else(|| {
+                        let feet = s
+                            .simulated_position()
+                            .map(|m| m.feet)
+                            .or_else(|| s.eye_position())
+                            .unwrap_or((0.0, 64.0, 0.0));
+                        [feet.0.floor() as i32, feet.1.floor() as i32, feet.2.floor() as i32]
+                    });
+                    let r = i32::from(radius.unwrap_or(8).min(16));
+                    let h = i32::from(height.unwrap_or(16).min(32));
+                    let max_items = usize::from(limit.unwrap_or(512).min(2048));
+                    let half_h = h / 2;
+                    let filter_lc = filter.as_deref().map(str::to_lowercase);
+                    let mineable_only = only_mineable.unwrap_or(false);
+                    let mut found = Vec::new();
+                    let mut truncated = false;
+                    'scan: for dy in -half_h..=(h - half_h) {
+                        for dz in -r..=r {
+                            for dx in -r..=r {
+                                let bx = center[0].saturating_add(dx);
+                                let by = center[1].saturating_add(dy);
+                                let bz = center[2].saturating_add(dz);
+                                let Some(ids) = s.blocks().runtime_ids(bx, by, bz) else { continue };
+                                let primary = ids.iter().copied().find(|&id| {
+                                    mcbe_rs_core::registry::resolve_block(id)
+                                        .is_none_or(|st| st.name != "minecraft:air")
+                                });
+                                let Some(id) = primary else { continue };
+                                let resolved = mcbe_rs_core::registry::resolve_block(id);
+                                let name = resolved.as_ref().map(|st| st.name.as_str());
+                                if let Some(pat) = filter_lc.as_deref()
+                                    && pat != "*"
+                                {
+                                    if !name.is_some_and(|n| n.to_lowercase().contains(pat)) {
+                                        continue;
+                                    }
+                                }
+                                let vis = s.inspect_block_visibility([bx, by, bz]);
+                                if mineable_only && !vis.mineable {
+                                    continue;
+                                }
+                                if found.len() >= max_items {
+                                    truncated = true;
+                                    break 'scan;
+                                }
+                                let collision = collision_name(s.blocks().collision_for_ids(&ids));
+                                found.push(json!({
+                                    "position": [bx, by, bz],
+                                    "runtime_id": id,
+                                    "name": name,
+                                    "collision": collision,
+                                    "distance": vis.distance.map(|d| (d * 100.0).round() / 100.0),
+                                    "visible": vis.visible,
+                                    "mineable": vis.mineable,
+                                    "face": vis.face,
+                                    "break_seconds": resolved.as_ref().map(|st| st.break_seconds)
+                                }));
+                            }
+                        }
+                    }
+                    found.sort_by(|a, b| {
+                        let key = |v: &Value| {
+                            (!v["mineable"].as_bool().unwrap_or(false), v["distance"].as_f64().unwrap_or(f64::MAX))
+                        };
+                        key(a).0.cmp(&key(b).0).then(key(a).1.total_cmp(&key(b).1))
+                    });
+                    return Ok(json!({
+                        "center": center,
+                        "radius": r,
+                        "count": found.len(),
+                        "truncated": truncated,
+                        "blocks": found
+                    }));
+                }
+                Command::GetInventorySummary => {
+                    let inv = s.detailed_inventory();
+                    let mut by_item: BTreeMap<String, (u64, Vec<u64>)> = BTreeMap::new();
+                    let mut total_items = 0u64;
+                    let mut occupied_slots = 0usize;
+                    if let Some(slots) = inv["slots"].as_array() {
+                        for slot in slots {
+                            let count = slot["count"].as_u64().unwrap_or(0);
+                            if count == 0 {
+                                continue;
+                            }
+                            occupied_slots += 1;
+                            total_items += count;
+                            let name = slot["name"]
+                                .as_str()
+                                .or_else(|| slot["block_name"].as_str())
+                                .unwrap_or("unknown")
+                                .to_owned();
+                            let idx = slot["slot"].as_u64().unwrap_or(0);
+                            let entry = by_item.entry(name).or_insert_with(|| (0, Vec::new()));
+                            entry.0 += count;
+                            entry.1.push(idx);
+                        }
+                    }
+                    let summary: serde_json::Map<String, Value> = by_item
+                        .into_iter()
+                        .map(|(k, (count, slots))| (k, json!({"count": count, "slots": slots})))
+                        .collect();
+                    return Ok(json!({
+                        "selected_slot": s.inventory_selected(),
+                        "total_items": total_items,
+                        "occupied_slots": occupied_slots,
+                        "empty_slots": 36usize.saturating_sub(occupied_slots),
+                        "distinct_items": summary.len(),
+                        "by_item": summary
+                    }));
+                }
+                Command::GetPlayerStatus => {
+                    return Ok(json!({
+                        "vitals": s.player_vitals(),
+                        "respawning": s.is_respawning(),
+                        "game_mode": s.game_mode_name(),
+                        "dimension": s.dimension(),
+                        "feet": s.simulated_position().map(|m| m.feet),
+                        "eye": s.eye_position(),
+                        "rotation": s.view_rotation(),
+                        "on_ground": s.simulated_position().map(|m| m.on_ground),
+                        "sprinting": s.is_sprinting(),
+                        "sneaking": s.is_sneaking(),
+                        "flying": s.flying(),
+                        "may_fly": s.may_fly(),
+                        "effects": s.effects_info(None).ok()
+                    }));
+                }
+                Command::GetNavigationStatus => {
+                    return Ok(json!({
+                        "active": s.navigation_active(),
+                        "walking_blocked": s.walking_blocked(),
+                        "drive_unavailable": s.drive_unavailable_reason(),
+                        "feet": s.simulated_position().map(|m| m.feet),
+                        "on_ground": s.simulated_position().map(|m| m.on_ground),
+                        "navigation": s.navigation_status()
+                    }));
+                }
+                Command::CancelAllActions => {
+                    let mut cancelled = Vec::new();
+                    if s.cancel_mining()? {
+                        cancelled.push("mine");
+                    }
+                    if s.cancel_navigation_public() {
+                        cancelled.push("navigate");
+                    }
+                    if s.drive_axes().is_some() {
+                        s.apply(ClientCommand::StopWalking)?;
+                        cancelled.push("drive");
+                    } else {
+                        let _ = s.apply(ClientCommand::StopWalking);
+                    }
+                    if s.is_using_item() {
+                        let _ = s.release_item(None, false).await;
+                        cancelled.push("use_item");
+                    }
+                    if s.cancel_tracking() {
+                        cancelled.push("track");
+                    }
+                    if s.cancel_repeat_interaction() {
+                        cancelled.push("interact");
+                    }
+                    return Ok(json!({
+                        "status": "cancelled",
+                        "cancelled": cancelled
+                    }));
+                }
+                Command::ListRecipes { limit } => {
+                    return Ok(s.recipes_list(None, usize::from(limit.unwrap_or(100).min(512))));
+                }
+                Command::SearchRecipes { query, limit } => {
+                    return Ok(s.recipes_list(
+                        Some(&query),
+                        usize::from(limit.unwrap_or(50).min(256)),
+                    ));
+                }
                 _ => unreachable!(),
             }
             Ok(json!({"accepted":true}))
@@ -1214,6 +2942,9 @@ async fn owner(
 ) {
     let mut session: Option<Session> = None;
     let mut last_error = None;
+    let mut last_action: Option<Value> = None;
+    let mut action_history: VecDeque<Value> = VecDeque::with_capacity(256);
+    let mut next_action_id: u64 = 1;
     let mut observed = ObservedState::default();
     let mut timer = tokio::time::interval(Duration::from_millis(50));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1257,9 +2988,65 @@ async fn owner(
             rx.recv().await
         };
         let Some((cmd, reply)) = request else { break };
-        let result = operate(cmd, &mut session, server, &login, &mut last_error, &events).await;
+        let record_action = !matches!(
+            cmd,
+            Command::GetActionResult | Command::GetActionStatus | Command::GetActionHistory { .. }
+        );
+        let is_cancel = matches!(cmd, Command::CancelAction { .. } | Command::CancelAllActions);
+        let op_name = serde_json::to_value(&cmd)
+            .ok()
+            .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let started_instant = Instant::now();
+        let result = operate(
+            cmd,
+            &mut session,
+            server,
+            &login,
+            &mut last_error,
+            &last_action,
+            &action_history,
+            &events,
+        )
+        .await;
+        let duration_ms = started_instant.elapsed().as_millis() as u64;
         if let Err(e) = &result {
             last_error = Some(format!("{e:#}"));
+        }
+        if record_action {
+            let action_id = next_action_id;
+            next_action_id = next_action_id.saturating_add(1);
+            let record = match &result {
+                Ok(val) => json!({
+                    "has_result": true,
+                    "action_id": action_id,
+                    "op": op_name,
+                    "ok": true,
+                    "status": if is_cancel { "cancelled" } else { "completed" },
+                    "started_at_ms": started_at_ms,
+                    "duration_ms": duration_ms,
+                    "result": val
+                }),
+                Err(err) => json!({
+                    "has_result": true,
+                    "action_id": action_id,
+                    "op": op_name,
+                    "ok": false,
+                    "status": "failed",
+                    "started_at_ms": started_at_ms,
+                    "duration_ms": duration_ms,
+                    "error": format!("{err:#}")
+                }),
+            };
+            last_action = Some(record.clone());
+            if action_history.len() >= 256 {
+                action_history.pop_front();
+            }
+            action_history.push_back(record);
         }
         if let Some(s) = &session {
             emit_state_deltas(s, &mut observed, &events);

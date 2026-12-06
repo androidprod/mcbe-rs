@@ -68,7 +68,9 @@ export function OnlineInventoryDialog({
         className="ore-inv-slot"
         data-picked={isPicked}
         data-selected={isHotbarSelected}
-        title={item ? `${name} ×${item.count}` : `スロット ${slot}`}
+        aria-pressed={isPicked}
+        aria-label={`スロット ${slot + 1}: ${name}${item ? ` ×${item.count}` : ""}`}
+        title={item ? `${name} ×${item.count}` : `スロット ${slot + 1}`}
         disabled={disabled || moving}
         onClick={() => void handleSlotClick(slot)}
       >
@@ -94,8 +96,8 @@ export function OnlineInventoryDialog({
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <div style={{ fontSize: 12, color: "var(--ore-text-muted)" }}>
           {pickedSlot !== null
-            ? `スロット ${pickedSlot} を選択中 — 空きスロットをクリックして移動`
-            : "アイテムをクリックして空きスロットへ移動"}
+            ? `スロット ${pickedSlot + 1} を選択中 — 移動先の空きスロットを選択`
+            : "アイテムを選んで空きスロットへ移動"}
         </div>
         <OreButton size="sm" disabled={disabled || moving} onClick={() => void onResync()}>
           再同期

@@ -60,7 +60,7 @@ impl ConnectOptions {
 }
 
 /// A logged-in session. Packets received alongside login success are retained.
-pub use session::{RaycastHit, Session};
+pub use session::{BlockVisibility, MINING_REACH, RaycastHit, Session};
 
 /// Server information advertised by a NetherNet HTTP endpoint.
 #[derive(Clone, Debug)]
@@ -476,3 +476,9 @@ pub mod lifecycle;
 
 /// Block world / sub-chunk storage and collision.
 pub mod subchunk;
+
+/// Behavior Pack, Resource Pack, and server custom-block loader (`bedrock::addon`).
+pub mod packs;
+
+/// Bedrock LevelDB world reader (`bedrock::level`).
+pub mod level_world;

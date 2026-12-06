@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { InventoryItem, PlayerInventory } from "@mcbe-rs/api-types";
 import { resolveAnyTexturePath } from "../lib/mc/blockVisuals";
 
@@ -18,6 +18,24 @@ export function ItemIcon({ item, name }: { item: InventoryItem; name: string }) 
   );
 }
 
+export function HotbarSlot({ slot, name, selected, disabled, onSelect, children }: {
+  slot: number;
+  name: string;
+  selected: boolean;
+  disabled?: boolean;
+  onSelect: (slot: number) => void;
+  children: ReactNode;
+}) {
+  return (
+    <button type="button" className="ore-hotbar-slot"
+      style={{ backgroundImage: `url("/mc-textures/ui/hotbar_${slot}.png")` }}
+      title={name} aria-label={`${slot + 1}: ${name}`} aria-pressed={selected}
+      disabled={disabled} onClick={() => onSelect(slot)}>
+      {children}
+    </button>
+  );
+}
+
 export function ServerHotbar({
   inventory,
   onSelect,
@@ -33,16 +51,13 @@ export function ServerHotbar({
         const item = inventory.slots[slot];
         const name = item ? formatItemLabel(item) : "空";
         return (
-          <button
-            key={slot}
-            type="button"
-            className="ore-hotbar-slot"
-            title={name}
-            aria-label={`${slot + 1}: ${name}${item ? ` ×${item.count}` : ""}`}
-            aria-pressed={inventory.selected === slot}
-            data-selected={inventory.selected === slot}
+          <HotbarSlot
+             key={slot}
+            slot={slot}
+            name={item ? `${name} ×${item.count}` : name}
+            selected={inventory.selected === slot}
             disabled={disabled}
-            onClick={() => onSelect(slot)}
+            onSelect={onSelect}
           >
             {item && (
               <>
@@ -54,7 +69,7 @@ export function ServerHotbar({
                 )}
               </>
             )}
-          </button>
+          </HotbarSlot>
         );
       })}
     </div>

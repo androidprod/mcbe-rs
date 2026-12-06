@@ -26,6 +26,25 @@ async fn main() -> Result<()> {
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let no_auth = no_auth_flag || no_auth_env;
     let cmd_args: Vec<String> = args.into_iter().filter(|arg| arg != "--no-auth").collect();
+    if let [mode, flag, target, auth_flag, name] = cmd_args.as_slice()
+        && mode == "mcp"
+        && flag == "--stdio"
+        && auth_flag == "--offline"
+        && !name.trim().is_empty()
+    {
+        let server = target.parse().context("use Bedrock IP:port")?;
+        let controller = Controller::start(server, Login::Offline(name.clone()));
+        return mcp::stdio_direct(controller).await;
+    }
+    if let [mode, flag, target, auth_flag] = cmd_args.as_slice()
+        && mode == "mcp"
+        && flag == "--stdio"
+        && auth_flag == "--online"
+    {
+        let server = target.parse().context("use Bedrock IP:port")?;
+        let controller = Controller::start(server, Login::CachedOnline);
+        return mcp::stdio_direct(controller).await;
+    }
     let token = if no_auth {
         None
     } else {

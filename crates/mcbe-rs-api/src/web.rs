@@ -50,6 +50,10 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .route("/api-info", get(api_info))
         .route("/terrain", get(terrain))
         .route("/block-states/{id}", get(block_state))
+        .route("/entity-hitboxes/{kind}", get(entity_hitbox))
+        .route("/packs", get(packs_summary))
+        .route("/packs/load", post(packs_load))
+        .route("/level/block", post(level_block))
         .route("/ws", get(upgrade))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(controller)
@@ -237,6 +241,54 @@ async fn block_state(
         Ok(val) => (StatusCode::OK, Json(val)),
         Err(err) => (StatusCode::NOT_FOUND, Json(err)),
     }
+}
+
+async fn entity_hitbox(
+    axum::extract::Path(kind): axum::extract::Path<String>,
+) -> (StatusCode, Json<Value>) {
+    match mcbe_rs_runtime::entity_hitbox_json(&kind) {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (StatusCode::NOT_FOUND, Json(err)),
+    }
+}
+
+async fn packs_summary() -> (StatusCode, Json<Value>) {
+    (StatusCode::OK, Json(mcbe_rs_runtime::packs_summary_json()))
+}
+
+#[derive(serde::Deserialize)]
+struct LoadPacksRequest {
+    paths: Vec<String>,
+}
+
+async fn packs_load(
+    bot: State<Controller>,
+    Json(req): Json<LoadPacksRequest>,
+) -> (StatusCode, Json<Value>) {
+    command(bot, Json(Command::LoadPacks { paths: req.paths })).await
+}
+
+#[derive(serde::Deserialize)]
+struct LevelBlockRequest {
+    world_dir: String,
+    position: [i32; 3],
+    #[serde(default)]
+    dimension: Option<String>,
+}
+
+async fn level_block(
+    bot: State<Controller>,
+    Json(req): Json<LevelBlockRequest>,
+) -> (StatusCode, Json<Value>) {
+    command(
+        bot,
+        Json(Command::LevelBlock {
+            world_dir: req.world_dir,
+            position: req.position,
+            dimension: req.dimension,
+        }),
+    )
+    .await
 }
 
 fn protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
@@ -635,6 +687,146 @@ mod tests {
         let tok_json: Value = tok.json().await.unwrap();
         assert_eq!(tok_json["token"], "no-auth");
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn official_block_entity_and_pack_endpoints_return_accurate_shapes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let controller = Controller::start(
+            "127.0.0.1:19132".parse().unwrap(),
+            crate::Login::Offline("PackTester".into()),
+        );
+        let app = router_with_auth(controller, None);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Official BDS oak_slab block state (hash 2747170404)
+        let slab: Value = client
+            .get(format!("{base}/block-states/2747170404"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(slab["result"]["name"], "minecraft:oak_slab");
+        assert_eq!(slab["result"]["boxes"], json!([[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]]));
+        assert_eq!(slab["result"]["outline_box"], json!([0.0, 0.0, 0.0, 1.0, 0.5, 1.0]));
+        assert_eq!(slab["result"]["hardness"], json!(2.0));
+        assert_eq!(slab["result"]["break_seconds"], json!(3.0));
+        assert_eq!(slab["result"]["source"], "vanilla");
+
+        // 2. Official Vanilla Behavior Pack zombie hitbox
+        let zombie: Value = client
+            .get(format!("{base}/entity-hitboxes/minecraft:zombie"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(zombie["result"]["width"], json!(0.6));
+        assert_eq!(zombie["result"]["height"], json!(1.9));
+        assert_eq!(zombie["result"]["half_width"], json!(0.3));
+        assert_eq!(zombie["result"]["source"], "vanilla");
+
+        // 3. Load a real Behavior Pack via POST /packs/load and verify custom block & entity resolution
+        let dir = std::env::temp_dir().join(format!("mcbe-rs-api-pack-{}", uuid::Uuid::new_v4()));
+        let bp = dir.join("bp");
+        std::fs::create_dir_all(bp.join("blocks")).unwrap();
+        std::fs::create_dir_all(bp.join("entities")).unwrap();
+        std::fs::write(
+            bp.join("manifest.json"),
+            r#"{
+              "format_version": 2,
+              "header": {
+                "name": "API Test BP",
+                "description": "Test",
+                "uuid": "55555555-5555-4555-8555-555555555555",
+                "version": [1, 0, 0],
+                "min_engine_version": [1, 26, 60]
+              },
+              "modules": [{
+                "type": "data",
+                "uuid": "66666666-6666-4666-8666-666666666666",
+                "version": [1, 0, 0]
+              }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bp.join("blocks/counter.json"),
+            r#"{
+              "format_version": "1.26.60",
+              "minecraft:block": {
+                "description": { "identifier": "api_test:counter" },
+                "components": {
+                  "minecraft:collision_box": [{ "min": [0, 0, 0], "max": [16, 12, 16] }],
+                  "minecraft:selection_box": { "origin": [-8, 0, -8], "size": [16, 12, 16] },
+                  "minecraft:destructible_by_mining": { "seconds_to_destroy": 1.5 }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bp.join("entities/boss.json"),
+            r#"{
+              "format_version": "1.26.60",
+              "minecraft:entity": {
+                "description": { "identifier": "api_test:boss", "is_spawnable": true, "is_summonable": true },
+                "components": { "minecraft:collision_box": { "width": 2.4, "height": 3.2 } }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded: Value = client
+            .post(format!("{base}/packs/load"))
+            .json(&json!({"paths": [bp.to_string_lossy()]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(loaded["result"]["custom_block_states"], 1);
+
+        let custom_hash = mcbe_rs_core::registry::hash_block_state("api_test:counter", &[]);
+        let custom_block: Value = client
+            .get(format!("{base}/block-states/{custom_hash}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(custom_block["result"]["name"], "api_test:counter");
+        assert_eq!(custom_block["result"]["boxes"], json!([[0.0, 0.0, 0.0, 1.0, 0.75, 1.0]]));
+        assert_eq!(custom_block["result"]["outline_box"], json!([0.0, 0.0, 0.0, 1.0, 0.75, 1.0]));
+        assert_eq!(custom_block["result"]["source"], "behavior_pack");
+
+        let custom_entity: Value = client
+            .get(format!("{base}/entity-hitboxes/api_test:boss"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(custom_entity["result"]["width"], json!(2.4));
+        assert_eq!(custom_entity["result"]["height"], json!(3.2));
+        assert_eq!(custom_entity["result"]["half_width"], json!(1.2));
+        assert_eq!(custom_entity["result"]["source"], "behavior_pack");
+
+        mcbe_rs_core::registry::clear_pack_overlay();
+        let _ = std::fs::remove_dir_all(&dir);
         server.abort();
     }
 }

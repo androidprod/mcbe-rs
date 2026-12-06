@@ -480,7 +480,7 @@ export class WorldRenderer {
           const tg = tint[1] / 255;
           const tb = tint[2] / 255;
 
-          if (visual.kind === "cross") {
+          if (visual.kind === "cross" || visual.kind === "crop") {
             const b = ensure({
               texture: visual.textures[1],
               transparent: visual.transparent,
@@ -493,6 +493,15 @@ export class WorldRenderer {
             const r = tr * shade;
             const g = tg * shade;
             const bl = tb * shade;
+            if (visual.kind === "crop") {
+              for (const offset of [0.25, 0.75]) {
+                pushQuad(b, [[x, y, z + offset], [x + 1, y, z + offset],
+                  [x + 1, y + 1, z + offset], [x, y + 1, z + offset]], [0, 0, 1], SIDE_UVS, r, g, bl);
+                pushQuad(b, [[x + offset, y, z + 1], [x + offset, y, z],
+                  [x + offset, y + 1, z], [x + offset, y + 1, z + 1]], [1, 0, 0], SIDE_UVS, r, g, bl);
+              }
+              continue;
+            }
             pushQuad(
               b,
               [[x + 0.15, y, z + 0.15], [x + 0.85, y, z + 0.85], [x + 0.85, y + 0.88, z + 0.85], [x + 0.15, y + 0.88, z + 0.15]],
@@ -556,18 +565,22 @@ export class WorldRenderer {
                 if (visual.transparent && neighborVisual.name === visual.name) continue;
 
                 const b = ensure({
-                  texture: visual.textures[face.uvFace] || visual.textures[1],
+                  texture: visual.faceTextures[faceIdx] || visual.textures[1],
                   transparent: visual.transparent,
                   alphaTest: visual.alphaTest,
                   emissive: visual.emissive,
                   doubleSide,
                   liquid: visual.kind === "liquid" ? liquidKind : null,
                 });
-                const uvs = isFull
+                const baseUvs = isFull
                   ? face.uvFace === 1
                     ? SIDE_UVS
                     : [[0, 1], [1, 1], [1, 0], [0, 0]] as const
                   : subBoxUVs(faceIdx, x0, y0, z0, x1, y1, z1);
+                // Side grain runs along local Y in the texture, along the pillar in the world.
+                const rotateGrain = (visual.pillarAxis === "x" && faceIdx < 4) ||
+                  (visual.pillarAxis === "z" && faceIdx >= 4);
+                const uvs = rotateGrain ? baseUvs.map(([u, v]) => [1 - v, u] as const) : baseUvs;
                 const corners: [number, number, number][] = face.corners.map(([cx, cy, cz]) => [
                   x + (cx === 0 ? x0 : x1),
                   y + (cy === 0 ? y0 : y1),

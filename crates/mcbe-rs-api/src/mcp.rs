@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, broadcast::error::RecvError, oneshot};
 use tokio_tungstenite::tungstenite::{
@@ -35,10 +35,12 @@ const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_QUEUED_EVENTS: usize = 512;
 const MAX_HTTP_SESSIONS: usize = 256;
 const MAX_BATCH_REQUESTS: usize = 64;
+const MAX_METRIC_SAMPLES_PER_TOOL: usize = 1024;
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const MCP_TRACE_ENV: &str = "MCBE_MCP_TRACE";
 const LAST_EVENT_ID_HEADER: &str = "last-event-id";
 
-const TOOLS: &[(&str, &str)] = &[
+const COMMAND_CATALOG: &[(&str, &str)] = &[
     ("api_info", "Inspect API version, Bedrock protocol, schemas, and supported operations."),
     ("ping", "Liveness ping over the API transport (no Bedrock login required)."),
     ("status", "Read full session status including terrain voxel sample, vitals, inventory, and actors."),
@@ -48,14 +50,20 @@ const TOOLS: &[(&str, &str)] = &[
     ("reconnect", "Disconnect and log in again."),
     ("clear_account", "Disconnect and clear the cached local authentication token."),
     ("terrain", "Read the initialized world's decoded local terrain voxel grid."),
-    ("block_state", "Look up a V2225 registered block state by unsigned 32-bit runtime_id."),
-    ("get_block", "Inspect a loaded block at [x,y,z] including collision boxes and break duration."),
-    ("scan_blocks", "Scan nearby loaded non-air blocks, optionally filtered by block name."),
+    ("block_state", "Look up a V2225 registered block state by unsigned 32-bit runtime_id (collision, outline, visual boxes, hardness, friction, break_seconds)."),
+    ("get_block", "Inspect a loaded block at [x,y,z] including official collision, outline, and visual boxes, hardness, friction, and break duration."),
+    ("load_packs", "Load Bedrock Behavior Packs and Resource Packs (directories or .mcpack/.zip/.mcaddon) via bedrock-rs to register custom block collision/selection/visual shapes, voxel shapes, and entity hitboxes."),
+    ("get_packs", "Inspect currently loaded Behavior Packs and Resource Packs, custom blocks, voxel shapes, entity hitboxes, and geometries."),
+    ("entity_hitbox", "Look up an entity's official Bedrock collision box, scale, effective dimensions, and Resource Pack visual bounds."),
+    ("level_block", "Read a block directly from a Bedrock LevelDB world directory via bedrock-rs (auto-loading the world's behavior/resource packs) and return its exact collision, outline, and visual boxes."),
+    ("scan_blocks", "Scan nearby loaded non-air blocks, optionally filtered by block name. Each block reports distance, visible and mineable (visible within 3 blocks); mineable blocks are listed first."),
     ("raycast", "Cast a ray along the current view direction against blocks and actors."),
     ("walk", "Request a short walk along world Z (signed blocks)."),
     ("walk_x", "Walk east (positive) or west (negative) in blocks."),
     ("plan_path", "Plan a route around obstacles on retained level ground without moving. Target is a feet block [x,y,z]."),
     ("navigate", "Follow a route through known level ground, or omit target to read progress. Use stop to cancel."),
+    ("plan_path_3d", "Plan a 3D ground route to a feet block [x,y,z] without moving. Can jump up one block and drop up to three."),
+    ("navigate_3d", "Follow a 3D ground route to a feet block [x,y,z], or omit target to read progress. Use stop to cancel."),
     ("drive", "Continuous movement input with optional sprint and sneak flags."),
     ("drive_flight", "Set three-axis movement for server-confirmed ability flight; refresh within 400 ms to keep moving."),
     ("drive_swim", "Set three-axis movement while in known water blocks; refresh within 400 ms to keep moving."),
@@ -78,10 +86,11 @@ const TOOLS: &[(&str, &str)] = &[
     ("get_player_inventory", "Read the local player's inventory or another player's visible equipment. Remote private slots are unavailable."),
     ("give_item", "Face a named player within 3 blocks and drop an existing inventory item for them to collect. Watch item_picked_up for collection."),
     ("place_block", "Place the selected block against a target block face."),
+    ("jump_place_block", "Jump in place and queue one placement under the player's feet. Uses the selected hotbar block."),
     ("use_item", "Use or start charging the held item in air (bow/food/shield) or interact with a block."),
     ("release_item", "Release or consume a charged held item (shoot bow, throw trident, finish eating)."),
-    ("mine", "Start, abort, or finish mining a block."),
-    ("attack", "Attack a tracked nearby actor by runtime_id."),
+    ("mine", "Start, abort, or finish mining a block. Only blocks currently visible (unobstructed line of sight) within 3 blocks can be mined; the player faces the block."),
+    ("attack", "Attack a living, unobstructed tracked actor within 3 blocks by runtime_id."),
     ("attack_nearest", "Attack the nearest visible actor in melee range once, with a client-side minimum interval."),
     ("equip_best_weapon", "Equip the highest base-damage recognized melee weapon in the hotbar."),
     ("interact_actor", "Interact with a tracked nearby actor by runtime_id."),
@@ -96,7 +105,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("transfer_container", "Move items between main inventory and supported slots of an open container or workstation."),
     ("use_station", "Submit an anvil, grindstone, enchantment, or villager trade action using the open window and its loaded inputs."),
     ("equip_armor", "Equip armor from inventory slot (0..35) into head, torso, legs, or feet."),
-    ("craft", "List known crafting recipes or craft an item / recipe_network_id from held ingredients."),
+    ("craft", "List known crafting recipes or craft an item / recipe_network_id from held ingredients. Waits for server confirmation (confirmed field); 3x3 recipes need an open crafting table."),
     ("drop_item", "Drop items from an inventory slot (defaults to selected hotbar slot)."),
     ("pickup_items", "Locate nearby dropped item entities and move toward the closest one to collect it."),
     ("get_entity_attributes", "Read attributes (health, movement, attack damage, hunger, etc.) for local player or tracked actor."),
@@ -119,6 +128,70 @@ const TOOLS: &[(&str, &str)] = &[
     ("find_end_crystals", "Find End Crystals in the End dimension with coordinates, distance, and aim angles."),
     ("track_ender_dragon", "Locate and optionally track/aim at the Ender Dragon along with remaining crystal count."),
     ("check_dragon_defeated", "Determine if the Ender Dragon has been defeated via death event, zero boss bar, or dragon egg."),
+    ("get_camera_state", "Read current camera pitch, yaw, eye position, look direction vector, and camera mode."),
+    ("look_delta", "Rotate camera by relative delta_pitch and delta_yaw in Bedrock degrees."),
+    ("set_input", "Set camera-relative movement/key input (forward, strafe, jump, sprint, sneak)."),
+    ("drive_local", "Continuous camera-relative movement (forward/strafe in [-1,1], optional pitch/yaw/sprint/sneak)."),
+    ("sprint", "Enable or disable sprinting state."),
+    ("sneak", "Enable or disable sneaking/crouching state."),
+    ("attack_at_view", "Attack the actor currently under the crosshair within 3-block MCP melee reach."),
+    ("interact_at_view", "Interact with the actor or block currently under the crosshair."),
+    ("break_block_at_view", "Mine/break the block currently under the crosshair within 3-block MCP reach with block-face auto-aim."),
+    ("place_block_at_view", "Place the selected block against the block face currently under the crosshair."),
+    ("get_player_state", "Read consolidated player state (position, rotation, vitals, movement flags, camera mode, selected slot)."),
+    ("get_player_position", "Read player feet/eye world coordinates, block coordinates, dimension, and grounded state."),
+    ("get_player_rotation", "Read player camera pitch, yaw, and unit look direction vector."),
+    ("get_player_vitals", "Read player health, max health, hunger, XP, level, respawning state, and game mode."),
+    ("get_hotbar", "Read hotbar slots 0..8, selected_slot, and currently held item."),
+    ("get_target_at_view", "Inspect the block or actor currently under the crosshair."),
+    ("get_block_at_view", "Inspect full block state, properties, collision/outline/visual boxes, and break time of the block under the crosshair."),
+    ("swap_inventory_slots", "Swap or move items between two inventory slots (0..35)."),
+    ("move_item", "Move a full stack or specific count of items from one inventory slot to another."),
+    ("open_container", "Interact with a container block at [x,y,z] (chest, barrel, furnace, etc.) and return container info."),
+    ("get_container_contents", "Inspect the currently open container's slots and contents."),
+    ("follow_entity", "Aim at and move toward a tracked entity by runtime_id until within min_distance."),
+    ("avoid_obstacle", "Detect obstacles directly ahead and jump or sidestep around them."),
+    ("scan_area", "Scan all loaded non-air blocks inside an axis-aligned box [min..max] (up to 32x32x32)."),
+    ("get_combat_state", "Read consolidated combat state (vitals, held weapon, tracked target, nearby hostiles, in-reach targets, effects)."),
+    ("get_player_list", "Read the server player roster and currently visible players."),
+    ("get_world_info", "Read consolidated world info (dimension, difficulty, time, weather, game rules, loaded chunks, packs)."),
+    ("get_time", "Read current in-game world time ticks and day phase."),
+    ("get_weather", "Read current world weather (raining, rain_level, thundering, lightning_level)."),
+    ("set_camera_mode", "Set logical camera mode (first_person, third_person_back, third_person_front)."),
+    ("subscribe_events", "Subscribe/filter live session events and return matching buffered events."),
+    ("get_action_result", "Read the result or error of the most recently executed action."),
+    ("get_debug_state", "Read internal debug diagnostics (client tick, loaded chunks, protocol version, pack counts, physics state)."),
+    ("get_input_state", "Read current movement and action key input state (forward, strafe, jump, sprint, sneak, using_item, mining)."),
+    ("get_movement_state", "Read current player movement state, velocity vector, horizontal speed, grounded/flying/blocked flags, and navigation status."),
+    ("get_view_state", "Read combined camera pitch/yaw, eye position, look direction vector, camera mode, and current crosshair target."),
+    ("get_action_status", "Read currently active actions (mining, navigation, driving, item use, tracking, repeat interact) and last action."),
+    ("cancel_action", "Cancel active actions (all, mine, navigate, drive, use_item, track, or interact)."),
+    ("interact_block_at_view", "Right-click interact specifically with the block currently under the crosshair."),
+    ("get_entity_state", "Read comprehensive state for a tracked entity by runtime_id (position, velocity, health, scale, bounding box, equipment, attributes, effects)."),
+    ("get_world_snapshot", "Read a consolidated AI snapshot of player state, nearby blocks, nearby entities, world time/weather, navigation, and active actions."),
+    ("get_game_snapshot", "Fetch one bounded live session snapshot; include can limit player, world, blocks, and entities."),
+    ("get_nearby_blocks", "Search nearby loaded blocks around the player or center with optional name filter and mineability flag."),
+    ("get_inventory_summary", "Aggregate inventory counts by item name along with empty slot count, held item, and offhand."),
+    ("get_player_status", "Read consolidated player status (vitals, XP, level, position, movement, effects, and active actions)."),
+    ("get_navigation_status", "Read current pathfinding/navigation status, active waypoints, and remaining distance."),
+    ("cancel_all_actions", "Cancel all currently active actions (mining, navigation, driving, item use, tracking, repeat interact)."),
+    ("execute_sequence", "Execute an ordered list of API command steps sequentially with optional stop_on_error, step_delay_ms, and timeout_ms."),
+    ("execute_actions", "Run up to 32 typed game actions in order. Mutations stay sequential; each completed, failed, and skipped action is reported."),
+    ("get_mcp_metrics", "Read bounded per-tool latency samples: P50, P95, P99, maximum, request count, and error rate."),
+    ("wait_until", "Poll live session state until a condition is satisfied (connected, initialized, on_ground, not_mining, navigation_idle, container_open, container_closed, item_count_at_least, health_at_least, health_at_most, near_position) or timeout."),
+    ("get_action_history", "Read recent executed actions with unique monotonic action_id, status (completed/cancelled/failed), started_at_ms, and duration_ms."),
+    ("start_task", "Start a bounded background navigation task and return task_id; progress and confirmed cancellation are queried separately."),
+    ("get_task_status", "Read task state, phase, progress, result, and elapsed time by task_id."),
+    ("cancel_task", "Request cancellation of an active task; the result remains pending until Core confirms it."),
+    ("list_recipes", "List known crafting recipes replicated by the server."),
+    ("search_recipes", "Search known crafting recipes by item name substring."),
+    ("respawn", "Request player respawn when dead or finish credits."),
+    ("submit_form", "Submit a JSON response string to an open Bedrock server modal form."),
+    ("cancel_form", "Cancel/close an open Bedrock server modal form."),
+    ("get_creative_items", "List items replicated in the server's CreativeContentPacket."),
+    ("take_creative_item", "Take an item from Creative inventory by creative_net_id into slot 0..35."),
+    ("pick_block", "Request middle-click block pick at [x,y,z] via BlockPickRequestPacket."),
+    ("get_available_commands", "Read server slash command definitions and autocomplete metadata."),
     ("poll_events", "Read queued live session events (vitals, motion, block updates, chat, etc.)."),
     ("wait_for_event", "Wait up to timeout_ms for a live session event matching optional type filter."),
 ];
@@ -142,6 +215,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "player_list"
             | "get_player_inventory"
             | "plan_path"
+            | "plan_path_3d"
             | "get_chunks"
             | "get_biome"
             | "get_scoreboard"
@@ -149,12 +223,51 @@ fn is_read_only_tool(name: &str) -> bool {
             | "get_entity_equipment"
             | "get_world_time"
             | "get_dimension"
+            | "get_world_state"
             | "get_block_entities"
             | "get_nearby_entities"
             | "get_effects"
-            | "get_world_state"
             | "find_end_crystals"
             | "check_dragon_defeated"
+            | "get_packs"
+            | "entity_hitbox"
+            | "level_block"
+            | "get_camera_state"
+            | "get_player_state"
+            | "get_player_position"
+            | "get_player_rotation"
+            | "get_player_vitals"
+            | "get_hotbar"
+            | "get_target_at_view"
+            | "get_block_at_view"
+            | "get_container_contents"
+            | "scan_area"
+            | "get_combat_state"
+            | "get_player_list"
+            | "get_world_info"
+            | "get_time"
+            | "get_weather"
+            | "subscribe_events"
+            | "get_action_result"
+            | "get_debug_state"
+            | "get_input_state"
+            | "get_movement_state"
+            | "get_view_state"
+            | "get_action_status"
+            | "get_entity_state"
+            | "get_world_snapshot"
+            | "get_game_snapshot"
+            | "get_mcp_metrics"
+            | "get_nearby_blocks"
+            | "get_inventory_summary"
+            | "get_player_status"
+            | "get_navigation_status"
+            | "get_action_history"
+            | "get_task_status"
+            | "list_recipes"
+            | "search_recipes"
+            | "get_creative_items"
+            | "get_available_commands"
             | "poll_events"
             | "wait_for_event"
     )
@@ -166,14 +279,33 @@ fn negotiate_protocol(requested: Option<&str>) -> &'static str {
         .unwrap_or(VERSION)
 }
 
-fn tool_list() -> Value {
-    let tools: Vec<_> = TOOLS
+fn controller_command_schemas() -> &'static Value {
+    static CATALOG: OnceLock<Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+    let tools: Vec<_> = COMMAND_CATALOG
         .iter()
         .map(|(name, description)| {
             let (props, required) = match *name {
                 "block_state" => (
                     json!({"runtime_id":{"type":"integer","minimum":0,"description":"Unsigned 32-bit V2225 registered block runtime hash"}}),
                     json!(["runtime_id"]),
+                ),
+                "load_packs" => (
+                    json!({"paths":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Local filesystem paths to Bedrock Behavior Pack / Resource Pack directories or .mcpack/.zip/.mcaddon archives"}}),
+                    json!(["paths"]),
+                ),
+                "get_packs" => (json!({}), json!([])),
+                "entity_hitbox" => (
+                    json!({"kind":{"type":"string","description":"Bedrock entity identifier (e.g. minecraft:zombie or zombie)"}}),
+                    json!(["kind"]),
+                ),
+                "level_block" => (
+                    json!({
+                        "world_dir":{"type":"string","description":"Path to a Bedrock LevelDB world directory (containing db/)"},
+                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Block world coordinates [x, y, z]"},
+                        "dimension":{"type":"string","enum":["overworld","nether","end"],"description":"Optional dimension name (default overworld)"}
+                    }),
+                    json!(["world_dir", "position"]),
                 ),
                 "walk" | "walk_x" => (
                     json!({"distance":{"type":"number","minimum":-8,"maximum":8,"description":"Signed travel distance in blocks along world axis"}}),
@@ -279,9 +411,9 @@ fn tool_list() -> Value {
                     json!({"pitch":{"type":"number","minimum":-90,"maximum":90},"yaw":{"type":"number"}}),
                     json!(["pitch","yaw"]),
                 ),
-                "plan_path" | "navigate" => (
-                    json!({"target":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}}),
-                    if *name == "plan_path" { json!(["target"]) } else { json!([]) },
+                "plan_path" | "navigate" | "plan_path_3d" | "navigate_3d" => (
+                    json!({"target":{"type":"array","items":{"type":"integer","minimum":i32::MIN,"maximum":i32::MAX},"minItems":3,"maxItems":3,"description":"World-space feet block [x, y, z], one above the supporting block"}}),
+                    if matches!(*name, "plan_path" | "plan_path_3d") { json!(["target"]) } else { json!([]) },
                 ),
                 "get_biome" | "request_sub_chunk" => (
                     json!({"position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}}),
@@ -373,6 +505,10 @@ fn tool_list() -> Value {
                     }),
                     json!(["position","face","click","slot"]),
                 ),
+                "jump_place_block" => (
+                    json!({"slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional slot, which must already be selected (defaults to the selected slot)"}}),
+                    json!([]),
+                ),
                 "use_item" => (
                     json!({
                         "slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional hotbar slot 0..8"},
@@ -391,11 +527,11 @@ fn tool_list() -> Value {
                 ),
                 "mine" => (
                     json!({
-                        "phase":{"type":"string","enum":["start","abort","finish"],"description":"Mining lifecycle phase"},
-                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Target block [x, y, z]"},
-                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Target block face: 0=bottom, 1=top, 2=north, 3=south, 4=west, 5=east"}
+                        "phase":{"type":"string","enum":["start","abort","finish"],"description":"Mining lifecycle phase (default start)"},
+                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Target block [x, y, z] (optional for abort/finish or to mine block in view)"},
+                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Optional target block face: 0=bottom, 1=top, 2=north, 3=south, 4=west, 5=east (auto-detected if omitted)"}
                     }),
-                    json!(["phase","position","face"]),
+                    json!([]),
                 ),
                 "attack" | "interact_actor" | "ride_actor" => (
                     json!({"runtime_id":{"type":"string","minLength":1,"description":"Target actor decimal runtime_id from status/observation actors"}}),
@@ -527,6 +663,269 @@ fn tool_list() -> Value {
                     }),
                     json!([]),
                 ),
+                "look_delta" => (
+                    json!({
+                        "delta_pitch":{"type":"number","description":"Relative pitch change in degrees"},
+                        "delta_yaw":{"type":"number","description":"Relative yaw change in degrees"}
+                    }),
+                    json!(["delta_pitch","delta_yaw"]),
+                ),
+                "set_input" => (
+                    json!({
+                        "forward":{"type":"number","minimum":-1,"maximum":1,"description":"Forward/backward input (+1 forward, -1 backward)"},
+                        "strafe":{"type":"number","minimum":-1,"maximum":1,"description":"Right/left strafe input (+1 right, -1 left)"},
+                        "jump":{"type":"boolean","description":"Queue a jump if true"},
+                        "sprint":{"type":"boolean","description":"Sprint flag"},
+                        "sneak":{"type":"boolean","description":"Sneak flag"}
+                    }),
+                    json!([]),
+                ),
+                "drive_local" => (
+                    json!({
+                        "forward":{"type":"number","minimum":-1,"maximum":1,"description":"Camera-relative forward input"},
+                        "strafe":{"type":"number","minimum":-1,"maximum":1,"description":"Camera-relative right strafe input"},
+                        "pitch":{"type":"number","minimum":-90,"maximum":90,"description":"Optional camera pitch override"},
+                        "yaw":{"type":"number","description":"Optional camera yaw override"},
+                        "sprint":{"type":"boolean","description":"Sprint while moving"},
+                        "sneak":{"type":"boolean","description":"Sneak while moving"}
+                    }),
+                    json!(["forward","strafe"]),
+                ),
+                "sprint" | "sneak" => (
+                    json!({"enabled":{"type":"boolean","description":"Enable or disable state"}}),
+                    json!(["enabled"]),
+                ),
+                "attack_at_view" => (
+                    json!({"max_distance":{"type":"number","minimum":0.5,"maximum":3,"description":"Max raycast reach in blocks (MCP capped at 3.0)"}}),
+                    json!([]),
+                ),
+                "interact_at_view" => (
+                    json!({
+                        "max_distance":{"type":"number","minimum":0.5,"maximum":16,"description":"Max raycast distance in blocks (default 5.0)"},
+                        "slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional hotbar slot 0..8"}
+                    }),
+                    json!([]),
+                ),
+                "break_block_at_view" => (
+                    json!({
+                        "max_distance":{"type":"number","minimum":0.5,"maximum":3,"description":"Max raycast reach in blocks (MCP capped at 3.0)"},
+                        "phase":{"type":"string","enum":["start","abort","finish"],"description":"Mining phase (default start)"}
+                    }),
+                    json!([]),
+                ),
+                "place_block_at_view" => (
+                    json!({
+                        "slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional hotbar slot 0..8"},
+                        "max_distance":{"type":"number","minimum":0.5,"maximum":16,"description":"Max raycast distance in blocks (default 5.0)"}
+                    }),
+                    json!([]),
+                ),
+                "get_target_at_view" | "get_block_at_view" | "get_view_state" => (
+                    json!({"max_distance":{"type":"number","minimum":0.5,"maximum":32,"description":"Max raycast distance in blocks (default 5.0)"}}),
+                    json!([]),
+                ),
+                "cancel_action" => (
+                    json!({"action":{"type":"string","enum":["all","mine","navigate","drive","use_item","track","interact"],"description":"Which active action to cancel (default all)"}}),
+                    json!([]),
+                ),
+                "interact_block_at_view" => (
+                    json!({
+                        "max_distance":{"type":"number","minimum":0.5,"maximum":16,"description":"Max raycast distance in blocks (default 5.0)"},
+                        "slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional hotbar slot 0..8"}
+                    }),
+                    json!([]),
+                ),
+                "get_entity_state" => (
+                    json!({"runtime_id":{"type":"string","minLength":1,"description":"Target actor decimal runtime_id from status/observation actors"}}),
+                    json!(["runtime_id"]),
+                ),
+                "swap_inventory_slots" => (
+                    json!({
+                        "slot_a":{"type":"integer","minimum":0,"maximum":35,"description":"First inventory slot 0..35"},
+                        "slot_b":{"type":"integer","minimum":0,"maximum":35,"description":"Second inventory slot 0..35"}
+                    }),
+                    json!(["slot_a","slot_b"]),
+                ),
+                "move_item" => (
+                    json!({
+                        "from":{"type":"integer","minimum":0,"maximum":35,"description":"Source inventory slot 0..35"},
+                        "to":{"type":"integer","minimum":0,"maximum":35,"description":"Destination inventory slot 0..35"},
+                        "count":{"type":"integer","minimum":1,"maximum":64,"description":"Optional item count to transfer (full stack if omitted)"}
+                    }),
+                    json!(["from","to"]),
+                ),
+                "open_container" => (
+                    json!({
+                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Container block [x, y, z]"},
+                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Optional block face (default 1 = top)"}
+                    }),
+                    json!(["position"]),
+                ),
+                "follow_entity" => (
+                    json!({
+                        "runtime_id":{"type":"string","minLength":1,"description":"Target actor decimal runtime_id"},
+                        "min_distance":{"type":"number","minimum":0.5,"maximum":16,"description":"Stop distance in blocks (default 2.5)"},
+                        "max_distance":{"type":"number","minimum":1,"maximum":128,"description":"Max follow range in blocks (default 32.0)"},
+                        "sprint":{"type":"boolean","description":"Sprint while following"}
+                    }),
+                    json!(["runtime_id"]),
+                ),
+                "avoid_obstacle" => (
+                    json!({"distance":{"type":"number","minimum":0.5,"maximum":4,"description":"Forward lookahead distance in blocks (default 1.2)"}}),
+                    json!([]),
+                ),
+                "scan_area" => (
+                    json!({
+                        "min":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Minimum corner [x, y, z]"},
+                        "max":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Maximum corner [x, y, z] (each axis span <= 32)"},
+                        "filter":{"type":"string","description":"Optional case-insensitive block name substring filter"},
+                        "limit":{"type":"integer","minimum":1,"maximum":2048,"description":"Max blocks to return (default 512)"}
+                    }),
+                    json!(["min","max"]),
+                ),
+                "set_camera_mode" => (
+                    json!({"mode":{"type":"string","enum":["first_person","third_person_back","third_person_front"],"description":"Camera perspective mode"}}),
+                    json!(["mode"]),
+                ),
+                "subscribe_events" => (
+                    json!({
+                        "types":{"type":"array","items":{"type":"string"},"description":"Optional event type filter list"},
+                        "since_seq":{"type":"integer","minimum":0,"description":"Return events with seq greater than since_seq"},
+                        "limit":{"type":"integer","minimum":1,"maximum":512,"description":"Max buffered events to return (default 64)"}
+                    }),
+                    json!([]),
+                ),
+                "get_world_snapshot" => (
+                    json!({
+                        "radius":{"type":"integer","minimum":1,"maximum":12,"description":"Optional block scan horizontal radius (default 4, 1..12)"},
+                        "entity_radius":{"type":"number","minimum":1,"maximum":64,"description":"Optional nearby entity radius in blocks (default 16, 1..64)"}
+                    }),
+                    json!([]),
+                ),
+                "get_game_snapshot" => (
+                    json!({
+                        "include":{"type":"array","items":{"type":"string","enum":["player","world","blocks","entities"]},"uniqueItems":true,"description":"Optional sections to return; defaults to all"},
+                        "radius":{"type":"integer","minimum":1,"maximum":12,"description":"Block sample radius (default 6)"},
+                        "entity_radius":{"type":"number","minimum":1,"maximum":64,"description":"Nearby entity radius (default 24)"}
+                    }),
+                    json!([]),
+                ),
+                "get_nearby_blocks" => (
+                    json!({
+                        "center":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Optional center block [x, y, z]; defaults to player position"},
+                        "radius":{"type":"integer","minimum":1,"maximum":16,"description":"Horizontal radius in blocks (default 6, 1..16)"},
+                        "height":{"type":"integer","minimum":1,"maximum":32,"description":"Vertical half-height in blocks (default 4, 1..32)"},
+                        "filter":{"type":"string","description":"Case-insensitive substring filter on block name"},
+                        "only_mineable":{"type":"boolean","description":"Only return non-air, non-indestructible blocks"},
+                        "limit":{"type":"integer","minimum":1,"maximum":2048,"description":"Maximum blocks to return (default 128, 1..2048)"}
+                    }),
+                    json!([]),
+                ),
+                "execute_sequence" => (
+                    json!({
+                        "steps":{"type":"array","items":{"type":"object"},"minItems":1,"description":"Ordered list of API command objects (each containing an `op` field)"},
+                        "stop_on_error":{"type":"boolean","description":"Stop executing remaining steps when a step fails (default true)"},
+                        "step_delay_ms":{"type":"integer","minimum":0,"maximum":5000,"description":"Optional delay between steps in milliseconds (default 0)"},
+                        "timeout_ms":{"type":"integer","minimum":100,"maximum":120000,"description":"Optional overall sequence timeout in milliseconds (default 30000)"}
+                    }),
+                    json!(["steps"]),
+                ),
+                "execute_actions" => (
+                    json!({
+                        "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"op":{"type":"string","enum":["look","jump","drive","mine","attack","use_item","place_block","chat","stop","navigate"]}},"required":["op"],"additionalProperties":true},"description":"Ordered, sequential actions. Each step is deserialized as a typed API command before any action runs."},
+                        "stop_on_error":{"type":"boolean","description":"Stop after the first failed action (default true); false continues with later steps"},
+                        "step_delay_ms":{"type":"integer","minimum":0,"maximum":2000,"description":"Optional minimum delay between actions (default 0)"},
+                        "timeout_ms":{"type":"integer","minimum":100,"maximum":60000,"description":"Overall batch time budget (default 15000)"}
+                    }),
+                    json!(["steps"]),
+                ),
+                "get_mcp_metrics" => (json!({}), json!([])),
+                "wait_until" => (
+                    json!({
+                        "condition":{"type":"string","enum":["connected","initialized","on_ground","not_mining","mining_idle","navigation_idle","container_open","container_closed","item_count_at_least","health_at_least","health_at_most","near_position"],"description":"Condition to wait for"},
+                        "item":{"type":"string","description":"Item name substring for item_count_at_least"},
+                        "count":{"type":"integer","minimum":1,"description":"Minimum total item count for item_count_at_least (default 1)"},
+                        "value":{"type":"number","description":"Threshold value for health_at_least or health_at_most"},
+                        "position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Target [x, y, z] for near_position"},
+                        "distance":{"type":"number","minimum":0.1,"maximum":64,"description":"Max distance in blocks for near_position (default 2.0)"},
+                        "timeout_ms":{"type":"integer","minimum":50,"maximum":60000,"description":"Maximum wait duration in milliseconds (default 5000)"},
+                        "poll_interval_ms":{"type":"integer","minimum":50,"maximum":2000,"description":"Polling interval in milliseconds (default 100)"}
+                    }),
+                    json!(["condition"]),
+                ),
+                "get_action_history" => (
+                    json!({
+                        "limit":{"type":"integer","minimum":1,"maximum":256,"description":"Maximum history entries to return (default 32, 1..256)"}
+                    }),
+                    json!([]),
+                ),
+                "start_task" => (
+                    json!({
+                        "task":{"type":"string","enum":["navigate"],"description":"Long-running action to start"},
+                        "target":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Navigation target [x,y,z]"}
+                    }),
+                    json!(["task","target"]),
+                ),
+                "get_task_status" | "cancel_task" => (
+                    json!({"task_id":{"type":"string","minLength":1,"description":"ID returned by start_task"}}),
+                    json!(["task_id"]),
+                ),
+                "list_recipes" => (
+                    json!({
+                        "limit":{"type":"integer","minimum":1,"maximum":512,"description":"Maximum recipes to return (default 100, 1..512)"}
+                    }),
+                    json!([]),
+                ),
+                "search_recipes" => (
+                    json!({
+                        "query":{"type":"string","minLength":1,"description":"Case-insensitive item name substring to match in recipes"},
+                        "limit":{"type":"integer","minimum":1,"maximum":256,"description":"Maximum recipes to return (default 50, 1..256)"}
+                    }),
+                    json!(["query"]),
+                ),
+                "respawn" => (json!({}), json!([])),
+                "submit_form" => (
+                    json!({
+                        "form_id":{"type":"integer","minimum":0,"description":"Server modal form ID"},
+                        "response_json":{"type":"string","description":"JSON-encoded form response"}
+                    }),
+                    json!(["form_id","response_json"]),
+                ),
+                "cancel_form" => (
+                    json!({
+                        "form_id":{"type":"integer","minimum":0,"description":"Server modal form ID"}
+                    }),
+                    json!(["form_id"]),
+                ),
+                "get_creative_items" => (
+                    json!({
+                        "category":{"type":"string","description":"Optional creative category filter"},
+                        "query":{"type":"string","description":"Optional substring query"},
+                        "limit":{"type":"integer","minimum":1,"maximum":1024,"description":"Max items to return (default 200)"}
+                    }),
+                    json!([]),
+                ),
+                "take_creative_item" => (
+                    json!({
+                        "creative_net_id":{"type":"integer","minimum":1,"description":"Creative item network ID"},
+                        "destination_slot":{"type":"integer","minimum":0,"maximum":35,"description":"Inventory slot 0..35"},
+                        "count":{"type":"integer","minimum":1,"maximum":64,"description":"Stack count (default 64 or max stack)"}
+                    }),
+                    json!(["creative_net_id","destination_slot"]),
+                ),
+                "pick_block" => (
+                    json!({
+                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Target block [x,y,z]"},
+                        "with_data":{"type":"boolean","description":"Include block entity NBT data"}
+                    }),
+                    json!(["position"]),
+                ),
+                "get_available_commands" => (
+                    json!({
+                        "filter":{"type":"string","description":"Optional command prefix/substring filter"}
+                    }),
+                    json!([]),
+                ),
                 _ => (json!({}), json!([])),
             };
             json!({
@@ -545,6 +944,88 @@ fn tool_list() -> Value {
         })
         .collect();
     json!({"tools":tools})
+    })
+}
+
+const MCP_TOOL_NAMES: &[&str] = &[
+    "api_ping",
+    "api_controller",
+    "api_command_help",
+    "api_disconnect",
+];
+
+fn tool_list() -> Value {
+    let operations = mcbe_rs_types::command::OPERATIONS.iter()
+        .filter(|op| **op != "execute_sequence")
+        .map(|op| json!(op))
+        .collect::<Vec<_>>();
+    json!({
+        "tools": [
+            {
+                "name":"api_ping",
+                "description":"Check whether the mcbe-rs Controller API is responsive; does not require a Bedrock login.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":true}
+            },
+            {
+                "name":"api_controller",
+                "description":"Queue and execute 1..=64 Controller API commands in order. Each command is validated before execution; mutations are never parallelized. Nested execute_sequence is not accepted.",
+                "inputSchema":{
+                    "type":"object",
+                    "properties":{
+                        "commands":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"op":{"type":"string","enum":operations}},"required":["op"],"additionalProperties":true},"description":"Ordered Controller API command objects. Use api_command_help to inspect operations and their arguments."},
+                        "stop_on_error":{"type":"boolean","default":true,"description":"Stop at the first failed command; false continues with the remaining queue."},
+                        "step_delay_ms":{"type":"integer","minimum":0,"maximum":5000,"default":0,"description":"Optional delay between commands."},
+                        "timeout_ms":{"type":"integer","minimum":100,"maximum":120000,"default":60000,"description":"Overall queue execution budget."}
+                    },
+                    "required":["commands"],
+                    "additionalProperties":false
+                },
+                "annotations":{"readOnlyHint":false}
+            },
+            {
+                "name":"api_command_help",
+                "description":"List queueable Controller API commands and their argument schemas. Nested execute_sequence is omitted. Optionally filter by operation name or description.",
+                "inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Optional case-insensitive substring filter"}},"additionalProperties":false},
+                "annotations":{"readOnlyHint":true}
+            },
+            {
+                "name":"api_disconnect",
+                "description":"Disconnect the active Bedrock session owned by this Controller.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":false}
+            }
+        ]
+    })
+}
+
+fn controller_command_help(query: Option<&str>) -> Value {
+    let catalog = controller_command_schemas();
+    let Some(entries) = catalog["tools"].as_array() else {
+        return json!({"count":0,"commands":[]});
+    };
+    let allowed: HashSet<&str> = mcbe_rs_types::command::OPERATIONS.iter().copied()
+        .filter(|op| *op != "execute_sequence")
+        .collect();
+    let query = query.map(str::to_ascii_lowercase);
+    let mut seen = HashSet::new();
+    let commands = entries.iter().filter_map(|entry| {
+        let op = entry["name"].as_str()?;
+        if !allowed.contains(op) || !seen.insert(op.to_owned()) {
+            return None;
+        }
+        let description = entry["description"].as_str().unwrap_or("");
+        if query.as_ref().is_some_and(|q| !op.to_ascii_lowercase().contains(q) && !description.to_ascii_lowercase().contains(q)) {
+            return None;
+        }
+        Some(json!({
+            "op":op,
+            "queueable":true,
+            "description":description,
+            "input_schema":entry["inputSchema"]
+        }))
+    }).collect::<Vec<_>>();
+    json!({"count":commands.len(),"commands":commands})
 }
 
 fn resource_list() -> Value {
@@ -723,6 +1204,8 @@ struct SharedState {
     ws_slot: Mutex<Option<Arc<WsConnection>>>,
     events: Mutex<EventBuffer>,
     event_notify: Notify,
+    metrics: McpMetrics,
+    tasks: TaskManager,
 }
 
 impl SharedState {
@@ -731,7 +1214,53 @@ impl SharedState {
             ws_slot: Mutex::new(None),
             events: Mutex::new(EventBuffer::default()),
             event_notify: Notify::new(),
+            metrics: McpMetrics::default(),
+            tasks: TaskManager::default(),
         })
+    }
+}
+
+#[derive(Clone)]
+enum TaskBackend {
+    Direct(Controller),
+    Bridge {
+        client: reqwest::Client,
+        endpoint: String,
+        token: String,
+        shared: Arc<SharedState>,
+    },
+}
+
+impl TaskBackend {
+    async fn call(&self, command: Command) -> (bool, Value) {
+        match self {
+            Self::Direct(controller) => match controller.call(command).await {
+                Ok(value) => (false, value),
+                Err(error) => {
+                    let code = match error.downcast_ref::<Failure>() {
+                        Some(Failure::Input) => "invalid_input",
+                        Some(Failure::NotFound) => "not_found",
+                        Some(Failure::Unavailable) => "unavailable",
+                        Some(Failure::Login) => "login_failed",
+                        None => "session_error",
+                    };
+                    (true, json!({"code":code,"error":error.to_string()}))
+                }
+            },
+            Self::Bridge { client, endpoint, token, shared } => {
+                match serde_json::to_value(command) {
+                    Ok(value) => bridge_call_api_command(client, endpoint, token, shared, value).await,
+                    Err(error) => (true, json!({"error":format!("{error}")})),
+                }
+            }
+        }
+    }
+
+    async fn call_timeout(&self, command: Command, timeout: Duration) -> (bool, Value) {
+        match tokio::time::timeout(timeout, self.call(command)).await {
+            Ok(result) => result,
+            Err(_) => (true, json!({"code":"task_command_timeout","error":"task command timed out"})),
+        }
     }
 }
 
@@ -800,6 +1329,236 @@ async fn run_ws_loop(ws_url: String, token: String, shared: Arc<SharedState>) {
     }
 }
 
+#[derive(Default, Clone)]
+struct McpMetrics {
+    tools: Arc<StdMutex<HashMap<String, ToolMetric>>>,
+}
+
+#[derive(Default)]
+struct ToolMetric {
+    requests: u64,
+    errors: u64,
+    max_ns: u64,
+    samples_ns: VecDeque<u64>,
+}
+
+impl McpMetrics {
+    fn record(&self, tool: &str, elapsed: Duration, failed: bool) {
+        let mut tools = self.tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let metric = tools.entry(tool.to_owned()).or_default();
+        metric.requests = metric.requests.saturating_add(1);
+        metric.errors = metric.errors.saturating_add(u64::from(failed));
+        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        metric.max_ns = metric.max_ns.max(elapsed_ns);
+        if metric.samples_ns.len() == MAX_METRIC_SAMPLES_PER_TOOL {
+            metric.samples_ns.pop_front();
+        }
+        metric.samples_ns.push_back(elapsed_ns);
+    }
+
+    fn snapshot(&self) -> Value {
+        let tools = self.tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut names: Vec<_> = tools.keys().collect();
+        names.sort_unstable();
+        let metrics = names.into_iter().filter_map(|name| {
+            let metric = tools.get(name)?;
+            let mut samples: Vec<_> = metric.samples_ns.iter().copied().collect();
+            samples.sort_unstable();
+            let percentile = |p: usize| -> u64 {
+                samples.get(samples.len().saturating_mul(p).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0)
+            };
+            Some(json!({
+                "tool": name,
+                "requests": metric.requests,
+                "errors": metric.errors,
+                "error_rate": if metric.requests == 0 { 0.0 } else { metric.errors as f64 / metric.requests as f64 },
+                "sample_count": samples.len(),
+                "sample_window": MAX_METRIC_SAMPLES_PER_TOOL,
+                "p50_ns": percentile(50),
+                "p95_ns": percentile(95),
+                "p99_ns": percentile(99),
+                "max_ns": metric.max_ns
+            }))
+        }).collect::<Vec<_>>();
+        json!({"scope":"MCP handler and Core/API dispatch wall time", "tools":metrics})
+    }
+}
+
+fn mcp_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(MCP_TRACE_ENV).is_ok_and(|value| value == "1"))
+}
+
+const MAX_ACTIVE_TASKS: usize = 8;
+const MAX_TASK_HISTORY: usize = 64;
+const TASK_RETENTION: Duration = Duration::from_secs(300);
+
+fn navigation_task_summary(value: &Value) -> Value {
+    let route = value.get("navigation").unwrap_or(value);
+    json!({
+        "active": value.get("active").cloned().unwrap_or(Value::Null),
+        "feet": value.get("feet").cloned().unwrap_or(Value::Null),
+        "walking_blocked": value.get("walking_blocked").cloned().unwrap_or(Value::Null),
+        "navigation": {
+            "status": route.get("status").cloned().unwrap_or(Value::Null),
+            "next_waypoint": route.get("next_waypoint").cloned().unwrap_or(Value::Null),
+            "waypoint_count": route.get("path").and_then(Value::as_array).map_or(0, Vec::len)
+        }
+    })
+}
+
+#[derive(Default, Clone)]
+struct TaskManager {
+    tasks: Arc<StdMutex<HashMap<String, ManagedTask>>>,
+}
+
+struct ManagedTask {
+    task_type: &'static str,
+    status: &'static str,
+    phase: String,
+    started_at_unix_ms: u128,
+    finished_at: Option<Instant>,
+    progress: Value,
+    result: Option<Value>,
+    error: Option<String>,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+impl TaskManager {
+    fn prune(tasks: &mut HashMap<String, ManagedTask>) {
+        tasks.retain(|_, task| task.finished_at.is_none_or(|at| at.elapsed() < TASK_RETENTION));
+        while tasks.len() >= MAX_TASK_HISTORY {
+            let oldest = tasks.iter()
+                .filter(|(_, task)| task.finished_at.is_some())
+                .min_by_key(|(_, task)| task.started_at_unix_ms)
+                .map(|(id, _)| id.clone());
+            let Some(oldest) = oldest else { break };
+            tasks.remove(&oldest);
+        }
+    }
+
+    fn start_navigation(&self, backend: TaskBackend, target: [i32; 3]) -> Result<Value, &'static str> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune(&mut tasks);
+        if tasks.values().filter(|task| task.finished_at.is_none()).count() >= MAX_ACTIVE_TASKS {
+            return Err("task capacity is full");
+        }
+        if tasks.len() >= MAX_TASK_HISTORY {
+            return Err("task history is full; wait for retained tasks to expire");
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let (cancel, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let started_at_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        tasks.insert(id.clone(), ManagedTask {
+            task_type: "navigate",
+            status: "queued",
+            phase: "queued".into(),
+            started_at_unix_ms,
+            finished_at: None,
+            progress: Value::Null,
+            result: None,
+            error: None,
+            cancel,
+        });
+        drop(tasks);
+
+        let manager = self.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            manager.update(&task_id, "running", "starting", Value::Null, None, None, false);
+            let (failed, result) = backend.call_timeout(Command::Navigate { target: Some(target) }, Duration::from_secs(10)).await;
+            if failed {
+                manager.update(&task_id, "failed", "start_failed", Value::Null, Some(result.clone()), Some(result.to_string()), true);
+                return;
+            }
+            let initial_progress = navigation_task_summary(&result);
+            manager.update(&task_id, "running", "navigating", initial_progress.clone(), Some(initial_progress), None, false);
+            loop {
+                tokio::select! {
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || !*cancel_rx.borrow() { continue; }
+                        let (cancel_failed, cancel_result) = backend.call_timeout(Command::CancelAction { action: Some("navigate".into()) }, Duration::from_secs(3)).await;
+                        if cancel_failed {
+                            manager.update(&task_id, "failed", "cancel_failed", Value::Null, Some(cancel_result.clone()), Some(cancel_result.to_string()), true);
+                        } else if cancel_result["cancelled"].as_array().is_some_and(|items| items.iter().any(|item| item == "navigate")) {
+                            manager.update(&task_id, "cancelled", "cancelled", Value::Null, Some(cancel_result), None, true);
+                        } else {
+                            manager.update(&task_id, "completed", "already_finished", Value::Null, Some(cancel_result), None, true);
+                        }
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+                let (failed, progress) = backend.call_timeout(Command::GetNavigationStatus, Duration::from_secs(3)).await;
+                if failed {
+                    manager.update(&task_id, "failed", "status_failed", Value::Null, Some(progress.clone()), Some(progress.to_string()), true);
+                    return;
+                }
+                let summary = navigation_task_summary(&progress);
+                if !progress["active"].as_bool().unwrap_or(false) {
+                    let navigation_status = progress["navigation"]["status"].as_str().unwrap_or("idle");
+                    match navigation_status {
+                        "blocked" => manager.update(&task_id, "failed", "blocked", summary.clone(), Some(summary), Some("navigation was blocked by the world state".into()), true),
+                        "cancelled" => manager.update(&task_id, "cancelled", "cancelled_externally", summary.clone(), Some(summary), None, true),
+                        _ => manager.update(&task_id, "completed", "completed", summary.clone(), Some(summary), None, true),
+                    }
+                    return;
+                }
+                manager.update(&task_id, "running", "navigating", summary.clone(), Some(summary), None, false);
+            }
+        });
+
+        Ok(json!({"task_id": id, "task_type": "navigate", "status": "queued", "cancel_note": "cancellation is confirmed only after the Core reports the navigation action stopped"}))
+    }
+
+    fn update(&self, id: &str, status: &'static str, phase: &str, progress: Value, result: Option<Value>, error: Option<String>, finished: bool) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(task) = tasks.get_mut(id) {
+            task.status = status;
+            task.phase = phase.to_owned();
+            task.progress = progress;
+            if result.is_some() { task.result = result; }
+            task.error = error;
+            if finished { task.finished_at = Some(Instant::now()); }
+        }
+    }
+
+    fn status(&self, id: &str) -> Option<Value> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune(&mut tasks);
+        let task = tasks.get(id)?;
+        Some(json!({
+            "task_id": id,
+            "task_type": task.task_type,
+            "status": task.status,
+            "phase": task.phase,
+            "started_at_unix_ms": task.started_at_unix_ms,
+            "elapsed_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().saturating_sub(task.started_at_unix_ms),
+            "progress": task.progress,
+            "result": task.result,
+            "error": task.error
+        }))
+    }
+
+    fn cancel(&self, id: &str) -> Result<Value, &'static str> {
+        let tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let task = tasks.get(id).ok_or("task not found or expired")?;
+        if task.finished_at.is_some() {
+            return Err("task is already finished");
+        }
+        task.cancel.send(true).map_err(|_| "task cancellation channel closed")?;
+        Ok(json!({"task_id":id,"status":"cancellation_requested","confirmed":false}))
+    }
+
+    fn cancel_all(&self) {
+        let tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for task in tasks.values().filter(|task| task.finished_at.is_none()) {
+            let _ = task.cancel.send(true);
+        }
+    }
+}
+
 /// Shared Streamable HTTP MCP state embedded in the main HTTP router (`/mcp`).
 #[derive(Clone)]
 pub struct McpHttpState {
@@ -807,6 +1566,8 @@ pub struct McpHttpState {
     events: Arc<Mutex<EventBuffer>>,
     event_notify: Arc<Notify>,
     sessions: Arc<Mutex<HashSet<String>>>,
+    metrics: McpMetrics,
+    tasks: TaskManager,
 }
 
 impl McpHttpState {
@@ -843,11 +1604,14 @@ impl McpHttpState {
             events,
             event_notify,
             sessions: Arc::new(Mutex::new(HashSet::new())),
+            metrics: McpMetrics::default(),
+            tasks: TaskManager::default(),
         }
     }
 
     async fn call_command(&self, cmd: Command) -> (bool, Value) {
-        match self.controller.call(cmd).await {
+        let started = Instant::now();
+        let result = match self.controller.call(cmd).await {
             Ok(val) => (false, val),
             Err(err) => {
                 let code = match err.downcast_ref::<Failure>() {
@@ -859,7 +1623,9 @@ impl McpHttpState {
                 };
                 (true, json!({"code": code, "error": err.to_string()}))
             }
-        }
+        };
+        self.metrics.record("core_dispatch", started.elapsed(), result.0);
+        result
     }
 }
 
@@ -869,7 +1635,7 @@ enum CommandBackend<'a> {
         client: &'a reqwest::Client,
         endpoint: &'a str,
         token: &'a str,
-        shared: &'a SharedState,
+        shared: &'a Arc<SharedState>,
     },
 }
 
@@ -881,8 +1647,35 @@ impl<'a> CommandBackend<'a> {
         }
     }
 
-    async fn call_api_command(&self, cmd_val: Value) -> (bool, Value) {
+    fn metrics(&self) -> &McpMetrics {
         match self {
+            Self::Direct(state) => &state.metrics,
+            Self::Bridge { shared, .. } => &shared.metrics,
+        }
+    }
+
+    fn tasks(&self) -> &TaskManager {
+        match self {
+            Self::Direct(state) => &state.tasks,
+            Self::Bridge { shared, .. } => &shared.tasks,
+        }
+    }
+
+    fn owned_task_backend(&self) -> TaskBackend {
+        match self {
+            Self::Direct(state) => TaskBackend::Direct(state.controller.clone()),
+            Self::Bridge { client, endpoint, token, shared } => TaskBackend::Bridge {
+                client: (*client).clone(),
+                endpoint: (*endpoint).to_owned(),
+                token: (*token).to_owned(),
+                shared: (*shared).clone(),
+            },
+        }
+    }
+
+    async fn call_api_command(&self, cmd_val: Value) -> (bool, Value) {
+        let started = Instant::now();
+        let result = match self {
             Self::Direct(state) => match serde_json::from_value::<Command>(cmd_val) {
                 Ok(cmd) => state.call_command(cmd).await,
                 Err(_) => (true, json!({"code": "invalid_command", "error": "invalid tool arguments"})),
@@ -893,8 +1686,145 @@ impl<'a> CommandBackend<'a> {
                 token,
                 shared,
             } => bridge_call_api_command(client, endpoint, token, shared, cmd_val).await,
+        };
+        self.metrics().record("api_dispatch", started.elapsed(), result.0);
+        result
+    }
+}
+
+fn parse_navigation_target(value: &Value) -> Result<[i32; 3], &'static str> {
+    let coordinates = value.as_array().filter(|items| items.len() == 3).ok_or("target must be [x,y,z]")?;
+    let mut target = [0; 3];
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let value = coordinate.as_i64().ok_or("target coordinates must be integers")?;
+        target[index] = i32::try_from(value).map_err(|_| "target coordinate is outside the 32-bit block range")?;
+    }
+    Ok(target)
+}
+
+fn strip_optional_nulls(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|_, value| !value.is_null());
+            for value in object.values_mut() {
+                strip_optional_nulls(value);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(strip_optional_nulls),
+        _ => {}
+    }
+}
+
+fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<Command, String> {
+    let raw = args.get("commands").and_then(Value::as_array).ok_or("commands must be an array")?;
+    if !(1..=64).contains(&raw.len()) {
+        return Err("commands must contain 1..=64 operations".into());
+    }
+    let stop_on_error = match args.get("stop_on_error") {
+        None => true,
+        Some(value) => value.as_bool().ok_or("stop_on_error must be a boolean")?,
+    };
+    let step_delay_ms = match args.get("step_delay_ms") {
+        None => 0,
+        Some(value) => value.as_u64().ok_or("step_delay_ms must be an integer")?,
+    };
+    if step_delay_ms > 5_000 {
+        return Err("step_delay_ms must be in 0..=5000".into());
+    }
+    let timeout_ms = match args.get("timeout_ms") {
+        None => 60_000,
+        Some(value) => value.as_u64().ok_or("timeout_ms must be an integer")?,
+    };
+    if !(100..=120_000).contains(&timeout_ms) {
+        return Err("timeout_ms must be in 100..=120000".into());
+    }
+
+    let allowed: HashSet<&str> = mcbe_rs_types::command::OPERATIONS.iter().copied().collect();
+    let mut commands = Vec::with_capacity(raw.len());
+    for (index, raw_command) in raw.iter().enumerate() {
+        let mut raw_command = raw_command.clone();
+        strip_optional_nulls(&mut raw_command);
+        let op = raw_command.get("op").and_then(Value::as_str)
+            .ok_or_else(|| format!("command {index} requires an op"))?;
+        if !allowed.contains(op) {
+            return Err(format!("command {index} uses an unknown Controller API op `{op}`"));
+        }
+        if op == "execute_sequence" {
+            return Err(format!("command {index} cannot nest execute_sequence"));
+        }
+        let mut command = raw_command;
+        let Value::Object(ref mut map) = command else {
+            return Err(format!("command {index} must be an object"));
+        };
+        enforce_mcp_reach_and_aim(map);
+        serde_json::from_value::<Command>(command.clone())
+            .map_err(|error| format!("invalid command {index}: {error}"))?;
+        commands.push(command);
+    }
+    Ok(Command::ExecuteSequence {
+        steps: commands,
+        stop_on_error: Some(stop_on_error),
+        step_delay_ms: Some(step_delay_ms),
+        timeout_ms: Some(timeout_ms),
+    })
+}
+
+fn validate_execute_actions(args: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let steps = args.get("steps").and_then(Value::as_array).ok_or("steps must be an array")?;
+    if !(1..=32).contains(&steps.len()) {
+        return Err("steps must contain 1..=32 actions".into());
+    }
+    let delay = match args.get("step_delay_ms") {
+        None => 0,
+        Some(value) => value.as_u64().ok_or("step_delay_ms must be an integer")?,
+    };
+    if delay > 2_000 {
+        return Err("step_delay_ms must be in 0..=2000".into());
+    }
+    let timeout = match args.get("timeout_ms") {
+        None => 15_000,
+        Some(value) => value.as_u64().ok_or("timeout_ms must be an integer")?,
+    };
+    if !(100..=60_000).contains(&timeout) {
+        return Err("timeout_ms must be in 100..=60000".into());
+    }
+    const ALLOWED: &[&str] = &["look", "jump", "drive", "mine", "attack", "use_item", "place_block", "chat", "stop", "navigate"];
+    for (index, step) in steps.iter().enumerate() {
+        let op = step.get("op").and_then(Value::as_str).ok_or_else(|| format!("action {index} requires an op"))?;
+        if !ALLOWED.contains(&op) {
+            return Err(format!("action {index} uses unsupported op `{op}`"));
+        }
+        let mut step = step.clone();
+        let Value::Object(ref mut map) = step else { return Err(format!("action {index} must be an object")) };
+        enforce_mcp_reach_and_aim(map);
+        serde_json::from_value::<Command>(step).map_err(|error| format!("invalid action {index}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn mark_unrun_actions(mut value: Value, requested: usize) -> Value {
+    let completed = value["steps"].as_array().map_or(0, Vec::len);
+    value["not_run_indices"] = json!((completed..requested).collect::<Vec<_>>());
+    value
+}
+
+fn select_game_snapshot_sections(mut data: Value, include: Option<&Value>) -> Value {
+    let requested: Vec<&str> = include.and_then(Value::as_array).map(|items| {
+        items.iter().filter_map(Value::as_str).collect()
+    }).unwrap_or_else(|| vec!["player", "world", "blocks", "entities"]);
+    let mut snapshot = serde_json::Map::new();
+    if requested.contains(&"player") { snapshot.insert("player".into(), data["player"].take()); }
+    if requested.contains(&"world") {
+        for field in ["dimension", "difficulty", "time", "weather", "loaded_sub_chunks"] {
+            if !data[field].is_null() { snapshot.insert(field.into(), data[field].take()); }
         }
     }
+    if requested.contains(&"blocks") { snapshot.insert("nearby_block_counts".into(), data["nearby_block_counts"].take()); }
+    if requested.contains(&"entities") { snapshot.insert("nearby_entities".into(), data["nearby_entities"].take()); }
+    let captured_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    snapshot.insert("captured_at_unix_ms".into(), json!(captured_ms));
+    snapshot.insert("source".into(), json!("live_core_snapshot"));
+    Value::Object(snapshot)
 }
 
 fn sanitize_tool_arguments(raw: Option<&Value>) -> Result<serde_json::Map<String, Value>, ()> {
@@ -910,6 +1840,26 @@ fn sanitize_tool_arguments(raw: Option<&Value>) -> Result<serde_json::Map<String
             Ok(cleaned)
         }
         _ => Err(()),
+    }
+}
+
+/// MCP tool calls always enforce 3-block reach and block-face auto-aim on mine/attack,
+/// including nested steps inside `execute_sequence`.
+fn enforce_mcp_reach_and_aim(cmd_args: &mut serde_json::Map<String, Value>) {
+    let op = cmd_args.get("op").and_then(Value::as_str).unwrap_or("");
+    if op == "mine" || op == "break_block_at_view" {
+        cmd_args.insert("aim".into(), json!(true));
+        cmd_args.insert("enforce_reach".into(), json!(true));
+    } else if op == "attack" || op == "attack_at_view" {
+        cmd_args.insert("enforce_reach".into(), json!(true));
+    } else if op == "execute_sequence" {
+        if let Some(Value::Array(steps)) = cmd_args.get_mut("steps") {
+            for step in steps {
+                if let Value::Object(map) = step {
+                    enforce_mcp_reach_and_aim(map);
+                }
+            }
+        }
     }
 }
 
@@ -989,15 +1939,122 @@ async fn handle_rpc(
             let params = &request["params"];
             let Some(name) = params["name"]
                 .as_str()
-                .filter(|n| TOOLS.iter().any(|(t, _)| t == n))
+                .filter(|n| MCP_TOOL_NAMES.contains(n))
             else {
                 return Some(error(id, -32602, "unknown tool"));
             };
+            let call_started = Instant::now();
+            let request_id = id.to_string();
             let Ok(args) = sanitize_tool_arguments(params.get("arguments")) else {
+                backend.metrics().record(name, call_started.elapsed(), true);
                 return Some(error(id, -32602, "invalid tool arguments"));
             };
+            if name == "get_game_snapshot" {
+                if let Some(include) = args.get("include") {
+                    let Some(sections) = include.as_array() else {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32602, "include must be an array"));
+                    };
+                    let mut seen = HashSet::new();
+                    if sections.len() > 4 || sections.iter().any(|section| {
+                        let Some(section) = section.as_str() else { return true };
+                        !matches!(section, "player" | "world" | "blocks" | "entities") || !seen.insert(section)
+                    }) {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32602, "include contains an unsupported or duplicate section"));
+                    }
+                }
+                if let Some(radius) = args.get("radius")
+                    && !radius.as_u64().is_some_and(|value| (1..=12).contains(&value))
+                {
+                    backend.metrics().record(name, call_started.elapsed(), true);
+                    return Some(error(id, -32602, "radius must be an integer in 1..=12"));
+                }
+                if let Some(radius) = args.get("entity_radius")
+                    && !radius.as_f64().is_some_and(|value| value.is_finite() && (1.0..=64.0).contains(&value))
+                {
+                    backend.metrics().record(name, call_started.elapsed(), true);
+                    return Some(error(id, -32602, "entity_radius must be a finite number in 1..=64"));
+                }
+            }
             let (events, event_notify) = backend.event_bus();
-            if name == "poll_events" {
+            let response = if name == "api_ping" || name == "api_disconnect" {
+                if !args.is_empty() {
+                    backend.metrics().record(name, call_started.elapsed(), true);
+                    return Some(error(id, -32602, "this tool does not accept arguments"));
+                }
+                let op = if name == "api_ping" { "ping" } else { "disconnect" };
+                let (failed, value) = backend.call_api_command(json!({"op":op})).await;
+                json!({"isError":failed,"content":[{"type":"text","text":value.to_string()}]})
+            } else if name == "api_command_help" {
+                if args.keys().any(|key| key != "query") {
+                    backend.metrics().record(name, call_started.elapsed(), true);
+                    return Some(error(id, -32602, "unsupported api_command_help argument"));
+                }
+                let query = match args.get("query") {
+                    None => None,
+                    Some(Value::String(query)) => Some(query.as_str()),
+                    Some(_) => {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32602, "query must be a string"));
+                    }
+                };
+                let help = controller_command_help(query);
+                json!({"isError":false,"content":[{"type":"text","text":help.to_string()}]})
+            } else if name == "api_controller" {
+                if args.keys().any(|key| !matches!(key.as_str(), "commands" | "stop_on_error" | "step_delay_ms" | "timeout_ms")) {
+                    backend.metrics().record(name, call_started.elapsed(), true);
+                    return Some(error(id, -32602, "unsupported api_controller argument"));
+                }
+                let command = match build_api_controller_queue(&args) {
+                    Ok(command) => command,
+                    Err(message) => {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32602, &message));
+                    }
+                };
+                let requested = args["commands"].as_array().map_or(0, Vec::len);
+                let command = match serde_json::to_value(command) {
+                    Ok(command) => command,
+                    Err(_) => {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32603, "could not encode Controller queue"));
+                    }
+                };
+                let (mut failed, mut value) = backend.call_api_command(command).await;
+                if !failed {
+                    value = mark_unrun_actions(value, requested);
+                    failed = value["status"].as_str() != Some("completed");
+                }
+                json!({"isError":failed,"content":[{"type":"text","text":value.to_string()}]})
+            } else if name == "get_mcp_metrics" {
+                json!({"isError":false,"content":[{"type":"text","text":backend.metrics().snapshot().to_string()}]})
+            } else if name == "start_task" {
+                let result = if args.get("task").and_then(Value::as_str) != Some("navigate") {
+                    Err("unsupported task type")
+                } else {
+                    args.get("target").ok_or("target is required")
+                        .and_then(parse_navigation_target)
+                        .and_then(|target| backend.tasks().start_navigation(backend.owned_task_backend(), target))
+                };
+                match result {
+                    Ok(value) => json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]}),
+                    Err(message) => json!({"isError":true,"content":[{"type":"text","text":json!({"code":"invalid_or_unavailable_task","error":message}).to_string()}]}),
+                }
+            } else if name == "get_task_status" {
+                match args.get("task_id").and_then(Value::as_str).and_then(|id| backend.tasks().status(id)) {
+                    Some(value) => json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]}),
+                    None => json!({"isError":true,"content":[{"type":"text","text":json!({"code":"task_not_found","error":"task not found or expired"}).to_string()}]}),
+                }
+            } else if name == "cancel_task" {
+                let result = args.get("task_id").and_then(Value::as_str)
+                    .ok_or("task_id is required")
+                    .and_then(|id| backend.tasks().cancel(id));
+                match result {
+                    Ok(value) => json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]}),
+                    Err(message) => json!({"isError":true,"content":[{"type":"text","text":json!({"code":"task_cancellation_failed","error":message}).to_string()}]}),
+                }
+            } else if name == "poll_events" {
                 let since_seq = args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
                 let limit = args
                     .get("limit")
@@ -1062,16 +2119,73 @@ async fn handle_rpc(
                     }
                 }
                 json!({"isError":false,"content":[{"type":"text","text":result.to_string()}]})
+            } else if name == "subscribe_events" {
+                let since_seq = args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(64)
+                    .clamp(1, 512) as usize;
+                let types: Vec<String> = args
+                    .get("types")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut buf = events.lock().await;
+                let snap = buf.snapshot(since_seq, limit, &types, false);
+                let payload = json!({
+                    "subscribed": true,
+                    "types": types,
+                    "latest_seq": snap["latest_seq"],
+                    "events": snap["events"]
+                });
+                json!({"isError":false,"content":[{"type":"text","text":payload.to_string()}]})
             } else {
                 let mut cmd_args = args;
-                cmd_args.insert("op".into(), json!(name));
-                let cmd = Value::Object(cmd_args);
-                if serde_json::from_value::<Command>(cmd.clone()).is_err() {
-                    return Some(error(id, -32602, "invalid tool arguments"));
+                let include = if name == "get_game_snapshot" { cmd_args.remove("include") } else { None };
+                if name == "execute_actions" {
+                    if let Err(message) = validate_execute_actions(&cmd_args) {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32602, &message));
+                    }
+                    cmd_args.entry("stop_on_error").or_insert(json!(true));
+                    cmd_args.entry("step_delay_ms").or_insert(json!(0));
+                    cmd_args.entry("timeout_ms").or_insert(json!(15_000));
                 }
-                let (failed, val) = backend.call_api_command(cmd).await;
+                let op = match name {
+                    "execute_actions" => "execute_sequence",
+                    "get_game_snapshot" => "get_world_snapshot",
+                    other => other,
+                };
+                cmd_args.insert("op".into(), json!(op));
+                enforce_mcp_reach_and_aim(&mut cmd_args);
+                let cmd = Value::Object(cmd_args);
+                let requested_actions = cmd["steps"].as_array().map_or(0, Vec::len);
+                if let Err(err) = serde_json::from_value::<Command>(cmd.clone()) {
+                    backend.metrics().record(name, call_started.elapsed(), true);
+                    return Some(error(id, -32602, &format!("invalid tool arguments: {err}")));
+                }
+                let (mut failed, mut val) = backend.call_api_command(cmd).await;
+                if name == "get_game_snapshot" && !failed {
+                    val = select_game_snapshot_sections(val, include.as_ref());
+                } else if name == "execute_actions" && !failed {
+                    val = mark_unrun_actions(val, requested_actions);
+                    failed = val["status"].as_str() != Some("completed");
+                }
                 json!({"isError":failed,"content":[{"type":"text","text":val.to_string()}]})
+            };
+            let failed = response["isError"].as_bool().unwrap_or(false);
+            let elapsed = call_started.elapsed();
+            backend.metrics().record(name, elapsed, failed);
+            if mcp_trace_enabled() {
+                eprintln!("mcp_request request_id={request_id} tool={name} elapsed_us={} failed={failed}", elapsed.as_micros());
             }
+            response
         }
         _ => return Some(error(id, -32601, "unknown method")),
     };
@@ -1272,6 +2386,19 @@ pub async fn http_options() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+fn sanitize_bridge_error(value: Value) -> Value {
+    let source_code = value.get("code").and_then(Value::as_str).unwrap_or("");
+    let (code, message) = match source_code {
+        "invalid_input" | "invalid_command" => ("invalid_input", "invalid command arguments"),
+        "not_found" => ("not_found", "requested game object was not found"),
+        "unavailable" => ("unavailable", "game session is unavailable"),
+        "login_failed" => ("login_failed", "game login failed"),
+        "" if value["error"].as_str().is_some_and(|text| text.contains("timed out")) => ("transport_timeout", "API command timed out"),
+        _ => ("session_error", "game command failed"),
+    };
+    json!({"code":code,"error":message})
+}
+
 async fn bridge_call_api_command(
     client: &reqwest::Client,
     endpoint: &str,
@@ -1295,8 +2422,8 @@ async fn bridge_call_api_command(
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().await.insert(id, tx);
         if conn.tx.send(Value::Object(payload).to_string()).await.is_ok() {
-            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(60), rx).await {
-                return res;
+            if let Ok(Ok((failed, value))) = tokio::time::timeout(Duration::from_secs(60), rx).await {
+                return if failed { (true, sanitize_bridge_error(value)) } else { (false, value) };
             }
             conn.pending.lock().await.remove(&id);
             return (true, json!({"error":"WebSocket command timed out"}));
@@ -1321,7 +2448,7 @@ async fn bridge_call_api_command(
         let val = if !failed {
             raw.get("result").cloned().unwrap_or(raw)
         } else {
-            raw
+            sanitize_bridge_error(raw)
         };
         Ok((failed, val))
     }
@@ -1383,12 +2510,44 @@ pub async fn stdio(address: SocketAddr, token: String) -> Result<()> {
             .await?
             == 0
         {
+            bridge.shared.tasks.cancel_all();
             ws_task.abort();
             return Ok(());
         }
         ensure!(line.len() <= 65536, "MCP message too large");
         let reply = match serde_json::from_slice(&line) {
             Ok(value) => bridge.handle(value).await,
+            Err(_) => Some(error(&Value::Null, -32700, "parse error")),
+        };
+        if let Some(reply) = reply {
+            output.write_all(reply.to_string().as_bytes()).await?;
+            output.write_all(b"\n").await?;
+            output.flush().await?;
+        }
+    }
+}
+
+/// Serve MCP directly over stdio using one in-process shared Controller.
+/// Unlike [`stdio`], this mode does not proxy commands through the local HTTP/WebSocket server.
+pub async fn stdio_direct(controller: Controller) -> Result<()> {
+    let state = McpHttpState::new(controller);
+    let mut initialized = false;
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    let mut line = Vec::new();
+    eprintln!("mcbe-rs-api MCP stdio direct mode ready");
+    loop {
+        line.clear();
+        if (&mut input).take(65537).read_until(b'\n', &mut line).await? == 0 {
+            state.tasks.cancel_all();
+            return Ok(());
+        }
+        ensure!(line.len() <= 65536, "MCP message too large");
+        let reply = match serde_json::from_slice(&line) {
+            Ok(value) => {
+                let backend = CommandBackend::Direct(&state);
+                handle_rpc(&backend, &mut initialized, true, value).await
+            }
             Err(_) => Some(error(&Value::Null, -32700, "parse error")),
         };
         if let Some(reply) = reply {
@@ -1414,22 +2573,199 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tools_cover_every_websocket_operation() {
-        let listed: Vec<&str> = TOOLS.iter().map(|(name, _)| *name).collect();
-        for op in mcbe_rs_types::command::OPERATIONS {
-            assert!(
-                listed.contains(op),
-                "MCP TOOLS missing WebSocket API operation '{op}'"
-            );
+    fn mcp_exposes_four_tools_and_command_help_covers_controller_operations() {
+        let listed = tool_list();
+        let tools = listed["tools"].as_array().unwrap();
+        let names = tools.iter().filter_map(|tool| tool["name"].as_str()).collect::<HashSet<_>>();
+        let expected = ["api_ping", "api_controller", "api_command_help", "api_disconnect"].into_iter().collect::<HashSet<_>>();
+        assert_eq!(names, expected);
+        assert_eq!(tools.len(), 4);
+
+        let help = controller_command_help(None);
+        let commands = help["commands"].as_array().unwrap();
+        let ops = commands.iter().filter_map(|command| command["op"].as_str()).collect::<HashSet<_>>();
+        for operation in mcbe_rs_types::command::OPERATIONS.iter().filter(|op| **op != "execute_sequence") {
+            assert!(ops.contains(operation), "CommandHelp is missing queueable Controller op `{operation}`");
         }
-        assert!(listed.contains(&"poll_events"));
-        assert!(listed.contains(&"wait_for_event"));
-        let schema_list = tool_list();
-        assert_eq!(schema_list["tools"].as_array().unwrap().len(), TOOLS.len());
+        assert!(!ops.contains("execute_sequence"));
+        assert_eq!(commands.len(), mcbe_rs_types::command::OPERATIONS.iter().copied().filter(|op| *op != "execute_sequence").collect::<HashSet<_>>().len());
+        assert_eq!(controller_command_help(Some("get_debug_state"))["count"], 1);
+    }
+
+    #[test]
+    fn api_controller_requires_one_or_more_valid_non_nested_commands() {
+        let one = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"commands":[{"op":"ping"}]})).unwrap();
+        assert!(matches!(build_api_controller_queue(&one), Ok(Command::ExecuteSequence { steps, .. }) if steps.len() == 1));
+        let nullable = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"commands":[{"op":"raycast","max_distance":null}]})).unwrap();
+        assert!(build_api_controller_queue(&nullable).is_ok());
+
+        let empty = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"commands":[]})).unwrap();
+        assert!(build_api_controller_queue(&empty).unwrap_err().contains("1..=64"));
+
+        let nested = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"commands":[{"op":"execute_sequence","steps":[{"op":"ping"}]}]})).unwrap();
+        assert!(build_api_controller_queue(&nested).unwrap_err().contains("cannot nest"));
+
+        let movement = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            "commands": [
+                {"op":"jump_place_block"},
+                {"op":"plan_path_3d","target":[-2,65,8]},
+                {"op":"navigate_3d","target":[-2,65,8]},
+                {"op":"navigate_3d"}
+            ]
+        })).unwrap();
+        assert!(matches!(build_api_controller_queue(&movement), Ok(Command::ExecuteSequence { steps, .. }) if steps.len() == 4));
+    }
+
+    #[test]
+    fn execute_actions_validates_count_operation_and_typed_arguments() {
+        let valid = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"steps":[{"op":"jump"},{"op":"look","pitch":0,"yaw":90}]})).unwrap();
+        assert!(validate_execute_actions(&valid).is_ok());
+
+        let unsupported = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"steps":[{"op":"connect"}]})).unwrap();
+        assert!(validate_execute_actions(&unsupported).unwrap_err().contains("unsupported op"));
+
+        let malformed = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"steps":[{"op":"look","pitch":0}]})).unwrap();
+        assert!(validate_execute_actions(&malformed).unwrap_err().contains("invalid action"));
+
+        let too_many = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"steps":vec![json!({"op":"jump"}); 33]})).unwrap();
+        assert!(validate_execute_actions(&too_many).unwrap_err().contains("1..=32"));
+    }
+
+    #[test]
+    fn bridged_errors_are_short_and_do_not_leak_internal_details() {
+        let error = sanitize_bridge_error(json!({"code":"login_failed","error":"private token / stack trace"}));
+        assert_eq!(error["code"], "login_failed");
+        assert!(!error["error"].as_str().unwrap().contains("private"));
+    }
+
+    #[test]
+    fn snapshot_selection_keeps_only_requested_sections_and_marks_capture() {
+        let selected = select_game_snapshot_sections(json!({
+            "player":{"feet":[1,2,3]},
+            "dimension":"overworld",
+            "nearby_block_counts":{"minecraft:stone":4},
+            "nearby_entities":[{"kind":"minecraft:cow"}]
+        }), Some(&json!(["player","blocks"])));
+        assert_eq!(selected["player"]["feet"], json!([1,2,3]));
+        assert_eq!(selected["nearby_block_counts"]["minecraft:stone"], json!(4));
+        assert!(selected.get("dimension").is_none());
+        assert!(selected.get("nearby_entities").is_none());
+        assert!(selected["captured_at_unix_ms"].as_u64().is_some());
+        assert_eq!(selected["source"], "live_core_snapshot");
     }
 
     #[tokio::test]
-    async fn mcp_bridge_handles_initialize_resources_and_event_polling() {
+    async fn navigation_task_records_failure_without_claiming_success() {
+        let controller = Controller::start("127.0.0.1:19132".parse().unwrap(), crate::Login::Offline("McpTaskTest".into()));
+        let manager = TaskManager::default();
+        let started = manager.start_navigation(TaskBackend::Direct(controller), [0, 64, 0]).unwrap();
+        let task_id = started["task_id"].as_str().unwrap().to_owned();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = manager.status(&task_id).unwrap();
+                if status["status"] == "failed" { break status; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(outcome["task_type"], "navigate");
+        assert_eq!(outcome["phase"], "start_failed");
+        assert!(outcome["error"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn direct_mcp_backend_reuses_controller_and_records_bounded_metrics() {
+        let controller = Controller::start("127.0.0.1:19132".parse().unwrap(), crate::Login::Offline("McpDirectTest".into()));
+        let state = McpHttpState::new(controller);
+        let backend = CommandBackend::Direct(&state);
+        let mut initialized = false;
+        let init = handle_rpc(&backend, &mut initialized, true, json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":VERSION}
+        })).await.unwrap();
+        assert_eq!(init["result"]["protocolVersion"], VERSION);
+
+        let ping = handle_rpc(&backend, &mut initialized, true, json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"api_ping","arguments":{}}
+        })).await.unwrap();
+        assert_eq!(ping["result"]["isError"], false);
+        assert!(ping["result"]["content"][0]["text"].as_str().unwrap().contains("pong"));
+
+        let samples = state.metrics.snapshot();
+        let ping_metrics = samples["tools"].as_array().unwrap().iter().find(|item| item["tool"] == "api_ping").unwrap();
+        assert_eq!(ping_metrics["requests"], 1);
+        assert!(ping_metrics["p50_ns"].as_u64().is_some());
+
+        let invalid_queue = handle_rpc(&backend, &mut initialized, true, json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"api_controller","arguments":{"commands":[]}}
+        })).await.unwrap();
+        assert_eq!(invalid_queue["error"]["code"], -32602);
+
+        let help = handle_rpc(&backend, &mut initialized, true, json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"api_command_help","arguments":{"query":"api_info"}}
+        })).await.unwrap();
+        let help_json: Value = serde_json::from_str(help["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(help_json["commands"][0]["op"], "api_info");
+    }
+
+    #[tokio::test]
+    async fn mcp_direct_stdio_dispatch_has_transport_comparison_benchmark() {
+        let controller = Controller::start("127.0.0.1:19132".parse().unwrap(), crate::Login::Offline("McpLatencyTest".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = crate::web::router(controller.clone(), "mcp-latency-token".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let shared = SharedState::new();
+        let ws_task = tokio::spawn(run_ws_loop(format!("ws://{address}/ws"), "mcp-latency-token".into(), shared.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if shared.ws_slot.lock().await.is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+
+        let mut bridge = Bridge {
+            client: reqwest::Client::new(),
+            endpoint: format!("http://{address}/command"),
+            token: "mcp-latency-token".into(),
+            shared,
+            initialized: true,
+        };
+        let state = McpHttpState::new(controller);
+        let direct_backend = CommandBackend::Direct(&state);
+        let mut direct_initialized = true;
+        let request = |id| json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"api_ping","arguments":{}}
+        });
+        for id in 0..10 {
+            let _ = bridge.handle(request(id)).await.unwrap();
+            let _ = handle_rpc(&direct_backend, &mut direct_initialized, true, request(id + 10)).await.unwrap();
+        }
+        let mut ws_samples = Vec::with_capacity(100);
+        let mut direct_samples = Vec::with_capacity(100);
+        for id in 10..110 {
+            let started = Instant::now();
+            let _ = bridge.handle(request(id)).await.unwrap();
+            ws_samples.push(started.elapsed().as_nanos() as u64);
+            let started = Instant::now();
+            let _ = handle_rpc(&direct_backend, &mut direct_initialized, true, request(id + 100)).await.unwrap();
+            direct_samples.push(started.elapsed().as_nanos() as u64);
+        }
+        let percentiles = |samples: &mut Vec<u64>| {
+            samples.sort_unstable();
+            [50usize, 95, 99].map(|p| samples[samples.len().saturating_mul(p).div_ceil(100).saturating_sub(1)])
+        };
+        let ws = percentiles(&mut ws_samples);
+        let direct = percentiles(&mut direct_samples);
+        eprintln!("mcp_latency_benchmark transport=local_ws n=100 p50_ns={} p95_ns={} p99_ns={}", ws[0], ws[1], ws[2]);
+        eprintln!("mcp_latency_benchmark transport=direct_controller n=100 p50_ns={} p95_ns={} p99_ns={}", direct[0], direct[1], direct[2]);
+        ws_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_bridge_handles_initialize_resources_prompts_and_command_help() {
         let mut bridge = Bridge {
             client: reqwest::Client::new(),
             endpoint: "http://127.0.0.1:0/command".into(),
@@ -1496,32 +2832,24 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        for expected in [
-            "equip_item",
-            "track_entity",
-            "consume_item",
-            "get_world_state",
-            "find_end_crystals",
-            "track_ender_dragon",
-            "check_dragon_defeated",
-        ] {
-            assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+        assert_eq!(tool_names.len(), 4);
+        for expected in MCP_TOOL_NAMES {
+            assert!(tool_names.contains(expected), "missing MCP tool {expected}");
         }
 
-        bridge.shared.events.lock().await.push(json!({"type": "vitals_changed", "vitals": {"health": 18}}));
-        let poll = bridge
+        let help = bridge
             .handle(json!({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "poll_events", "arguments": {"types": ["vitals_changed"]}}
+                "params": {"name": "api_command_help", "arguments": {"query": "get_debug_state"}}
             }))
             .await
             .unwrap();
-        let text = poll["result"]["content"][0]["text"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(parsed["latest_seq"], 1);
-        assert_eq!(parsed["events"][0]["event"]["type"], "vitals_changed");
+        let help_text = help["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(help_text).unwrap();
+        assert_eq!(parsed["count"], 1);
+        assert_eq!(parsed["commands"][0]["op"], "get_debug_state");
     }
 
     #[tokio::test]
@@ -1581,7 +2909,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "ping"}
+                "params": {"name": "api_ping", "arguments": {}}
             }))
             .await
             .unwrap();
@@ -1628,40 +2956,32 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
-                "params": {"name": "chat", "arguments": {"text": "hello"}}
+                "params": {"name": "api_controller", "arguments": {"commands": [{"op":"chat","text":"hello"}]}}
             }))
             .await
             .unwrap();
         assert_eq!(chat_err["result"]["isError"], true);
 
-        // wait_for_event wakes promptly when an event is pushed into SharedState.
-        let shared_push = shared.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            shared_push.events.lock().await.push(json!({
-                "type": "text_received",
-                "text": "mcp-ws-event"
-            }));
-            shared_push.event_notify.notify_waiters();
-        });
-        let waited = bridge
+        let queued = bridge
             .handle(json!({
                 "jsonrpc": "2.0",
                 "id": 6,
                 "method": "tools/call",
                 "params": {
-                    "name": "wait_for_event",
-                    "arguments": {"since_seq": 0, "timeout_ms": 1000, "types": ["text_received"]}
+                    "name": "api_controller",
+                    "arguments": {"commands": [{"op":"ping"},{"op":"get_debug_state"}]}
                 }
             }))
             .await
             .unwrap();
-        let waited_json: Value =
-            serde_json::from_str(waited["result"]["content"][0]["text"].as_str().unwrap())
+        assert_eq!(queued["result"]["isError"], false);
+        let queued_json: Value =
+            serde_json::from_str(queued["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(waited_json["matched"], true);
-        assert_eq!(waited_json["events"][0]["event"]["text"], "mcp-ws-event");
+        assert_eq!(queued_json["status"], "completed");
+        assert_eq!(queued_json["executed_steps"], 2);
 
+        shared.events.lock().await.push(json!({"type":"text_received","text":"queue event"}));
         let events_res = bridge
             .handle(json!({
                 "jsonrpc": "2.0",
@@ -1766,14 +3086,10 @@ mod tests {
             .await
             .unwrap();
         let tools = tools_res["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), TOOLS.len());
-        assert_eq!(
-            tools
-                .iter()
-                .find(|t| t["name"] == "observation")
-                .unwrap()["annotations"]["readOnlyHint"],
-            true
-        );
+        assert_eq!(tools.len(), 4);
+        let names = tools.iter().filter_map(|tool| tool["name"].as_str()).collect::<HashSet<_>>();
+        let expected = ["api_ping", "api_controller", "api_command_help", "api_disconnect"].into_iter().collect::<HashSet<_>>();
+        assert_eq!(names, expected);
 
         let obs_call: Value = client
             .post(&url)
@@ -1782,7 +3098,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "observation", "arguments": null}
+                "params": {"name": "api_controller", "arguments": {"commands":[{"op":"observation"}]}}
             }))
             .send()
             .await
@@ -1800,7 +3116,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": {"name": "raycast", "arguments": {"max_distance": null}}
+                "params": {"name": "api_controller", "arguments": {"commands":[{"op":"raycast","max_distance":null}]}}
             }))
             .send()
             .await
@@ -1882,6 +3198,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_exposes_four_api_tools_and_executes_controller_queues() {
+        let required_tools = ["api_ping", "api_controller", "api_command_help", "api_disconnect"];
+
+        let listed = tool_list();
+        let tools = listed["tools"].as_array().expect("tools array");
+        let names: std::collections::HashSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for name in required_tools {
+            assert!(names.contains(name), "missing requested MCP tool: {name}");
+        }
+
+        // Verify live MCP calls for get_debug_state, get_action_result, and subscribe_events
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let controller = Controller::start(
+            "127.0.0.1:19132".parse().unwrap(),
+            crate::Login::Offline("McpAll64".into()),
+        );
+        let app = crate::web::router_with_auth(controller, None);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/mcp");
+
+        let help: Value = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"api_command_help","arguments":{"query":"get_debug_state"}}
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(help["result"]["isError"], false);
+        let help_json: Value = serde_json::from_str(help["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(help_json["commands"][0]["op"], "get_debug_state");
+
+        let ping: Value = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"api_ping","arguments":{}}
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(ping["result"]["isError"], false);
+        let ping_json: Value = serde_json::from_str(ping["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ping_json["pong"], true);
+
+        let queue: Value = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"api_controller","arguments":{"commands":[{"op":"ping"},{"op":"get_debug_state"}]}}
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(queue["result"]["isError"], false);
+        let queue_json: Value = serde_json::from_str(queue["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(queue_json["status"], "completed");
+        assert_eq!(queue_json["executed_steps"], 2);
+        assert_eq!(queue_json["total_steps"], 2);
+
+        let disconnect: Value = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"api_disconnect","arguments":{}}
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(disconnect["result"]["isError"], false);
 
         server.abort();
     }

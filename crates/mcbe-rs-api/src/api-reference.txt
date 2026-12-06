@@ -4,12 +4,15 @@ USAGE
   mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online) [--no-auth]
   mcbe-rs-api mcp   <bedrock-ip:port> (--offline <name> | --online) [--no-auth]
   mcbe-rs-api mcp --stdio [--no-auth]
+  mcbe-rs-api mcp --stdio <bedrock-ip:port> (--offline <name> | --online)
   mcbe-rs-api -h | --help
 
   Both serve and mcp start disconnected; call connect to log in to the configured
   NetherNet server (--online uses the local account cache). Both expose the
   WebUI (/), WebSocket (/ws), HTTP API (/command), and Streamable HTTP MCP (/mcp).
-  mcp --stdio runs a stdio JSON-RPC proxy against an already running API instance.
+  mcp --stdio without a Bedrock target is the compatible stdio proxy and requires
+  an already running API instance. The target/login form owns one in-process
+  Controller and routes MCP tools directly, avoiding the local WS/HTTP proxy hop.
   --no-auth (or MCBE_API_NO_AUTH=1) bypasses token auth on loopback endpoints.
 
 CONNECTION AND AUTHENTICATION
@@ -43,7 +46,11 @@ HTTP
   GET  /status              Same result as status
   GET  /observation         Same result as observation
   GET  /terrain             Same result as terrain
-  GET  /block-states/{id}   Same result as block_state; id is a V2225 block hash
+  GET  /block-states/{id}     Same result as block_state; id is a V2225 block hash (vanilla, pack, or server)
+  GET  /entity-hitboxes/{kind} Official Bedrock entity hitbox, scale & Resource Pack visual bounds
+  GET  /packs                 Summary of loaded Behavior Packs, Resource Packs, custom blocks & geometries
+  POST /packs/load            Load Behavior/Resource Packs via bedrock-rs ({"paths":[...]})
+  POST /level/block           Inspect a block directly in a Bedrock LevelDB world via bedrock-rs
   Success: {"result":...}   Command error: {"code":"...","error":"..."}
   Authentication failures are HTTP 401. Command errors use HTTP 404 (not_found),
   409 (session_error), 422 (invalid_input), 502 (login_failed), or 503
@@ -100,10 +107,19 @@ OPERATIONS
   {"op":"reconnect"}                       Disconnect and log in again
   {"op":"clear_account"}                   Disconnect and delete the default local account cache
   {"op":"terrain"}                         Read the ready world's local block sample
-  {"op":"block_state","runtime_id":123}     Look up an unsigned 32-bit registered block hash
-  {"op":"get_block","position":[0,64,0]}   Look up loaded block state, properties & collision at [x,y,z]
+  {"op":"block_state","runtime_id":123}     Look up an unsigned 32-bit registered block hash (collision, outline, visual boxes, hardness, friction)
+  {"op":"get_block","position":[0,64,0]}   Look up loaded block state, properties, collision/outline/visual boxes & break time at [x,y,z]
+  {"op":"load_packs","paths":["./bp","./rp"]}
+                                           Load Behavior/Resource Packs (dirs or .mcpack/.zip) via bedrock-rs
+  {"op":"get_packs"}                       Inspect loaded packs, custom blocks, voxel shapes, entities & geometries
+  {"op":"entity_hitbox","kind":"minecraft:zombie"}
+                                           Look up official Bedrock entity hitbox, scale & visual bounds
+  {"op":"level_block","world_dir":"./world","position":[0,64,0],"dimension":"overworld"}
+                                           Read a block from a Bedrock LevelDB world via bedrock-rs (auto-loads world packs)
   {"op":"scan_blocks","radius":8,"height":16,"filter":"oak"}
                                            Scan nearby loaded non-air blocks (optional center, radius<=16, height<=32, filter, limit<=2048)
+                                           Each block has distance, visible, mineable, face. mineable blocks
+                                           (visible within 3 blocks) come first; use them as mine targets.
   {"op":"raycast","max_distance":5.0}      Cast view ray against loaded blocks & tracked actors
   {"op":"walk","distance":1.5}             Move along world Z; signed distance in [-8,8] blocks
   {"op":"walk_x","distance":-1}            Same along world X
@@ -126,6 +142,10 @@ OPERATIONS
                                            Click a known full block using the selected slot.
                                            Click coordinates are relative to the clicked
                                            block (0..1). Bedrock decides the result.
+  {"op":"jump_place_block","slot":4}       Jump once and place underfoot once clear of the new block.
+                                           Slot is optional and must already be selected. Requires
+                                           known full-height ground and headroom. Returns queued
+                                           and the intended position; verify with get_block.
   {"op":"use_item","slot":0}               Use or start charging held item (bow/food/shield) or interact with a block.
   {"op":"release_item","slot":0,"consume":false}
                                            Release charged bow/trident (consume:false) or finish eating/drinking (consume:true).
@@ -135,7 +155,10 @@ OPERATIONS
                                            phase: start | abort | finish; same target on each.
                                            Block position is [x,y,z]. Face IDs: 0 bottom,
                                            1 top, 2 north, 3 south, 4 west, 5 east.
-  {"op":"attack","runtime_id":"1234"}      Main-hand attack on a tracked nearby actor.
+                                           Only blocks currently visible (unobstructed line of
+                                           sight) within 3 blocks can be mined; the player turns
+                                           toward the visible part. Mining aborts if sight is lost.
+  {"op":"attack","runtime_id":"1234"}      Main-hand attack on a living, unobstructed tracked actor within 3 blocks.
                                            Use the decimal-string ID from status.actors.
   {"op":"interact_actor","runtime_id":"1234"}
                                            Right-click interact with a tracked nearby actor.
@@ -164,7 +187,8 @@ OPERATIONS
   {"op":"equip_armor","slot":9,"armor_slot":"torso"}
                                            Equip armor from slot 0..35 (head|torso|legs|feet)
   {"op":"craft","item":"stick","count":1,"filter":"plank"}
-                                           List known recipes (if no item/id, optional filter) or craft recipe
+                                           List known recipes (if no item/id, optional filter) or craft recipe.
+                                           Waits for server confirmation; 3x3 recipes need an open crafting table.
   {"op":"drop_item","slot":0,"count":1}    Drop item(s) from slot 0..35 (default selected slot)
   {"op":"player_info","name":"droidprod"}
                                            Read observed name, UUID, feet and state. Use runtime_id
@@ -200,9 +224,15 @@ OPERATIONS
   {"op":"execute_command","command":"/help"}
                                            Submit a Minecraft command as the logged-in player;
                                            match command_output.request_id for the server result.
-  {"op":"plan_path","target":[10,64,10]}    Plan on known level ground without moving.
+  {"op":"plan_path","target":[10,64,10]}    Plan without moving; different elevations use 3D pathfinding.
   {"op":"navigate","target":[10,64,10]}     Follow the path. Omit target to read progress;
                                            use stop to cancel.
+  {"op":"plan_path_3d","target":[10,65,10]} Plan without moving. Target is the feet block above
+                                           known full-height support. Routes allow 1-block jumps
+                                           and drops of up to 3 blocks.
+  {"op":"navigate_3d","target":[10,65,10]}  Follow a 3D route. Omit target to read progress
+                                           (moving, arrived, blocked, cancelled, or idle).
+                                           Use stop or cancel_action navigate to cancel.
   {"op":"pickup_items","radius":6.0}       Find nearby dropped items and steer toward closest
   {"op":"get_entity_attributes","runtime_id":"1234"}
                                            Read tracked attributes (health, speed, etc.; omit id for self)
@@ -227,6 +257,85 @@ OPERATIONS
   {"op":"find_end_crystals","radius":128}  Locate nearby End Crystals with distance and aim angles
   {"op":"track_ender_dragon","aim":true}   Locate/track the Ender Dragon with remaining crystal count
   {"op":"check_dragon_defeated"}           Check Ender Dragon defeat state (death event, boss bar, dragon egg)
+  {"op":"get_camera_state"}                Read camera pitch, yaw, eye position, look direction, and camera mode
+  {"op":"look_delta","delta_pitch":0,"delta_yaw":15}
+                                           Rotate camera by relative pitch/yaw degrees
+  {"op":"set_input","forward":1,"strafe":0,"jump":false,"sprint":false,"sneak":false}
+                                           Set camera-relative movement and action key inputs
+  {"op":"drive_local","forward":1,"strafe":0}
+                                           Camera-relative movement input (forward/strafe in [-1,1])
+  {"op":"sprint","enabled":true}           Enable or disable sprinting
+  {"op":"sneak","enabled":true}            Enable or disable sneaking
+  {"op":"attack_at_view"}                  Attack the actor currently under the crosshair
+  {"op":"interact_at_view"}                Interact with the actor or block currently under the crosshair
+  {"op":"break_block_at_view"}             Mine/break the block currently under the crosshair
+  {"op":"place_block_at_view"}             Place the selected block against the block face under the crosshair
+  {"op":"get_player_state"}                Read consolidated player state (position, rotation, vitals, flags, camera)
+  {"op":"get_player_position"}             Read player feet/eye/block coordinates, dimension, and grounded state
+  {"op":"get_player_rotation"}             Read player pitch, yaw, and look direction vector
+  {"op":"get_player_vitals"}               Read player health, hunger, XP, level, and respawning state
+  {"op":"get_hotbar"}                      Read hotbar slots 0..8, selected slot, and held item
+  {"op":"get_target_at_view"}              Inspect the block or actor currently under the crosshair
+  {"op":"get_block_at_view"}               Inspect full block state, collision/outline/visual boxes under crosshair
+  {"op":"swap_inventory_slots","slot_a":0,"slot_b":1}
+                                           Swap or move items between two inventory slots (0..35)
+  {"op":"move_item","from":9,"to":0,"count":16}
+                                           Move full stack or partial count between inventory slots
+  {"op":"open_container","position":[0,64,0]}
+                                           Interact with a container block and return open container info
+  {"op":"get_container_contents"}          Read the currently open container's slots and contents
+  {"op":"follow_entity","runtime_id":"1234"}
+                                           Aim at and move toward a tracked entity until within min_distance
+  {"op":"avoid_obstacle"}                  Detect obstacles ahead and jump or sidestep around them
+  {"op":"scan_area","min":[0,60,0],"max":[8,68,8]}
+                                           Scan loaded non-air blocks inside box [min..max] (span <= 32 per axis)
+  {"op":"get_combat_state"}                Read combat state (vitals, held weapon, nearby hostiles, in-reach targets)
+  {"op":"get_player_list"}                 Read server player roster and currently visible players
+  {"op":"get_world_info"}                  Read consolidated world info (dimension, difficulty, time, weather, rules)
+  {"op":"get_time"}                        Read current in-game world time ticks
+  {"op":"get_weather"}                     Read current rain/thunder weather state
+  {"op":"set_camera_mode","mode":"first_person"}
+                                           Set camera mode (first_person | third_person_back | third_person_front)
+  {"op":"subscribe_events","types":["text_received"]}
+                                           Subscribe/filter live session events
+  {"op":"get_action_result"}               Read the result/error of the most recently executed command
+  {"op":"get_debug_state"}                 Read internal debug state (tick, chunks, protocol, packs, physics)
+  {"op":"get_input_state"}                 Read current movement/action key input state (forward, strafe, jump, sprint, sneak)
+  {"op":"get_movement_state"}              Read current movement velocity, speed_xz, grounded/flying/blocked flags
+  {"op":"get_view_state"}                  Read combined camera orientation, look vector, mode, and crosshair target
+  {"op":"get_action_status"}               Read currently active actions (mining, navigation, driving, tracking, etc.)
+  {"op":"cancel_action","action":"all"}    Cancel active actions (all | mine | navigate | drive | use_item | track | interact)
+  {"op":"interact_block_at_view"}          Right-click interact with the block currently under the crosshair
+  {"op":"get_entity_state","runtime_id":"1234"}
+                                           Read comprehensive state for one tracked entity (pos, hp, AABB, gear, effects)
+  {"op":"get_world_snapshot","radius":4,"entity_radius":16}
+                                           Consolidated AI snapshot of player, nearby blocks/entities, world, navigation
+  {"op":"get_nearby_blocks","radius":6,"height":4,"filter":"log","only_mineable":true}
+                                           Search nearby loaded blocks with optional filter and mineable flag
+  {"op":"get_inventory_summary"}           Aggregate inventory item counts by name plus empty slot count and held/offhand
+  {"op":"get_player_status"}               Read consolidated player status (vitals, XP, position, movement, effects)
+  {"op":"get_navigation_status"}           Read current pathfinding/navigation status and remaining distance
+  {"op":"cancel_all_actions"}              Cancel all currently active actions (mine, navigate, drive, use_item, track)
+  {"op":"execute_sequence","steps":[{"op":"ping"}],"stop_on_error":true}
+                                           Run an ordered sequence of API commands with optional delay and timeout
+  {"op":"wait_until","condition":"not_mining","timeout_ms":5000}
+                                           Poll live state until a condition holds (connected, on_ground, not_mining, etc.)
+  {"op":"get_action_history","limit":32}   Read recent action history with unique action_id, status, and duration_ms
+  {"op":"list_recipes","limit":100}        List known crafting recipes replicated by the server
+  {"op":"search_recipes","query":"plank","limit":50}
+                                           Search known crafting recipes by item name substring
+  {"op":"respawn"}                         Request player respawn when dead or finish credits
+  {"op":"submit_form","form_id":1,"response_json":"0"}
+                                           Submit a ModalFormResponse for an open server form
+  {"op":"cancel_form","form_id":1}         Close/cancel an open server form
+  {"op":"get_creative_items","category":"items","query":"sword","limit":100}
+                                           List creative inventory items from CreativeContentPacket
+  {"op":"take_creative_item","creative_net_id":1,"destination_slot":0,"count":64}
+                                           Take an item stack from Creative inventory into slot 0..35
+  {"op":"pick_block","position":[0,64,0],"with_data":false}
+                                           Send BlockPickRequestPacket for middle-click block pick
+  {"op":"get_available_commands","filter":"tp"}
+                                           List server slash commands & autocomplete signatures
 
   accepted:true acknowledges a request, not a confirmed game-world change.
   Inventory requests with a request_id emit inventory_request_result.

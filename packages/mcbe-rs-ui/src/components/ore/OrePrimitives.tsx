@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
+import { useLayoutEffect, useRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from "react";
 import { sound } from "../../lib/mc/sound";
 
 export interface OreButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -58,21 +58,28 @@ export interface OreDialogProps {
 }
 
 export function OreDialog({ open, title, onClose, children }: OreDialogProps) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!open || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [open]);
+
   if (!open) return null;
   return (
-    <div className="ore-modal-backdrop" role="dialog" aria-modal="true" aria-label={title}>
-      <OrePanel className="ore-modal">
+    <dialog ref={ref} className="ore-panel ore-modal" aria-label={title}
+      onCancel={(event) => { event.preventDefault(); onClose?.(); }}>
         <div className="ore-modal__header">
           <h2 className="ore-modal__title">{title}</h2>
           {onClose && (
-            <OreButton size="sm" onClick={onClose} aria-label="Close">
+            <OreButton size="sm" onClick={onClose} aria-label="閉じる">
               ✕
             </OreButton>
           )}
         </div>
         <div className="ore-modal__body">{children}</div>
-      </OrePanel>
-    </div>
+    </dialog>
   );
 }
 
@@ -89,7 +96,6 @@ export function OreToggle({ checked, onChange, label }: OreToggleProps) {
         type="checkbox"
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
-        style={{ display: "none" }}
       />
       <span className="ore-toggle__track" data-checked={checked}>
         <span className="ore-toggle__thumb" />

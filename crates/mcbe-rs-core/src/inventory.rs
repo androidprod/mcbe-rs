@@ -48,22 +48,70 @@ pub(crate) enum StoredIngredientKind {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct StoredOutput {
+    pub id: i32,
+    pub stack_size: u16,
+    pub aux_value: u32,
+    pub block_runtime_id: u32,
+    pub user_data_buffer: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct StoredRecipe {
     pub network_id: u32,
     pub recipe_id: String,
     pub recipe_tag: String,
-    pub outputs: Vec<(i32, u16, u32)>,
+    pub outputs: Vec<StoredOutput>,
     pub ingredients: Vec<StoredIngredient>,
-    pub wire_ingredients: Vec<bedrock::protocol::v2168::types::CraftingRecipeIngredient>,
+    pub grid_cells: Vec<StoredIngredient>,
+    pub shaped: bool,
+    pub width: u8,
+    pub height: u8,
     pub grid_size: u8,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CraftPlan {
+    pub recipe: StoredRecipe,
+    pub count: u8,
+    pub destination_slot: Option<usize>,
+    pub needs_player_inventory_open: bool,
+    pub stages: Vec<(usize, usize, u8)>,
+    pub grid_consumptions: Vec<(usize, i8)>,
+    pub output_template: Stack,
+}
+
 pub(crate) enum PendingStackOp {
-    Drop { slot: usize, count: u16, revision: u64 },
+    Drop { slot: usize, remaining: u16, original: Stack },
     EquipArmor { slot: usize, armor_idx: usize, revision: u64 },
     EquipOffhand { slot: usize, revision: u64 },
     SwapSlots { from: usize, to: usize, revision: u64 },
-    Craft { revision: u64, destination: usize },
+    CraftStage {
+        src_slot: usize,
+        src_original: Stack,
+        src_remaining: u16,
+        grid_slot: usize,
+        staged_stack: Stack,
+        grid_total: u16,
+    },
+    Craft {
+        revision: u64,
+        destination: usize,
+        expected_output: Option<(Stack, Option<Stack>, Vec<usize>)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CreativeEntry {
+    pub creative_net_id: u32,
+    pub group_id: u32,
+    pub category: String,
+    pub group_name: String,
+    pub id: i16,
+    pub stack_size: u16,
+    pub aux_value: u32,
+    pub block_runtime_id: u32,
+    pub user_data_buffer: Vec<u8>,
 }
 
 pub(crate) struct Inventory {
@@ -80,10 +128,12 @@ pub(crate) struct Inventory {
     move_snapshot: Option<PendingTransfer>,
     pending_stack_op: Option<PendingStackOp>,
     recipes: Vec<StoredRecipe>,
+    creative_items: Vec<CreativeEntry>,
     inventory_revision: u64,
     content_epoch: u64,
     last_matched_response: Option<(i32, bool)>,
     expected_craft_slots: Option<Vec<(usize, u16, Option<i32>)>>,
+    drop_resync: Option<(usize, Stack, Option<u16>)>,
     resync_needed: bool,
     resync_requested: bool,
     resync_attempts: u8,
@@ -119,18 +169,20 @@ struct OpenContainer {
     kind: ContainerType,
     position: Option<[i32; 3]>,
     actor_id: i64,
+    synthetic: bool,
     storage_name: Option<ContainerEnumName>,
     dynamic_id: Option<i32>,
     slots: Option<Vec<Stack>>,
     ui_slots: BTreeMap<usize, (Stack, ContainerEnumName)>,
     options: Option<Value>,
+    properties: BTreeMap<i32, i32>,
 }
 
 impl OpenContainer {
     fn new(id: ContainerID, kind: ContainerType, position: Option<[i32; 3]>, actor_id: i64) -> Self {
         Self {
-            id, kind, position, actor_id, storage_name: None, dynamic_id: None,
-            slots: None, ui_slots: BTreeMap::new(), options: None,
+            id, kind, position, actor_id, synthetic: false, storage_name: None, dynamic_id: None,
+            slots: None, ui_slots: BTreeMap::new(), options: None, properties: BTreeMap::new(),
         }
     }
 
@@ -143,12 +195,21 @@ impl OpenContainer {
     fn fixed_ui_slot(&self, index: usize) -> Option<ContainerEnumName> {
         use ContainerEnumName as Name;
         Some(match (&self.kind, index) {
+            (ContainerType::Inventory, 28..=31) => Name::CraftingInputContainer,
+            (ContainerType::Workbench, 32..=40) => Name::CraftingInputContainer,
             (ContainerType::Anvil, 1) => Name::AnvilInputContainer,
             (ContainerType::Anvil, 2) => Name::AnvilMaterialContainer,
             (ContainerType::Enchantment, 14) => Name::EnchantingInputContainer,
             (ContainerType::Enchantment, 15) => Name::EnchantingMaterialContainer,
             (ContainerType::Grindstone, 16) => Name::GrindstoneInputContainer,
             (ContainerType::Grindstone, 17) => Name::GrindstoneAdditionalContainer,
+            (ContainerType::StoneCutter, 3) => Name::StonecutterInputContainer,
+            (ContainerType::SmithingTable, 51) => Name::SmithingTableInputContainer,
+            (ContainerType::SmithingTable, 52) => Name::SmithingTableMaterialContainer,
+            (ContainerType::SmithingTable, 53) => Name::SmithingTableTemplateContainer,
+            (ContainerType::Loom, 9) => Name::LoomInputContainer,
+            (ContainerType::Loom, 10) => Name::LoomDyeContainer,
+            (ContainerType::Loom, 11) => Name::LoomMaterialContainer,
             (ContainerType::Trade, 4) => if self.options.as_ref().is_some_and(|options| options["new_ui"] == false) {
                 Name::TradeIngredient1Container
             } else {
@@ -180,10 +241,12 @@ impl Default for Inventory {
             move_snapshot: None,
             pending_stack_op: None,
             recipes: Vec::new(),
+            creative_items: Vec::new(),
             inventory_revision: 0,
             content_epoch: 0,
             last_matched_response: None,
             expected_craft_slots: None,
+            drop_resync: None,
             resync_needed: false,
             resync_requested: false,
             resync_attempts: 0,
@@ -197,6 +260,10 @@ impl Default for Inventory {
 pub struct InventorySnapshot<'a> {
     selected: u8,
     slots: Vec<Option<ItemSnapshot<'a>>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    armor: Vec<Option<ItemSnapshot<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offhand: Option<ItemSnapshot<'a>>,
 }
 
 #[derive(Serialize)]
@@ -205,6 +272,14 @@ struct ItemSnapshot<'a> {
     name: Option<&'a str>,
     block_name: Option<&'static str>,
     count: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    damage: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_damage: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_name: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    enchanted: bool,
 }
 
 impl Inventory {
@@ -226,10 +301,15 @@ impl Inventory {
                         let applied = if self.move_snapshot.is_some() {
                             self.apply_move_response(response)
                         } else if let Some(op) = self.pending_stack_op.take() {
-                            if let PendingStackOp::Craft { destination, .. } = &op {
-                                self.expected_craft_slots = Self::craft_response_slots(response, *destination);
+                            let fallback_craft_dest = match &op {
+                                PendingStackOp::Craft { destination, .. } => Some(*destination),
+                                _ => None,
+                            };
+                            let applied = self.apply_stack_op_response(op, response);
+                            if !applied && let Some(destination) = fallback_craft_dest {
+                                self.expected_craft_slots = Self::craft_response_slots(response, destination);
                             }
-                            self.apply_stack_op_response(op, response)
+                            applied
                         } else {
                             false
                         };
@@ -291,23 +371,40 @@ impl Inventory {
                     self.recipes.clear();
                 }
                 for recipe in &packet.shaped_recipes {
+                    let Ok(width) = u8::try_from(recipe.width).ok().filter(|&w| (1..=3).contains(&w)).ok_or(()) else {
+                        continue;
+                    };
+                    let Ok(height) = u8::try_from(recipe.height).ok().filter(|&h| (1..=3).contains(&h)).ok_or(()) else {
+                        continue;
+                    };
+                    let grid_cells: Vec<StoredIngredient> = recipe
+                        .ingredients
+                        .iter()
+                        .take(usize::from(width) * usize::from(height))
+                        .map(convert_crafting_ingredient)
+                        .collect();
+                    if grid_cells.len() != usize::from(width) * usize::from(height) {
+                        continue;
+                    }
                     self.recipes.push(StoredRecipe {
                         network_id: recipe.network_id,
                         recipe_id: recipe.recipe_unique_id.clone(),
                         recipe_tag: recipe.recipe_tag.clone(),
-                        wire_ingredients: recipe.ingredients.clone(),
-                        grid_size: if recipe.width > 2 || recipe.height > 2 { 3 } else { 2 },
+                        shaped: true,
+                        width,
+                        height,
+                        grid_size: if width > 2 || height > 2 { 3 } else { 2 },
                         outputs: recipe
                             .production_list
                             .iter()
-                            .map(|out| (out.id, out.stack_size, out.aux_value))
+                            .map(convert_recipe_output)
                             .collect(),
-                        ingredients: recipe
-                            .ingredients
+                        ingredients: grid_cells
                             .iter()
-                            .filter(|ing| ing.stack_size > 0)
-                            .map(convert_crafting_ingredient)
+                            .filter(|ing| ing.stack_size > 0 && !matches!(ing.kind, StoredIngredientKind::Empty))
+                            .cloned()
                             .collect(),
+                        grid_cells,
                     });
                 }
                 for recipe in packet
@@ -315,16 +412,43 @@ impl Inventory {
                     .iter()
                     .chain(packet.user_data_shapeless_recipes.iter())
                 {
+                    let mut grid_cells = Vec::new();
+                    let mut valid_cells = true;
+                    for ing in &recipe.ingredient_list {
+                        let converted = convert_crafting_ingredient(ing);
+                        if matches!(converted.kind, StoredIngredientKind::Empty) || converted.stack_size <= 0 {
+                            continue;
+                        }
+                        let Ok(units) = usize::try_from(converted.stack_size) else {
+                            valid_cells = false;
+                            break;
+                        };
+                        if grid_cells.len().saturating_add(units) > 9 {
+                            valid_cells = false;
+                            break;
+                        }
+                        for _ in 0..units {
+                            grid_cells.push(StoredIngredient {
+                                kind: converted.kind.clone(),
+                                stack_size: 1,
+                            });
+                        }
+                    }
+                    if !valid_cells || grid_cells.is_empty() {
+                        continue;
+                    }
                     self.recipes.push(StoredRecipe {
                         network_id: recipe.network_id,
                         recipe_id: recipe.recipe_unique_id.clone(),
                         recipe_tag: recipe.recipe_tag.clone(),
-                        wire_ingredients: recipe.ingredient_list.clone(),
-                        grid_size: if recipe.ingredient_list.len() > 4 { 3 } else { 2 },
+                        shaped: false,
+                        width: if grid_cells.len() > 4 { 3 } else { 2 },
+                        height: if grid_cells.len() > 4 { 3 } else { 2 },
+                        grid_size: if grid_cells.len() > 4 { 3 } else { 2 },
                         outputs: recipe
                             .production_list
                             .iter()
-                            .map(|out| (out.id, out.stack_size, out.aux_value))
+                            .map(convert_recipe_output)
                             .collect(),
                         ingredients: recipe
                             .ingredient_list
@@ -332,6 +456,7 @@ impl Inventory {
                             .filter(|ing| ing.stack_size > 0)
                             .map(convert_crafting_ingredient)
                             .collect(),
+                        grid_cells,
                     });
                 }
             }
@@ -363,6 +488,38 @@ impl Inventory {
                 ));
             }
             Protocol::ContainerClosePacket(packet) => self.container_closed(packet.container_id),
+            Protocol::ContainerSetDataPacket(packet) => {
+                if let Some(container) = &mut self.open_container
+                    && container.id == packet.container_id
+                {
+                    container.properties.insert(packet.id, packet.value);
+                    self.inventory_revision = self.inventory_revision.wrapping_add(1);
+                }
+            }
+            Protocol::CreativeContentPacket(packet) => {
+                self.creative_items.clear();
+                for entry in packet.contents.iter().take(4096) {
+                    let Some(id) = i16::try_from(entry.item_instance.id).ok().filter(|&id| id != 0) else {
+                        continue;
+                    };
+                    let group = packet.groups.get(entry.group_id as usize);
+                    let category = group
+                        .map(|g| format!("{:?}", g.category).to_ascii_lowercase())
+                        .unwrap_or_else(|| "items".to_owned());
+                    let group_name = group.map(|g| g.name.clone()).unwrap_or_default();
+                    self.creative_items.push(CreativeEntry {
+                        creative_net_id: entry.creative_net_id,
+                        group_id: entry.group_id,
+                        category,
+                        group_name,
+                        id,
+                        stack_size: entry.item_instance.stack_size.max(1),
+                        aux_value: entry.item_instance.aux_value,
+                        block_runtime_id: entry.item_instance.block_runtime_id as u32,
+                        user_data_buffer: entry.item_instance.user_data_buffer.clone(),
+                    });
+                }
+            }
             Protocol::UpdateTradePacket(packet) if matches!(packet.container_type, ContainerType::Trade) => {
                 if !self.open_container.as_ref().is_some_and(|container| container.id == packet.container_id
                     && matches!(container.kind, ContainerType::Trade))
@@ -478,12 +635,23 @@ impl Inventory {
             Protocol::MobEquipmentPacket(packet) if Some(packet.target_runtime_id.0) == local_id => {
                 if packet.container_id == ContainerID::INVENTORY {
                     if let Ok(slot) = usize::try_from(packet.slot) {
-                        self.set_slot(slot, &packet.item);
+                        let keep_existing_net_id = self.slots.get(slot).and_then(Option::as_ref).is_some_and(|cur| {
+                            cur.net_id.is_some_and(|id| id > 0)
+                                && !packet.item.net_id.is_some_and(|id| id > 0)
+                                && cur.id == packet.item.id
+                                && cur.stack_size == packet.item.stack_size
+                                && cur.aux_value == packet.item.aux_value
+                                && cur.block_runtime_id == packet.item.block_runtime_id
+                                && cur.user_data_buffer == packet.item.user_data_buffer
+                        });
+                        if self.requests.is_ready() && !keep_existing_net_id {
+                            self.set_slot(slot, &packet.item);
+                        }
                     }
                     if let Ok(slot) = u32::try_from(packet.selected_slot) {
                         self.select(slot);
                     }
-                } else if packet.container_id == ContainerID::OFFHAND {
+                } else if packet.container_id == ContainerID::OFFHAND && self.requests.is_ready() {
                     self.set_offhand(Some(&packet.item));
                 }
             }
@@ -506,6 +674,18 @@ impl Inventory {
         self.content_epoch = self.content_epoch.wrapping_add(1);
         self.inventory_revision = self.inventory_revision.wrapping_add(1);
         self.ready = true;
+        if self.drop_resync.as_ref().is_some_and(|(slot, original, remaining)| match remaining {
+            // The server definitively rejected this request: wait for explicit resync confirmation.
+            None => self.resync_requested,
+            Some(0) => stacks.get(*slot).is_none_or(|stack| stack.id == 0 || stack.stack_size == 0),
+            Some(count) => stacks.get(*slot).is_some_and(|stack| {
+                stack.id == original.id && stack.aux_value == original.aux_value
+                    && stack.block_runtime_id == original.block_runtime_id && stack.stack_size == *count
+                    && stack.net_id.is_some_and(|id| id > 0)
+            }),
+        }) && self.requests.reconciled() {
+            self.drop_resync = None;
+        }
         if self.expected_craft_slots.as_ref().is_some_and(|changes| changes.iter().all(|&(index, count, net_id)| {
             match stacks.get(index) {
                 Some(stack) if stack.id != 0 && stack.stack_size != 0 => stack.stack_size == count && stack.net_id == net_id,
@@ -515,9 +695,17 @@ impl Inventory {
             self.expected_craft_slots = None;
             self.resync_requested = false;
         }
+        // Once an InventoryMismatch resync request has been sent and no specific
+        // craft output validation is pending, a fresh InventoryContentPacket
+        // reconciles any completed ItemStackRequest (e.g., transfer/equip/drop).
+        if self.resync_requested && self.expected_craft_slots.is_none() {
+            let _ = self.requests.reconciled();
+            self.drop_resync = None;
+        }
         // A content packet can arrive before a request's response or before
         // the mismatch request was sent. It is not an acknowledgement.
         if self.requests.is_ready() {
+            self.resync_requested = false;
             self.resync_needed = false;
             self.resync_attempts = 0;
             self.last_resync_attempt = None;
@@ -538,21 +726,44 @@ impl Inventory {
         }
         let mut changes = Vec::new();
         for container in response.containers.as_ref()? {
-            if !matches!(container.container_name.container, ContainerEnumName::CombinedHotbarAndInventoryContainer)
-                || container.container_name.dynamic_id.is_some()
-            {
+            if container.container_name.dynamic_id.is_some() {
                 continue;
             }
             for slot in &container.slots {
-                let index = usize::try_from(slot.slot).ok().filter(|&i| i < INVENTORY_SIZE)?;
+                let Some(index) = (match container.container_name.container {
+                    ContainerEnumName::CombinedHotbarAndInventoryContainer => {
+                        usize::try_from(slot.slot).ok().filter(|&i| i < INVENTORY_SIZE)
+                    }
+                    ContainerEnumName::HotbarContainer => {
+                        usize::try_from(slot.slot).ok().filter(|&i| i < HOTBAR_SIZE)
+                    }
+                    ContainerEnumName::InventoryContainer => {
+                        usize::try_from(slot.slot).ok().and_then(|s| {
+                            if s + HOTBAR_SIZE == destination {
+                                Some(s + HOTBAR_SIZE)
+                            } else if (HOTBAR_SIZE..INVENTORY_SIZE).contains(&s) {
+                                Some(s)
+                            } else if s + HOTBAR_SIZE < INVENTORY_SIZE {
+                                Some(s + HOTBAR_SIZE)
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => continue,
+                }) else {
+                    return None;
+                };
                 let count = u16::try_from(slot.amount).ok()?;
-                if slot.slot != slot.requested_slot || changes.iter().any(|&(seen, _, _)| index == seen)
-                    || (count == 0 && slot.item_stack_net_id.is_some())
-                    || (count > 0 && slot.item_stack_net_id.is_none_or(|id| id <= 0))
+                let normalized_net_id = if count == 0 { None } else { slot.item_stack_net_id };
+                if slot.slot != slot.requested_slot
+                    || changes.iter().any(|&(seen, _, _)| index == seen)
+                    || (count == 0 && !matches!(slot.item_stack_net_id, None | Some(0)))
+                    || (count > 0 && normalized_net_id.is_none_or(|id| id <= 0))
                 {
                     return None;
                 }
-                changes.push((index, count, slot.item_stack_net_id));
+                changes.push((index, count, normalized_net_id));
             }
         }
         // Require at least one positive server-issued ID from the completed
@@ -748,7 +959,7 @@ impl Inventory {
     fn known_station_slot(kind: &ContainerType, name: &ContainerEnumName) -> bool {
         use ContainerEnumName as Name;
         matches!((kind, name),
-            (ContainerType::Workbench, Name::CraftingInputContainer)
+            (ContainerType::Inventory | ContainerType::Workbench, Name::CraftingInputContainer)
             | (ContainerType::BrewingStand, Name::BrewingStandInputContainer | Name::BrewingStandFuelContainer | Name::BrewingStandResultContainer)
             | (ContainerType::Anvil, Name::AnvilInputContainer | Name::AnvilMaterialContainer)
             | (ContainerType::Enchantment, Name::EnchantingInputContainer | Name::EnchantingMaterialContainer)
@@ -833,19 +1044,48 @@ impl Inventory {
         let Some(containers) = &response.containers else { return false };
         let Some((source_container, source_index)) = self.transfer_slot_address(from) else { return false };
         let Some((dest_container, dest_index)) = self.transfer_slot_address(to) else { return false };
+        let matches_endpoint = |slot: &bedrock::protocol::v2193::types::ItemStackResponseSlotInfo<Protocol>,
+                                endpoint: TransferSlot,
+                                expected_container: &ContainerEnumName,
+                                expected_index: i8,
+                                actual_container: &ContainerEnumName|
+         -> bool {
+            let wire_slot = slot.slot;
+            match endpoint {
+                TransferSlot::Inventory(inv_idx) => match actual_container {
+                    ContainerEnumName::CombinedHotbarAndInventoryContainer => {
+                        wire_slot == expected_index
+                    }
+                    ContainerEnumName::HotbarContainer => {
+                        inv_idx < HOTBAR_SIZE && wire_slot == expected_index
+                    }
+                    ContainerEnumName::InventoryContainer => {
+                        inv_idx >= HOTBAR_SIZE
+                            && usize::try_from(wire_slot)
+                                .ok()
+                                .is_some_and(|s| s == inv_idx || s + HOTBAR_SIZE == inv_idx)
+                    }
+                    _ => false,
+                },
+                _ => {
+                    wire_slot == expected_index
+                        && std::mem::discriminant(actual_container)
+                            == std::mem::discriminant(expected_container)
+                }
+            }
+        };
         let mut source = None;
         let mut destination = None;
         for container in containers {
             if container.container_name.dynamic_id.is_some() {
                 return false;
             }
-            let container_kind = std::mem::discriminant(&container.container_name.container);
             for slot in &container.slots {
-                if slot.slot == source_index && container_kind == std::mem::discriminant(&source_container)
+                if matches_endpoint(slot, from, &source_container, source_index, &container.container_name.container)
                     && source.is_none()
                 {
                     source = Some(slot);
-                } else if slot.slot == dest_index && container_kind == std::mem::discriminant(&dest_container)
+                } else if matches_endpoint(slot, to, &dest_container, dest_index, &container.container_name.container)
                     && destination.is_none()
                 {
                     destination = Some(slot);
@@ -859,7 +1099,7 @@ impl Inventory {
             slot.requested_slot == slot.slot
                 && u16::try_from(slot.amount).ok() == Some(expected)
                 && if expected == 0 {
-                    slot.item_stack_net_id.is_none()
+                    matches!(slot.item_stack_net_id, None | Some(0))
                 } else {
                     slot.item_stack_net_id.is_some_and(|id| id > 0)
                         && slot.custom_name.unredacted.is_empty()
@@ -891,12 +1131,60 @@ impl Inventory {
         use bedrock::protocol::v2168::enums::ItemStackNetResult;
         use bedrock::protocol::v2225::enums::ContainerEnumName;
 
+        let op = match op {
+            PendingStackOp::Drop { slot, remaining, original } => {
+                let success = matches!(response.result, ItemStackNetResult::Success);
+                if success && !self.resync_needed && !self.resync_requested
+                    && self.apply_drop_response(slot, remaining, &original, response)
+                {
+                    return true;
+                }
+                self.drop_resync = Some((slot, original, success.then_some(remaining)));
+                return false;
+            }
+            PendingStackOp::CraftStage {
+                src_slot,
+                src_original,
+                src_remaining,
+                grid_slot,
+                staged_stack,
+                grid_total,
+            } => {
+                return !self.resync_needed
+                    && !self.resync_requested
+                    && self.apply_craft_stage_response(
+                        src_slot,
+                        &src_original,
+                        src_remaining,
+                        grid_slot,
+                        &staged_stack,
+                        grid_total,
+                        response,
+                    );
+            }
+            PendingStackOp::Craft {
+                destination,
+                expected_output: Some((output_stack, dest_before, grid_slots)),
+                ..
+            } => {
+                return !self.resync_needed
+                    && !self.resync_requested
+                    && self.apply_craft_response(
+                        destination,
+                        &output_stack,
+                        dest_before.as_ref(),
+                        &grid_slots,
+                        response,
+                    );
+            }
+            other => other,
+        };
         let revision = match &op {
-            PendingStackOp::Drop { revision, .. }
-            | PendingStackOp::EquipArmor { revision, .. }
+            PendingStackOp::EquipArmor { revision, .. }
             | PendingStackOp::EquipOffhand { revision, .. }
             | PendingStackOp::SwapSlots { revision, .. }
             | PendingStackOp::Craft { revision, .. } => *revision,
+            PendingStackOp::Drop { .. } | PendingStackOp::CraftStage { .. } => unreachable!(),
         };
         if !matches!(response.result, ItemStackNetResult::Success)
             || revision != self.inventory_revision
@@ -904,33 +1192,7 @@ impl Inventory {
             return false;
         }
         match op {
-            PendingStackOp::Drop { slot, count, .. } => {
-                let Some(Some(mut stack)) = self.slots.get(slot).cloned() else { return false; };
-                let Some(remaining) = stack.stack_size.checked_sub(count) else { return false; };
-                let Some(containers) = &response.containers else { return false; };
-                let [container] = containers.as_slice() else { return false; };
-                let [change] = container.slots.as_slice() else { return false; };
-                if !matches!(container.container_name.container, ContainerEnumName::CombinedHotbarAndInventoryContainer)
-                    || container.container_name.dynamic_id.is_some()
-                    || usize::try_from(change.slot).ok() != Some(slot)
-                    || change.requested_slot != change.slot
-                    || u16::try_from(change.amount).ok() != Some(remaining)
-                    || !change.custom_name.unredacted.is_empty()
-                    || change.custom_name.redacted.is_some()
-                    || change.durability_correction != 0
-                    || if remaining == 0 {
-                        change.item_stack_net_id.is_some()
-                    } else {
-                        change.item_stack_net_id.is_none_or(|id| id <= 0)
-                    }
-                {
-                    return false;
-                }
-                stack.stack_size = remaining;
-                stack.net_id = change.item_stack_net_id;
-                self.set_slot(slot, &stack);
-                true
-            }
+            PendingStackOp::Drop { .. } | PendingStackOp::CraftStage { .. } => unreachable!(),
             PendingStackOp::EquipArmor { slot, armor_idx, .. } => {
                 let Some(mut armor_item) = self.slots.get(slot).and_then(Clone::clone) else {
                     return false;
@@ -1001,35 +1263,276 @@ impl Inventory {
                 let Some(mut src_item) = self.slots.get(from).and_then(Clone::clone) else {
                     return false;
                 };
-                let prev_dst = self.slots.get(to).and_then(Clone::clone);
-                if let Some(containers) = &response.containers {
-                    for c in containers {
-                        if matches!(c.container_name.container, ContainerEnumName::CombinedHotbarAndInventoryContainer) {
-                            if let Some(d) = c.slots.iter().find(|s| usize::try_from(s.slot).ok() == Some(to))
-                                && d.amount > 0
-                            {
-                                src_item.net_id = d.item_stack_net_id;
-                            }
-                            if let Some(s) = c.slots.iter().find(|s| usize::try_from(s.slot).ok() == Some(from)) {
-                                if s.amount == 0 {
-                                    self.set_slot(from, &empty_stack());
-                                } else if let Some(mut swapped) = prev_dst.clone() {
-                                    swapped.stack_size = u16::try_from(s.amount).unwrap_or(0);
-                                    swapped.net_id = s.item_stack_net_id;
-                                    self.set_slot(from, &swapped);
-                                }
-                            }
-                        }
+                let Some(mut dst_item) = self.slots.get(to).and_then(Clone::clone) else {
+                    return false;
+                };
+                let Some(containers) = &response.containers else { return false };
+                if !containers.iter().all(|c| c.container_name.dynamic_id.is_none()
+                    && matches!(c.container_name.container, ContainerEnumName::CombinedHotbarAndInventoryContainer))
+                {
+                    return false;
+                }
+                let Some(changes) = Self::craft_response_slots(response, to) else { return false };
+                if changes.len() != 2 { return false; }
+                for (index, count, net_id) in changes {
+                    if index == from && count == dst_item.stack_size {
+                        dst_item.net_id = net_id;
+                    } else if index == to && count == src_item.stack_size {
+                        src_item.net_id = net_id;
+                    } else {
+                        return false;
                     }
                 }
+                self.set_slot(from, &dst_item);
                 self.set_slot(to, &src_item);
                 true
             }
             PendingStackOp::Craft { .. } => {
-                // Server confirms crafted output container + consumed slots; request resync if uncertain.
+                // Workstation actions (anvil/enchant/grindstone/trade) produce server-determined NBT; resync.
                 false
             }
         }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "validates both source inventory slot and destination grid slot")]
+    fn apply_craft_stage_response(
+        &mut self,
+        src_slot: usize,
+        src_original: &Stack,
+        src_remaining: u16,
+        grid_slot: usize,
+        staged_stack: &Stack,
+        grid_total: u16,
+        response: &bedrock::protocol::v2193::types::ItemStackResponseInfo<Protocol>,
+    ) -> bool {
+        use bedrock::protocol::v2168::enums::ItemStackNetResult;
+        if !matches!(response.result, ItemStackNetResult::Success) {
+            return false;
+        }
+        let Some(containers) = &response.containers else { return false };
+        let mut src_entry = None;
+        let mut grid_entry = None;
+        for container in containers {
+            if container.container_name.dynamic_id.is_some() {
+                return false;
+            }
+            for slot in &container.slots {
+                let is_src = match container.container_name.container {
+                    ContainerEnumName::CombinedHotbarAndInventoryContainer => {
+                        usize::try_from(slot.slot).ok() == Some(src_slot)
+                    }
+                    ContainerEnumName::HotbarContainer => {
+                        src_slot < HOTBAR_SIZE && usize::try_from(slot.slot).ok() == Some(src_slot)
+                    }
+                    ContainerEnumName::InventoryContainer => {
+                        src_slot >= HOTBAR_SIZE
+                            && usize::try_from(slot.slot)
+                                .ok()
+                                .is_some_and(|s| s == src_slot || s + HOTBAR_SIZE == src_slot)
+                    }
+                    _ => false,
+                };
+                let is_grid = matches!(
+                    container.container_name.container,
+                    ContainerEnumName::CraftingInputContainer
+                ) && (usize::try_from(slot.slot).ok() == Some(grid_slot)
+                    || usize::try_from(slot.requested_slot).ok() == Some(grid_slot));
+                if is_src && src_entry.is_none() {
+                    src_entry = Some(slot);
+                } else if is_grid && grid_entry.is_none() {
+                    grid_entry = Some(slot);
+                } else {
+                    return false;
+                }
+            }
+        }
+        let (Some(src), Some(grid)) = (src_entry, grid_entry) else { return false };
+        let grid_net_id = grid.item_stack_net_id.filter(|&id| id > 0);
+        let src_net_id = src.item_stack_net_id.filter(|&id| id > 0);
+        if u16::try_from(src.amount).ok() != Some(src_remaining)
+            || u16::try_from(grid.amount).ok() != Some(grid_total)
+            || grid_net_id.is_none()
+            || (src_remaining == 0 && !matches!(src.item_stack_net_id, None | Some(0)))
+            || (src_remaining != 0 && src_net_id.is_none())
+        {
+            return false;
+        }
+        let cur_src = self.slots.get(src_slot).and_then(Option::as_ref);
+        let src_compatible = same_stack(cur_src, src_original)
+            || (src_remaining == 0 && cur_src.is_none())
+            || (src_remaining != 0
+                && cur_src.is_some_and(|cur| {
+                    cur.id == src_original.id
+                        && cur.stack_size == src_remaining
+                        && cur.aux_value == src_original.aux_value
+                        && cur.block_runtime_id == src_original.block_runtime_id
+                        && cur.user_data_buffer == src_original.user_data_buffer
+                }));
+        if !src_compatible || self.open_container.is_none() {
+            return false;
+        }
+        if src_remaining == 0 {
+            self.set_slot(src_slot, &empty_stack());
+        } else {
+            let mut next_src = src_original.clone();
+            next_src.stack_size = src_remaining;
+            next_src.net_id = src_net_id;
+            self.set_slot(src_slot, &next_src);
+        }
+        let mut next_grid = staged_stack.clone();
+        next_grid.stack_size = grid_total;
+        next_grid.net_id = grid_net_id;
+        self.set_transfer_slot(TransferSlot::Container(grid_slot), &next_grid);
+        true
+    }
+
+    fn apply_craft_response(
+        &mut self,
+        destination: usize,
+        output_stack: &Stack,
+        dest_before: Option<&Stack>,
+        grid_slots: &[usize],
+        response: &bedrock::protocol::v2193::types::ItemStackResponseInfo<Protocol>,
+    ) -> bool {
+        use bedrock::protocol::v2168::enums::ItemStackNetResult;
+        if !matches!(response.result, ItemStackNetResult::Success) {
+            return false;
+        }
+        let Some(containers) = &response.containers else { return false };
+        let mut dest_entry = None;
+        for container in containers {
+            if container.container_name.dynamic_id.is_some() {
+                return false;
+            }
+            match container.container_name.container {
+                ContainerEnumName::CraftingInputContainer | ContainerEnumName::CreatedOutputContainer => {
+                    for slot in &container.slots {
+                        if slot.amount != 0 || !matches!(slot.item_stack_net_id, None | Some(0)) {
+                            return false;
+                        }
+                    }
+                }
+                ContainerEnumName::CombinedHotbarAndInventoryContainer
+                | ContainerEnumName::HotbarContainer
+                | ContainerEnumName::InventoryContainer => {
+                    for slot in &container.slots {
+                        let matches_dest = match container.container_name.container {
+                            ContainerEnumName::CombinedHotbarAndInventoryContainer => {
+                                usize::try_from(slot.slot).ok() == Some(destination)
+                            }
+                            ContainerEnumName::HotbarContainer => {
+                                destination < HOTBAR_SIZE
+                                    && usize::try_from(slot.slot).ok() == Some(destination)
+                            }
+                            ContainerEnumName::InventoryContainer => {
+                                destination >= HOTBAR_SIZE
+                                    && usize::try_from(slot.slot)
+                                        .ok()
+                                        .is_some_and(|s| s == destination || s + HOTBAR_SIZE == destination)
+                            }
+                            _ => false,
+                        };
+                        if matches_dest && dest_entry.is_none() {
+                            dest_entry = Some(slot);
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let Some(dest_slot) = dest_entry else { return false };
+        let Some(dest_net_id) = dest_slot.item_stack_net_id.filter(|&id| id > 0) else {
+            return false;
+        };
+        if u16::try_from(dest_slot.amount).ok() != Some(output_stack.stack_size) {
+            return false;
+        }
+        let cur_dest = self.slots.get(destination).and_then(Option::as_ref);
+        let matches_before = match dest_before {
+            None => cur_dest.is_none(),
+            Some(prev) => same_stack(cur_dest, prev),
+        };
+        let matches_pre_update = cur_dest.is_some_and(|cur| {
+            cur.id == output_stack.id
+                && cur.stack_size == output_stack.stack_size
+                && cur.aux_value == output_stack.aux_value
+                && cur.block_runtime_id == output_stack.block_runtime_id
+        });
+        if !matches_before && !matches_pre_update {
+            return false;
+        }
+        if let Some(window) = &mut self.open_container {
+            for &g in grid_slots {
+                window.ui_slots.remove(&g);
+            }
+        }
+        let mut final_out = output_stack.clone();
+        final_out.net_id = Some(dest_net_id);
+        self.set_slot(destination, &final_out);
+        true
+    }
+
+    fn apply_drop_response(
+        &mut self,
+        slot: usize,
+        remaining: u16,
+        original: &Stack,
+        response: &bedrock::protocol::v2193::types::ItemStackResponseInfo<Protocol>,
+    ) -> bool {
+        let Some(containers) = &response.containers else { return false; };
+        let [container] = containers.as_slice() else { return false; };
+        let [change] = container.slots.as_slice() else { return false; };
+        let slot_matches = match container.container_name.container {
+            ContainerEnumName::CombinedHotbarAndInventoryContainer => {
+                usize::try_from(change.slot).ok() == Some(slot)
+            }
+            ContainerEnumName::HotbarContainer => {
+                slot < HOTBAR_SIZE && usize::try_from(change.slot).ok() == Some(slot)
+            }
+            ContainerEnumName::InventoryContainer => {
+                slot >= HOTBAR_SIZE
+                    && usize::try_from(change.slot)
+                        .ok()
+                        .is_some_and(|s| s == slot || s + HOTBAR_SIZE == slot)
+            }
+            _ => false,
+        };
+        let net_id = change.item_stack_net_id.filter(|&id| id > 0);
+        if !slot_matches || container.container_name.dynamic_id.is_some()
+            || u16::try_from(change.amount).ok() != Some(remaining)
+            || (remaining == 0 && !matches!(change.item_stack_net_id, None | Some(0)))
+            || (remaining != 0 && net_id.is_none())
+        {
+            return false;
+        }
+        let mut expected = original.clone();
+        expected.stack_size = remaining;
+        expected.net_id = net_id;
+        let current = self.slots[slot].as_ref();
+        if same_stack(current, &expected) {
+            return true; // Authoritative slot update arrived first.
+        }
+        // A pre-response MobEquipmentPacket or InventorySlotPacket may carry the updated
+        // count without a server net_id; reconcile it with the authoritative response net_id.
+        let count_updated_without_net_id = remaining != 0
+            && current.is_some_and(|cur| {
+                cur.id == expected.id
+                    && cur.stack_size == expected.stack_size
+                    && cur.aux_value == expected.aux_value
+                    && cur.block_runtime_id == expected.block_runtime_id
+                    && cur.user_data_buffer == expected.user_data_buffer
+                    && !cur.net_id.is_some_and(|id| id > 0)
+            });
+        if (!same_stack(current, original) && !count_updated_without_net_id)
+            || (remaining != 0 && (!change.custom_name.unredacted.is_empty()
+                || change.custom_name.redacted.is_some() || change.durability_correction != 0))
+        {
+            return false;
+        }
+        self.set_slot(slot, &expected);
+        true
     }
 
     pub(crate) fn content_epoch(&self) -> u64 {
@@ -1157,6 +1660,9 @@ impl Inventory {
 
     pub(crate) fn open_container_info(&self) -> Value {
         let Some(container) = &self.open_container else { return json!({"open": false}); };
+        if container.synthetic {
+            return json!({"open": false});
+        }
         let slots = container.slots.as_ref().map(|stacks| {
             stacks.iter().map(|stack| {
                 (stack.id != 0 && stack.stack_size != 0).then(|| self.item_json(stack))
@@ -1177,11 +1683,12 @@ impl Inventory {
             "slots": slots,
             "ui_slots": ui_slots,
             "options": container.options,
+            "properties": container.properties,
         })
     }
 
     pub(crate) fn container_close_packet(&self) -> Option<(ContainerID, Protocol)> {
-        let container = self.open_container.as_ref()?;
+        let container = self.open_container.as_ref().filter(|c| !c.synthetic)?;
         Some((container.id, Protocol::ContainerClosePacket(Box::new(
             bedrock::protocol::v685::packets::ContainerClosePacket {
                 container_id: container.id,
@@ -1189,6 +1696,34 @@ impl Inventory {
                 server_initiated_close: false,
             },
         ))))
+    }
+
+    pub(crate) fn has_open_real_container(&self) -> bool {
+        self.open_container.as_ref().is_some_and(|c| !c.synthetic)
+    }
+
+    pub(crate) fn open_container_is_inventory_or_workbench(&self) -> bool {
+        self.open_container
+            .as_ref()
+            .is_some_and(|c| matches!(c.kind, ContainerType::Inventory | ContainerType::Workbench))
+    }
+
+    pub(crate) fn ensure_synthetic_player_inventory(&mut self) {
+        if self.open_container.is_none() {
+            let mut window = OpenContainer::new(ContainerID::NONE, ContainerType::Inventory, None, -1);
+            window.synthetic = true;
+            self.open_container = Some(window);
+        }
+    }
+
+    pub(crate) fn clear_synthetic_container(&mut self) {
+        if self.open_container.as_ref().is_some_and(|c| c.synthetic) {
+            self.open_container = None;
+        }
+    }
+
+    pub(crate) fn slot_item_json(&self, slot: usize) -> Option<Value> {
+        self.slots.get(slot).and_then(Option::as_ref).map(|s| self.item_json(s))
     }
 
     pub(crate) fn container_closed(&mut self, id: ContainerID) {
@@ -1566,8 +2101,8 @@ impl Inventory {
             self.pending_move = Some((id, Instant::now()));
             self.pending_stack_op = Some(PendingStackOp::Drop {
                 slot,
-                count: drop_count,
-                revision: self.inventory_revision,
+                remaining: stack.stack_size - drop_count,
+                original: stack,
             });
             let packet = Protocol::ItemStackRequestPacket(Box::new(ItemStackRequestPacket {
                 requests: vec![RequestsEntry {
@@ -1648,10 +2183,8 @@ impl Inventory {
                     return true;
                 }
                 r.recipe_id.to_lowercase().contains(pat)
-                    || r.outputs.iter().any(|&(id, _, _)| {
-                        i16::try_from(id)
-                            .ok()
-                            .and_then(|k| self.names.get(&k))
+                    || r.outputs.iter().any(|out| {
+                        self.output_item_name(out)
                             .is_some_and(|n| n.to_lowercase().contains(pat))
                     })
             })
@@ -1660,11 +2193,11 @@ impl Inventory {
                 let outs: Vec<Value> = r
                     .outputs
                     .iter()
-                    .map(|&(id, count, aux)| json!({
-                        "runtime_id": id,
-                        "name": i16::try_from(id).ok().and_then(|k| self.names.get(&k)).map(String::as_str),
-                        "count": count,
-                        "aux_value": aux,
+                    .map(|out| json!({
+                        "runtime_id": out.id,
+                        "name": self.output_item_name(out),
+                        "count": out.stack_size,
+                        "aux_value": out.aux_value,
                     }))
                     .collect();
                 let ings: Vec<Value> = r
@@ -1682,6 +2215,7 @@ impl Inventory {
                     "recipe_id": r.recipe_id,
                     "recipe_tag": r.recipe_tag,
                     "grid_size": r.grid_size,
+                    "shape": r.shaped.then(|| [r.width, r.height]),
                     "outputs": outs,
                     "ingredients": ings,
                 })
@@ -1689,35 +2223,41 @@ impl Inventory {
             .collect()
     }
 
-    pub(crate) fn begin_craft(
-        &mut self,
+    fn output_item_name<'a>(&'a self, out: &StoredOutput) -> Option<&'a str> {
+        i16::try_from(out.id)
+            .ok()
+            .and_then(|k| self.names.get(&k).map(String::as_str))
+            .or_else(|| crate::registry::state(out.block_runtime_id).map(|b| b.name.as_str()))
+    }
+
+    fn stack_item_name<'a>(&'a self, st: &Stack) -> Option<&'a str> {
+        self.names
+            .get(&st.id)
+            .map(String::as_str)
+            .or_else(|| crate::registry::state(st.block_runtime_id).map(|b| b.name.as_str()))
+    }
+
+    pub(crate) fn prepare_craft_plan(
+        &self,
         item: Option<&str>,
         recipe_network_id: Option<u32>,
         count: u8,
         destination_slot: Option<usize>,
-    ) -> Result<(i32, Protocol, Value)> {
-        use bedrock::protocol::v662::enums::TextProcessingEventOrigin;
-        use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
-        use bedrock::protocol::v729::types::FullContainerName;
-        use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::{ContainerEnumName, ItemStackRequestActionType};
-
+    ) -> Result<CraftPlan> {
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         ensure!(count >= 1, "craft count must be >= 1");
+        if let Some(dest) = destination_slot {
+            ensure!(dest < INVENTORY_SIZE, "destination_slot must be in 0..35");
+        }
 
-        let dest = match destination_slot {
-            Some(s) => {
-                ensure!(s < INVENTORY_SIZE && self.slots[s].is_none(), "destination_slot must be empty 0..35");
-                s
-            }
-            None => self
-                .slots
-                .iter()
-                .position(Option::is_none)
-                .context("no empty inventory slot for crafted output")?,
+        let (workbench_open, needs_player_inventory_open) = match self.open_container.as_ref() {
+            Some(window) if matches!(window.kind, ContainerType::Workbench) => (true, false),
+            Some(window) if matches!(window.kind, ContainerType::Inventory) => (false, false),
+            Some(_) => bail!("close the open container before crafting"),
+            None => (false, true),
         };
+        let (grid_base, grid_stride) = if workbench_open { (32usize, 3usize) } else { (28usize, 2usize) };
 
-        // Match either by explicit recipe_network_id or output item name (preferring recipes we have ingredients for).
         let recipe = if let Some(id) = recipe_network_id {
             self.recipes
                 .iter()
@@ -1731,57 +2271,272 @@ impl Inventory {
                 .recipes
                 .iter()
                 .filter(|r| {
-                    r.outputs.iter().any(|&(id, _, _)| {
-                        i16::try_from(id)
-                            .ok()
-                            .and_then(|k| self.names.get(&k))
-                            .is_some_and(|n| normalize_item_name(n) == normalized)
-                    }) || normalize_item_name(&r.recipe_id) == normalized
+                    matches!(r.recipe_tag.as_str(), "" | "crafting_table" | "inventory")
+                        && (r.outputs.iter().any(|out| {
+                            self.output_item_name(out)
+                                .is_some_and(|n| normalize_item_name(n) == normalized)
+                        }) || normalize_item_name(&r.recipe_id) == normalized)
                 })
                 .collect();
             ensure!(!candidates.is_empty(), "no matching crafting recipe found for '{query}'");
             candidates
                 .iter()
                 .copied()
-                .find(|r| self.plan_recipe_consumption(r, count).is_some())
+                .find(|r| {
+                    (r.grid_size == 2 || workbench_open)
+                        && self.plan_grid_stages(r, count, grid_base, grid_stride).is_some()
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|r| self.plan_grid_stages(r, count, 32, 3).is_some())
+                })
                 .unwrap_or(candidates[0])
                 .clone()
         };
 
-        let consumptions = self
-            .plan_recipe_consumption(&recipe, count)
-            .context("insufficient ingredients with valid net_id for recipe")?;
-        ensure!(recipe.grid_size == 2 || self.open_container.as_ref()
-            .is_some_and(|window| matches!(window.kind, ContainerType::Workbench)),
-            "open a crafting table before using a 3x3 recipe");
-        let [(_, out_count_per, _)] = recipe.outputs.as_slice() else {
+        ensure!(
+            recipe.grid_size == 2 || workbench_open,
+            "open a crafting table before using a 3x3 recipe"
+        );
+        let [out] = recipe.outputs.as_slice() else {
             bail!("automatic crafting requires a recipe with one output stack");
         };
-        let total_out = i8::try_from(u16::from(count).saturating_mul(*out_count_per))
+        let total_out_u16 = u16::from(count)
+            .checked_mul(out.stack_size)
+            .filter(|&n| n > 0 && n <= 64)
             .context("crafted output exceeds max stack size")?;
-        ensure!(total_out > 0, "recipe result is empty");
-        let count_on_wire = i8::try_from(count).context("craft count exceeds i8")?;
-        let ingredients = recipe.wire_ingredients.into_iter().map(craft_request_ingredient).collect::<Result<Vec<_>>>()?;
+        i8::try_from(total_out_u16).context("crafted output exceeds wire stack limit")?;
+        i8::try_from(count).context("craft count exceeds i8")?;
+        let out_id = i16::try_from(out.id).context("invalid crafted output item runtime id")?;
+        let output_template = Stack {
+            id: out_id,
+            stack_size: total_out_u16,
+            aux_value: out.aux_value,
+            net_id: None,
+            block_runtime_id: out.block_runtime_id,
+            user_data_buffer: out.user_data_buffer.clone(),
+        };
+
+        let (stages, grid_consumptions, remaining_counts) = self
+            .plan_grid_stages(&recipe, count, grid_base, grid_stride)
+            .context("insufficient ingredients with valid net_id for recipe")?;
+
+        let slot_can_accept = |slot_idx: usize| -> bool {
+            if remaining_counts[slot_idx] == 0 {
+                return true;
+            }
+            let Some(existing) = self.slots[slot_idx].as_ref() else { return true };
+            existing.net_id.is_some_and(|id| id > 0)
+                && existing.id == output_template.id
+                && existing.aux_value == output_template.aux_value
+                && existing.block_runtime_id == output_template.block_runtime_id
+                && existing.user_data_buffer == output_template.user_data_buffer
+                && remaining_counts[slot_idx].saturating_add(total_out_u16) <= 64
+        };
+        if let Some(dest) = destination_slot {
+            ensure!(
+                slot_can_accept(dest),
+                "destination_slot must be empty or hold a stackable matching item"
+            );
+        } else {
+            ensure!(
+                (0..INVENTORY_SIZE).any(slot_can_accept),
+                "no empty or stackable inventory slot for crafted output"
+            );
+        }
+
+        Ok(CraftPlan {
+            recipe,
+            count,
+            destination_slot,
+            needs_player_inventory_open,
+            stages,
+            grid_consumptions,
+            output_template,
+        })
+    }
+
+    pub(crate) fn begin_craft_stage(
+        &mut self,
+        src_slot: usize,
+        grid_slot: usize,
+        count: u8,
+    ) -> Result<(i32, Protocol)> {
+        use bedrock::protocol::v662::enums::TextProcessingEventOrigin;
+        use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
+        use bedrock::protocol::v729::types::FullContainerName;
+        use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
+        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+
+        ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
+        let window = self.open_container.as_ref().context("crafting container is not open")?;
+        ensure!(
+            matches!(window.fixed_ui_slot(grid_slot), Some(ContainerEnumName::CraftingInputContainer)),
+            "invalid crafting input grid slot"
+        );
+        let src_stack = self
+            .slots
+            .get(src_slot)
+            .and_then(Clone::clone)
+            .context("source ingredient slot is empty")?;
+        let src_net_id = src_stack
+            .net_id
+            .filter(|&id| id > 0)
+            .context("source ingredient slot missing server net_id")?;
+        let take_u16 = u16::from(count);
+        let src_remaining = src_stack
+            .stack_size
+            .checked_sub(take_u16)
+            .context("insufficient ingredient stack size")?;
+        let amount = i8::try_from(count).ok().filter(|&n| n > 0).context("invalid stage count")?;
+
+        let existing_grid = window
+            .ui_slots
+            .get(&grid_slot)
+            .map(|(st, _)| st)
+            .filter(|st| st.id != 0 && st.stack_size != 0);
+        let (grid_raw_id, grid_total) = match existing_grid {
+            None => (0, take_u16),
+            Some(other) => {
+                ensure!(
+                    other.id == src_stack.id
+                        && other.aux_value == src_stack.aux_value
+                        && other.block_runtime_id == src_stack.block_runtime_id
+                        && other.user_data_buffer == src_stack.user_data_buffer,
+                    "cannot stack mismatched items in crafting grid cell"
+                );
+                let grid_id = other
+                    .net_id
+                    .filter(|&id| id > 0)
+                    .context("crafting grid stack missing net_id")?;
+                (grid_id, other.stack_size.checked_add(take_u16).context("grid stack overflow")?)
+            }
+        };
+
         let id = self.requests.reserve().ok().context("inventory request busy")?;
-        let mut actions = Vec::with_capacity(2 + consumptions.len());
-        actions.push(ItemStackRequestActionType::CraftRecipeAuto {
-            recipe_network_id: recipe.network_id,
-            number_of_requested_crafts: count_on_wire,
-            ingredients,
+        self.pending_move = Some((id, Instant::now()));
+        self.pending_stack_op = Some(PendingStackOp::CraftStage {
+            src_slot,
+            src_original: src_stack.clone(),
+            src_remaining,
+            grid_slot,
+            staged_stack: src_stack,
+            grid_total,
         });
-        for (src_slot, amt, src_net_id) in &consumptions {
-            actions.push(ItemStackRequestActionType::Consume {
-                amount: *amt,
+        let packet = Protocol::ItemStackRequestPacket(Box::new(ItemStackRequestPacket {
+            requests: vec![RequestsEntry {
+                client_request_id: id,
+                actions: vec![ItemStackRequestActionType::Place {
+                    amount,
+                    source: ItemStackRequestSlotInfo {
+                        container_name: FullContainerName {
+                            container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                            dynamic_id: None,
+                        },
+                        slot: i8::try_from(src_slot).context("invalid source slot")?,
+                        raw_id: src_net_id,
+                    },
+                    destination: ItemStackRequestSlotInfo {
+                        container_name: FullContainerName {
+                            container: ContainerEnumName::CraftingInputContainer,
+                            dynamic_id: None,
+                        },
+                        slot: i8::try_from(grid_slot).context("invalid grid slot")?,
+                        raw_id: grid_raw_id,
+                    },
+                }],
+                strings_to_filter: Vec::new(),
+                strings_to_filter_origin: TextProcessingEventOrigin::Unknown,
+            }],
+        }));
+        Ok((id, packet))
+    }
+
+    pub(crate) fn begin_craft_execute(
+        &mut self,
+        plan: &CraftPlan,
+    ) -> Result<(i32, Protocol, Value)> {
+        use bedrock::protocol::v662::enums::TextProcessingEventOrigin;
+        use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
+        use bedrock::protocol::v729::types::FullContainerName;
+        use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
+        use bedrock::protocol::v2225::enums::{ContainerEnumName, ItemStackRequestActionType};
+
+        ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
+        let window = self.open_container.as_ref().context("crafting container is not open")?;
+        let count_on_wire = i8::try_from(plan.count).context("craft count exceeds i8")?;
+        let total_out = i8::try_from(plan.output_template.stack_size).context("crafted output exceeds i8")?;
+
+        let can_stack = |st: &Stack| {
+            st.net_id.is_some_and(|id| id > 0)
+                && st.id == plan.output_template.id
+                && st.aux_value == plan.output_template.aux_value
+                && st.block_runtime_id == plan.output_template.block_runtime_id
+                && st.user_data_buffer == plan.output_template.user_data_buffer
+                && st.stack_size.saturating_add(plan.output_template.stack_size) <= 64
+        };
+        let dest = match plan.destination_slot {
+            Some(s) => {
+                ensure!(
+                    s < INVENTORY_SIZE && self.slots[s].as_ref().is_none_or(can_stack),
+                    "destination_slot is not empty or stackable"
+                );
+                s
+            }
+            None => self
+                .slots
+                .iter()
+                .position(Option::is_none)
+                .or_else(|| self.slots.iter().position(|opt| opt.as_ref().is_some_and(can_stack)))
+                .context("no empty or stackable inventory slot for crafted output")?,
+        };
+        let dest_before = self.slots[dest].clone();
+        let (dest_raw_id, expected_dest_total) = match &dest_before {
+            None => (0, plan.output_template.stack_size),
+            Some(st) => (
+                st.net_id.filter(|&id| id > 0).context("destination slot missing net_id")?,
+                st.stack_size.checked_add(plan.output_template.stack_size).context("stack overflow")?,
+            ),
+        };
+
+        let mut consume_actions = Vec::with_capacity(plan.grid_consumptions.len());
+        let mut grid_slots = Vec::with_capacity(plan.grid_consumptions.len());
+        for &(grid_slot, consume_amt) in &plan.grid_consumptions {
+            let (grid_stack, _) = window
+                .ui_slots
+                .get(&grid_slot)
+                .context("staged crafting ingredient missing from grid slot")?;
+            let grid_net_id = grid_stack
+                .net_id
+                .filter(|&id| id > 0)
+                .context("staged crafting ingredient missing server net_id")?;
+            ensure!(
+                i8::try_from(grid_stack.stack_size).ok() == Some(consume_amt),
+                "staged crafting ingredient count mismatch"
+            );
+            grid_slots.push(grid_slot);
+            consume_actions.push(ItemStackRequestActionType::Consume {
+                amount: consume_amt,
                 source: ItemStackRequestSlotInfo {
                     container_name: FullContainerName {
-                        container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                        container: ContainerEnumName::CraftingInputContainer,
                         dynamic_id: None,
                     },
-                    slot: *src_slot as i8,
-                    raw_id: *src_net_id,
+                    slot: grid_slot as i8,
+                    raw_id: grid_net_id,
                 },
             });
         }
+
+        let id = self.requests.reserve().ok().context("inventory request busy")?;
+        let mut actions = Vec::with_capacity(2 + consume_actions.len());
+        actions.push(ItemStackRequestActionType::CraftRecipe {
+            recipe_network_id: plan.recipe.network_id,
+            number_of_requested_crafts: count_on_wire,
+        });
+        actions.extend(consume_actions);
         actions.push(ItemStackRequestActionType::Place {
             amount: total_out,
             source: ItemStackRequestSlotInfo {
@@ -1798,14 +2553,17 @@ impl Inventory {
                     dynamic_id: None,
                 },
                 slot: dest as i8,
-                raw_id: 0,
+                raw_id: dest_raw_id,
             },
         });
 
+        let mut expected_stack = plan.output_template.clone();
+        expected_stack.stack_size = expected_dest_total;
         self.pending_move = Some((id, Instant::now()));
         self.pending_stack_op = Some(PendingStackOp::Craft {
             revision: self.inventory_revision,
             destination: dest,
+            expected_output: Some((expected_stack, dest_before, grid_slots)),
         });
         let packet = Protocol::ItemStackRequestPacket(Box::new(ItemStackRequestPacket {
             requests: vec![RequestsEntry {
@@ -1815,17 +2573,17 @@ impl Inventory {
                 strings_to_filter_origin: TextProcessingEventOrigin::Unknown,
             }],
         }));
-        let out_name = recipe
+        let out_name = plan
+            .recipe
             .outputs
             .first()
-            .and_then(|&(oid, _, _)| i16::try_from(oid).ok())
-            .and_then(|k| self.names.get(&k))
-            .cloned();
+            .and_then(|out| self.output_item_name(out))
+            .map(str::to_owned);
         let meta = json!({
             "accepted": true,
             "request_id": id,
-            "recipe_network_id": recipe.network_id,
-            "recipe_tag": recipe.recipe_tag,
+            "recipe_network_id": plan.recipe.network_id,
+            "recipe_tag": plan.recipe.recipe_tag,
             "output_item": out_name,
             "output_count": total_out,
             "destination_slot": dest,
@@ -1862,6 +2620,27 @@ impl Inventory {
                     "put one item in each grindstone input you want to use");
                 ItemStackRequestActionType::CraftRepairAndDisenchant {
                     recipe_network_id: 0, number_of_requested_crafts: 1, repair_cost: 0,
+                }
+            }
+            (StationAction::Stonecutter, ContainerType::StoneCutter) => {
+                let id = option_id.context("select a stonecutter recipe option_id")?;
+                ItemStackRequestActionType::CraftRecipe {
+                    recipe_network_id: id,
+                    number_of_requested_crafts: 1,
+                }
+            }
+            (StationAction::Smithing, ContainerType::SmithingTable) => {
+                let id = option_id.context("select a smithing recipe option_id")?;
+                ItemStackRequestActionType::CraftRecipe {
+                    recipe_network_id: id,
+                    number_of_requested_crafts: 1,
+                }
+            }
+            (StationAction::Loom, ContainerType::Loom) => {
+                let pattern = name.context("provide pattern_id in name for loom")?;
+                ItemStackRequestActionType::CraftLoom {
+                    pattern_id: pattern.to_owned(),
+                    number_of_requested_crafts: 1,
                 }
             }
             (StationAction::Anvil, ContainerType::Anvil) => {
@@ -1925,6 +2704,7 @@ impl Inventory {
         self.pending_stack_op = Some(PendingStackOp::Craft {
             revision: self.inventory_revision,
             destination: usize::from(destination_slot),
+            expected_output: None,
         });
         if let Some(window) = &mut self.open_container {
             window.clear_contents();
@@ -1932,43 +2712,86 @@ impl Inventory {
         Ok((id, packet))
     }
 
-    fn plan_recipe_consumption(&self, recipe: &StoredRecipe, crafts: u8) -> Option<Vec<(usize, i8, i32)>> {
-        let mut available: Vec<Option<(String, u16, i32)>> = self
-            .slots
-            .iter()
-            .map(|slot_opt| {
-                let st = slot_opt.as_ref()?;
-                let net_id = st.net_id.filter(|&n| n > 0)?;
-                let name = self.names.get(&st.id)?.clone();
-                Some((name, st.stack_size, net_id))
-            })
-            .collect();
+    #[expect(clippy::type_complexity, reason = "returns staged slot transfers, per-cell consume amounts, and remaining slot counts")]
+    fn plan_grid_stages(
+        &self,
+        recipe: &StoredRecipe,
+        crafts: u8,
+        grid_base: usize,
+        grid_stride: usize,
+    ) -> Option<(Vec<(usize, usize, u8)>, Vec<(usize, i8)>, [u16; INVENTORY_SIZE])> {
+        let mut remaining_counts = [0u16; INVENTORY_SIZE];
+        let mut available: Vec<Option<(String, Stack, u16)>> = Vec::with_capacity(INVENTORY_SIZE);
+        for (idx, slot_opt) in self.slots.iter().enumerate() {
+            let Some(st) = slot_opt.as_ref() else {
+                available.push(None);
+                continue;
+            };
+            remaining_counts[idx] = st.stack_size;
+            let Some(_net_id) = st.net_id.filter(|&n| n > 0) else {
+                available.push(None);
+                continue;
+            };
+            let Some(name) = self.stack_item_name(st).map(str::to_owned) else {
+                available.push(None);
+                continue;
+            };
+            available.push(Some((name, st.clone(), st.stack_size)));
+        }
 
-        let mut plan = Vec::new();
-        for ing in &recipe.ingredients {
-            if matches!(ing.kind, StoredIngredientKind::Empty) {
+        let mut stages = Vec::new();
+        let mut grid_consumptions = Vec::new();
+        let col_stride = if recipe.shaped { usize::from(recipe.width) } else { grid_stride };
+        if col_stride == 0 {
+            return None;
+        }
+        for (cell_idx, cell) in recipe.grid_cells.iter().enumerate() {
+            if matches!(cell.kind, StoredIngredientKind::Empty) || cell.stack_size <= 0 {
                 continue;
             }
-            let mut need = u16::try_from(ing.stack_size).ok()?.checked_mul(u16::from(crafts))?;
+            let row = cell_idx / col_stride;
+            let col = cell_idx % col_stride;
+            if row >= grid_stride || col >= grid_stride {
+                return None;
+            }
+            let grid_slot = grid_base + row * grid_stride + col;
+            let cell_need = u16::try_from(cell.stack_size).ok()?.checked_mul(u16::from(crafts))?;
+            let cell_need_i8 = i8::try_from(cell_need).ok().filter(|&n| n > 0)?;
+            let mut need = cell_need;
+            let mut chosen_proto: Option<Stack> = None;
             for (slot_idx, slot_state) in available.iter_mut().enumerate() {
                 if need == 0 {
                     break;
                 }
-                let Some((name, avail, net_id)) = slot_state else { continue };
-                if *avail == 0 || !ingredient_matches(&ing.kind, name) {
+                let Some((name, st, avail)) = slot_state else { continue };
+                if *avail == 0 || !ingredient_matches(&cell.kind, name) {
+                    continue;
+                }
+                if let Some(proto) = &chosen_proto
+                    && (st.id != proto.id
+                        || st.aux_value != proto.aux_value
+                        || st.block_runtime_id != proto.block_runtime_id
+                        || st.user_data_buffer != proto.user_data_buffer)
+                {
                     continue;
                 }
                 let take = need.min(*avail);
-                let take_i8 = i8::try_from(take).ok()?;
+                let take_u8 = u8::try_from(take).ok()?;
+                i8::try_from(take_u8).ok()?;
+                if chosen_proto.is_none() {
+                    chosen_proto = Some(st.clone());
+                }
                 *avail -= take;
+                remaining_counts[slot_idx] -= take;
                 need -= take;
-                plan.push((slot_idx, take_i8, *net_id));
+                stages.push((slot_idx, grid_slot, take_u8));
             }
             if need > 0 {
                 return None;
             }
+            grid_consumptions.push((grid_slot, cell_need_i8));
         }
-        Some(plan)
+        (!grid_consumptions.is_empty()).then_some((stages, grid_consumptions, remaining_counts))
     }
 }
 
@@ -2020,6 +2843,16 @@ pub(crate) struct DropPrep {
     pub packet: Protocol,
 }
 
+fn convert_recipe_output(out: &bedrock::protocol::v2168::types::NetworkItemInstanceDescriptor) -> StoredOutput {
+    StoredOutput {
+        id: out.id,
+        stack_size: out.stack_size,
+        aux_value: out.aux_value,
+        block_runtime_id: u32::from_ne_bytes(out.block_runtime_id.to_ne_bytes()),
+        user_data_buffer: out.user_data_buffer.clone(),
+    }
+}
+
 fn convert_crafting_ingredient(ing: &bedrock::protocol::v2168::types::CraftingRecipeIngredient) -> StoredIngredient {
     use bedrock::protocol::v2168::types::CraftingItemDescriptor;
     let kind = match &ing.descriptor {
@@ -2040,24 +2873,6 @@ fn convert_crafting_ingredient(ing: &bedrock::protocol::v2168::types::CraftingRe
     }
 }
 
-fn craft_request_ingredient(
-    ingredient: bedrock::protocol::v2168::types::CraftingRecipeIngredient,
-) -> Result<bedrock::protocol::v2168::types::RecipeIngredient<Protocol>> {
-    use bedrock::protocol::v2168::{enums::ItemDescriptorType, types::{CraftingItemDescriptor, RecipeIngredient}};
-    let item_descriptor = match ingredient.descriptor {
-        CraftingItemDescriptor::Empty => ItemDescriptorType::Empty,
-        CraftingItemDescriptor::Name { item_id, aux_value } => ItemDescriptorType::Name {
-            item_identifier: item_id, aux_value,
-        },
-        CraftingItemDescriptor::Molang { tag_expression, molang_version } => ItemDescriptorType::Molang {
-            tag_expression, molang_version,
-        },
-        CraftingItemDescriptor::ItemTag { item_tag } => ItemDescriptorType::ItemTag { item_tag },
-    };
-    let stack_size = i16::try_from(ingredient.stack_size).context("craft ingredient count exceeds wire limit")?;
-    Ok(RecipeIngredient { item_descriptor, stack_size })
-}
-
 fn normalize_item_name(name: &str) -> String {
     name.trim()
         .strip_prefix("minecraft:")
@@ -2070,18 +2885,38 @@ fn ingredient_matches(kind: &StoredIngredientKind, item_name: &str) -> bool {
     match kind {
         StoredIngredientKind::Empty => false,
         StoredIngredientKind::Name { item_id } => normalize_item_name(item_id) == norm,
-        StoredIngredientKind::ItemTag { item_tag } => match item_tag.as_str() {
-            "minecraft:planks" => norm.ends_with("_planks"),
-            "minecraft:logs" | "minecraft:logs_that_burn" => {
-                norm.ends_with("_log") || norm.ends_with("_wood") || norm.ends_with("_stem") || norm.ends_with("_hyphae")
+        StoredIngredientKind::ItemTag { item_tag } => {
+            let tag_norm = normalize_item_name(item_tag);
+            match tag_norm.as_str() {
+                "planks" => norm.ends_with("_planks"),
+                "logs" | "logs_that_burn" => {
+                    norm.ends_with("_log") || norm.ends_with("_wood") || norm.ends_with("_stem") || norm.ends_with("_hyphae")
+                }
+                "stone_tool_materials" | "stone_crafting_materials" => {
+                    matches!(norm.as_str(), "cobblestone" | "cobbled_deepslate" | "blackstone")
+                }
+                "coals" => matches!(norm.as_str(), "coal" | "charcoal"),
+                "wooden_slabs" => norm.ends_with("_slab"),
+                "wool" => norm.ends_with("_wool"),
+                other => {
+                    if let Some(wood) = other.strip_suffix("_logs") {
+                        let base_log = format!("{wood}_log");
+                        let stripped_log = format!("stripped_{wood}_log");
+                        let base_wood = format!("{wood}_wood");
+                        let stripped_wood = format!("stripped_{wood}_wood");
+                        norm == base_log || norm == stripped_log || norm == base_wood || norm == stripped_wood
+                    } else if let Some(fungus) = other.strip_suffix("_stems") {
+                        let base_stem = format!("{fungus}_stem");
+                        let stripped_stem = format!("stripped_{fungus}_stem");
+                        let base_hyphae = format!("{fungus}_hyphae");
+                        let stripped_hyphae = format!("stripped_{fungus}_hyphae");
+                        norm == base_stem || norm == stripped_stem || norm == base_hyphae || norm == stripped_hyphae
+                    } else {
+                        other == norm
+                    }
+                }
             }
-            "minecraft:stone_tool_materials" | "minecraft:stone_crafting_materials" => {
-                matches!(norm.as_str(), "cobblestone" | "cobbled_deepslate" | "blackstone")
-            }
-            "minecraft:wooden_slabs" => norm.ends_with("_slab"),
-            "minecraft:wool" => norm.ends_with("_wool"),
-            tag => normalize_item_name(tag) == norm,
-        },
+        }
         StoredIngredientKind::Molang { .. } => false,
     }
 }
@@ -2193,15 +3028,253 @@ impl Inventory {
         self.inventory_revision
     }
 
+    pub(crate) fn begin_swap_slots(&mut self, from: usize, to: usize) -> Result<(i32, Protocol)> {
+        use bedrock::protocol::v662::enums::TextProcessingEventOrigin;
+        use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
+        use bedrock::protocol::v729::types::FullContainerName;
+        use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
+        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+
+        ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
+        ensure!(from < INVENTORY_SIZE && to < INVENTORY_SIZE && from != to, "invalid swap slot indices");
+        let src_stack = self.slots[from].as_ref().context("source slot is empty")?;
+        let dst_stack = self.slots[to].as_ref().context("destination slot is empty")?;
+        let src_net = src_stack.net_id.filter(|&id| id > 0).context("source slot missing net_id")?;
+        let dst_net = dst_stack.net_id.filter(|&id| id > 0).context("destination slot missing net_id")?;
+
+        let src = ItemStackRequestSlotInfo {
+            container_name: FullContainerName {
+                container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                dynamic_id: None,
+            },
+            slot: from as i8,
+            raw_id: src_net,
+        };
+        let dst = ItemStackRequestSlotInfo {
+            container_name: FullContainerName {
+                container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                dynamic_id: None,
+            },
+            slot: to as i8,
+            raw_id: dst_net,
+        };
+        let id = self.requests.reserve().ok().context("inventory request busy")?;
+        self.pending_move = Some((id, Instant::now()));
+        self.pending_stack_op = Some(PendingStackOp::SwapSlots {
+            from,
+            to,
+            revision: self.inventory_revision,
+        });
+        let packet = Protocol::ItemStackRequestPacket(Box::new(ItemStackRequestPacket {
+            requests: vec![RequestsEntry {
+                client_request_id: id,
+                actions: vec![ItemStackRequestActionType::Swap {
+                    source: src,
+                    destination: dst,
+                }],
+                strings_to_filter: Vec::new(),
+                strings_to_filter_origin: TextProcessingEventOrigin::Unknown,
+            }],
+        }));
+        Ok((id, packet))
+    }
+
+    pub(crate) fn creative_items_list(
+        &self,
+        category: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Value {
+        let cat_lc = category.map(str::to_ascii_lowercase);
+        let query_lc = query.map(str::to_ascii_lowercase);
+        let items: Vec<Value> = self
+            .creative_items
+            .iter()
+            .filter(|entry| {
+                if let Some(cat) = cat_lc.as_deref()
+                    && !cat.is_empty()
+                    && cat != "all"
+                    && !entry.category.contains(cat)
+                {
+                    return false;
+                }
+                if let Some(q) = query_lc.as_deref()
+                    && !q.is_empty()
+                {
+                    let item_name = self.names.get(&entry.id).map(String::as_str).unwrap_or("");
+                    let block_name = crate::registry::state(entry.block_runtime_id)
+                        .map(|b| b.name.as_str())
+                        .unwrap_or("");
+                    if !item_name.to_ascii_lowercase().contains(q)
+                        && !block_name.to_ascii_lowercase().contains(q)
+                        && !entry.group_name.to_ascii_lowercase().contains(q)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit)
+            .map(|entry| {
+                json!({
+                    "creative_net_id": entry.creative_net_id,
+                    "group_id": entry.group_id,
+                    "category": entry.category,
+                    "group_name": entry.group_name,
+                    "runtime_id": entry.id,
+                    "name": self.names.get(&entry.id).map(String::as_str),
+                    "block_name": crate::registry::state(entry.block_runtime_id).map(|b| b.name.as_str()),
+                    "count": entry.stack_size,
+                })
+            })
+            .collect();
+        json!({
+            "total": self.creative_items.len(),
+            "count": items.len(),
+            "items": items,
+        })
+    }
+
+    pub(crate) fn begin_take_creative(
+        &mut self,
+        creative_net_id: u32,
+        destination_slot: u8,
+        count: Option<u8>,
+    ) -> Result<(i32, Protocol)> {
+        use bedrock::protocol::v662::enums::TextProcessingEventOrigin;
+        use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
+        use bedrock::protocol::v729::types::FullContainerName;
+        use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
+        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+
+        ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
+        let dst_idx = usize::from(destination_slot);
+        ensure!(dst_idx < INVENTORY_SIZE, "destination_slot must be in 0..35");
+        let entry = self
+            .creative_items
+            .iter()
+            .find(|c| c.creative_net_id == creative_net_id)
+            .cloned()
+            .context("creative_net_id not found in server CreativeContent")?;
+        let req_count = count.unwrap_or(64).clamp(1, 64);
+        let amount = i8::try_from(req_count).unwrap_or(64);
+        let id = self.requests.reserve().ok().context("inventory request busy")?;
+        let prev_dst = self.slots[dst_idx].clone();
+        let dst_raw_id = prev_dst.as_ref().and_then(|s| s.net_id).unwrap_or(0);
+        let mut actions = Vec::new();
+        if dst_raw_id > 0 {
+            let prev_amt = i8::try_from(prev_dst.as_ref().map_or(1, |s| s.stack_size)).unwrap_or(64);
+            actions.push(ItemStackRequestActionType::Destroy {
+                amount: prev_amt,
+                source: ItemStackRequestSlotInfo {
+                    container_name: FullContainerName {
+                        container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                        dynamic_id: None,
+                    },
+                    slot: destination_slot as i8,
+                    raw_id: dst_raw_id,
+                },
+            });
+        }
+        actions.push(ItemStackRequestActionType::CraftCreative {
+            creative_item_network_id: creative_net_id,
+            number_of_requested_crafts: 1,
+        });
+        actions.push(ItemStackRequestActionType::Place {
+            amount,
+            source: ItemStackRequestSlotInfo {
+                container_name: FullContainerName {
+                    container: ContainerEnumName::CreatedOutputContainer,
+                    dynamic_id: None,
+                },
+                slot: 50,
+                raw_id: id,
+            },
+            destination: ItemStackRequestSlotInfo {
+                container_name: FullContainerName {
+                    container: ContainerEnumName::CombinedHotbarAndInventoryContainer,
+                    dynamic_id: None,
+                },
+                slot: destination_slot as i8,
+                raw_id: 0,
+            },
+        });
+        let output_stack = Stack {
+            id: entry.id,
+            stack_size: u16::from(req_count),
+            aux_value: entry.aux_value,
+            net_id: None,
+            block_runtime_id: entry.block_runtime_id,
+            user_data_buffer: entry.user_data_buffer,
+        };
+        self.pending_move = Some((id, Instant::now()));
+        self.pending_stack_op = Some(PendingStackOp::Craft {
+            revision: self.inventory_revision,
+            destination: dst_idx,
+            expected_output: Some((output_stack, prev_dst, Vec::new())),
+        });
+        let packet = Protocol::ItemStackRequestPacket(Box::new(ItemStackRequestPacket {
+            requests: vec![RequestsEntry {
+                client_request_id: id,
+                actions,
+                strings_to_filter: Vec::new(),
+                strings_to_filter_origin: TextProcessingEventOrigin::Unknown,
+            }],
+        }));
+        Ok((id, packet))
+    }
+
+    fn snapshot_item<'a>(&'a self, stack: &Stack) -> ItemSnapshot<'a> {
+        let nbt = crate::subchunk::decode_item_nbt(&stack.user_data_buffer)
+            .ok()
+            .flatten();
+        let max_damage = self.max_durability.get(&stack.id).copied();
+        let damage = nbt
+            .as_ref()
+            .and_then(|v| v.get("Damage"))
+            .and_then(Value::as_i64)
+            .and_then(|d| i32::try_from(d).ok())
+            .or_else(|| max_damage.map(|_| 0));
+        let enchanted = nbt
+            .as_ref()
+            .and_then(|v| v.get("ench"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let custom_name = nbt
+            .as_ref()
+            .and_then(|v| v.get("display"))
+            .and_then(|d| d.get("Name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        ItemSnapshot {
+            runtime_id: stack.id,
+            name: self.names.get(&stack.id).map(String::as_str),
+            block_name: crate::registry::state(stack.block_runtime_id).map(|block| block.name.as_str()),
+            count: stack.stack_size,
+            damage,
+            max_damage,
+            custom_name,
+            enchanted,
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> Option<InventorySnapshot<'_>> {
         (self.ready && self.requests.is_ready()).then(|| InventorySnapshot {
             selected: self.selected,
-            slots: self.slots.iter().map(|item| item.as_ref().map(|stack| ItemSnapshot {
-                runtime_id: stack.id,
-                name: self.names.get(&stack.id).map(String::as_str),
-                block_name: crate::registry::state(stack.block_runtime_id).map(|block| block.name.as_str()),
-                count: stack.stack_size,
-            })).collect(),
+            slots: self
+                .slots
+                .iter()
+                .map(|item| item.as_ref().map(|stack| self.snapshot_item(stack)))
+                .collect(),
+            armor: if self.armor_seen {
+                self.armor
+                    .iter()
+                    .map(|item| item.as_ref().map(|stack| self.snapshot_item(stack)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            offhand: self.offhand.as_ref().map(|stack| self.snapshot_item(stack)),
         })
     }
 }
@@ -2515,28 +3588,116 @@ mod tests {
     }
 
     #[test]
-    fn manual_resync_before_move_blocks_move_even_after_content() {
+    fn manual_resync_blocks_until_content_and_reconciles_failed_transfer() {
+        use bedrock::protocol::v662::packets::ItemStackResponsePacket;
+        use bedrock::protocol::v2168::enums::ItemStackNetResult;
+        use bedrock::protocol::v2193::types::ItemStackResponseInfo;
+
         let mut inventory = Inventory::default();
         let stack = Stack { id: 7, stack_size: 3, net_id: Some(11), ..empty_stack() };
         inventory.replace(&[stack.clone()]);
         assert!(inventory.prepare_move_to_empty(0, 1).is_some());
         inventory.note_resync_request();
         assert!(inventory.begin_move_to_empty(0, 1).is_none());
-        inventory.replace(&[stack]);
-        // InventoryContent carries no request ID, so it cannot prove that no
-        // earlier resync response is still in flight.
+        inventory.replace(&[stack.clone()]);
+        assert!(inventory.content_is_verified());
+        assert!(inventory.prepare_move_to_empty(0, 1).is_some());
+
+        // Failed transfer stays locked on unsolicited content, then recovers after InventoryMismatch + replace.
+        let (id, _) = inventory.begin_move_to_empty(0, 1).unwrap();
+        inventory.observe(&Protocol::ItemStackResponsePacket(Box::new(ItemStackResponsePacket {
+            responses: vec![ItemStackResponseInfo {
+                result: ItemStackNetResult::Error,
+                client_request_id: id,
+                containers: None,
+            }],
+        })), None);
         assert!(inventory.begin_move_to_empty(0, 1).is_none());
+        inventory.replace(&[stack.clone()]);
+        assert!(inventory.begin_move_to_empty(0, 1).is_none());
+        assert!(inventory.take_resync_attempt(Instant::now()));
+        inventory.note_resync_request();
+        inventory.replace(&[stack]);
+        assert!(inventory.content_is_verified());
+        assert!(inventory.begin_move_to_empty(0, 1).is_some());
     }
 
     #[test]
-    fn world_reset_does_not_forget_unconfirmed_resync() {
+    fn world_reset_retains_resync_until_new_world_content() {
         let mut inventory = Inventory::default();
         let stack = Stack { id: 7, stack_size: 3, net_id: Some(11), ..empty_stack() };
         inventory.replace(&[stack.clone()]);
         inventory.note_resync_request();
         inventory.reset_world();
-        inventory.replace(&[stack]);
+        inventory.set_slot(0, &stack);
         assert!(inventory.begin_move_to_empty(0, 1).is_none());
+        inventory.replace(&[stack]);
+        assert!(inventory.content_is_verified());
+        assert!(inventory.begin_move_to_empty(0, 1).is_some());
+    }
+
+    #[test]
+    fn drop_handles_pre_response_mob_equipment_and_recovers_from_mismatch() {
+        use bedrock::protocol::v662::packets::ItemStackResponsePacket;
+        use bedrock::protocol::v712::types::ItemStackResponseContainerInfo;
+        use bedrock::protocol::v2168::{enums::ItemStackNetResult, types::RedactableString};
+        use bedrock::protocol::v2193::types::{ItemStackResponseInfo, ItemStackResponseSlotInfo};
+
+        let mut inv = Inventory::default();
+        let initial = Stack { id: 12, stack_size: 5, net_id: Some(50), ..empty_stack() };
+        inv.replace(&[initial.clone()]);
+        let prep = inv.begin_drop_item(Some(0), Some(2), false).unwrap();
+        let req_id = prep.request_id.unwrap();
+
+        // Broadcast MobEquipmentPacket without net_id while request is in flight must not break sync.
+        inv.observe(&Protocol::MobEquipmentPacket(Box::new(MobEquipmentPacket {
+            target_runtime_id: ActorRuntimeID(7),
+            item: Stack { stack_size: 3, net_id: None, ..initial.clone() },
+            slot: 0,
+            selected_slot: 0,
+            container_id: ContainerID::INVENTORY,
+        })), Some(7));
+
+        inv.observe(&Protocol::ItemStackResponsePacket(Box::new(ItemStackResponsePacket {
+            responses: vec![ItemStackResponseInfo {
+                result: ItemStackNetResult::Success,
+                client_request_id: req_id,
+                containers: Some(vec![ItemStackResponseContainerInfo {
+                    container_name: FullContainerName {
+                        container: ContainerEnumName::HotbarContainer,
+                        dynamic_id: None,
+                    },
+                    slots: vec![ItemStackResponseSlotInfo {
+                        requested_slot: 0,
+                        slot: 0,
+                        amount: 3,
+                        item_stack_net_id: Some(51),
+                        custom_name: RedactableString { unredacted: String::new(), redacted: None },
+                        durability_correction: 0,
+                    }],
+                }]),
+            }],
+        })), Some(7));
+        assert!(inv.content_is_verified());
+        assert_eq!(inv.equipment(0).unwrap().net_id, Some(51));
+        assert_eq!(inv.equipment(0).unwrap().stack_size, 3);
+
+        // Even if a subsequent drop is rejected and the slot changes before resync content arrives,
+        // InventoryMismatch + InventoryContentPacket reconciles cleanly.
+        let prep2 = inv.begin_drop_item(Some(0), Some(1), false).unwrap();
+        inv.observe(&Protocol::ItemStackResponsePacket(Box::new(ItemStackResponsePacket {
+            responses: vec![ItemStackResponseInfo {
+                result: ItemStackNetResult::Error,
+                client_request_id: prep2.request_id.unwrap(),
+                containers: None,
+            }],
+        })), Some(7));
+        assert!(!inv.is_ready());
+        assert!(inv.take_resync_attempt(Instant::now()));
+        inv.note_resync_request();
+        inv.replace(&[Stack { id: 12, stack_size: 4, net_id: Some(52), ..empty_stack() }]);
+        assert!(inv.content_is_verified());
+        assert!(inv.begin_drop_item(Some(0), Some(1), false).is_ok());
     }
 
     #[test]
@@ -2862,10 +4023,12 @@ mod tests {
             clear_recipes: false,
         })), Some(1));
 
-        let (_, _, craft_meta) = inv.begin_craft(Some("stick"), None, 1, None).unwrap();
-        assert_eq!(craft_meta["recipe_network_id"], 77);
-        assert_eq!(craft_meta["output_item"], "minecraft:stick");
-        assert_eq!(craft_meta["output_count"], 4);
+        let plan = inv.prepare_craft_plan(Some("stick"), None, 1, None).unwrap();
+        assert!(plan.needs_player_inventory_open);
+        assert_eq!(plan.recipe.network_id, 77);
+        assert_eq!(plan.output_template.id, 12);
+        assert_eq!(plan.output_template.stack_size, 4);
+        assert_eq!(plan.stages, vec![(1, 28, 1), (1, 29, 1)]);
 
         // Drop item fallback without net_id produces legacy InventoryTransactionPacket.
         inv.pending_move = None;
@@ -2875,6 +4038,176 @@ mod tests {
         let drop = inv.begin_drop_item(Some(3), Some(2), false).unwrap();
         assert!(drop.request_id.is_none());
         assert_eq!(drop.count, 2);
+    }
+
+    #[test]
+    fn crafts_planks_from_log_with_staged_grid_and_craft_recipe() {
+        use bedrock::protocol::codec::ProtoCodec;
+        use bedrock::protocol::v662::packets::ItemStackResponsePacket;
+        use bedrock::protocol::v712::types::ItemStackResponseContainerInfo;
+        use bedrock::protocol::v2168::{
+            enums::ItemStackNetResult,
+            packets::CraftingDataPacket,
+            types::{
+                CraftingItemDescriptor, CraftingRecipeIngredient, NetworkItemInstanceDescriptor,
+                RedactableString, ShapedRecipe, ShapelessRecipe,
+            },
+        };
+        use bedrock::protocol::v2193::types::{ItemStackResponseInfo, ItemStackResponseSlotInfo};
+        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+
+        let slot_info = |slot: i8, amount: i8, net: Option<i32>| ItemStackResponseSlotInfo {
+            requested_slot: slot, slot, amount, item_stack_net_id: net,
+            custom_name: RedactableString { unredacted: String::new(), redacted: None },
+            durability_correction: 0,
+        };
+        let container = |name, slots| ItemStackResponseContainerInfo {
+            container_name: FullContainerName { container: name, dynamic_id: None },
+            slots,
+        };
+        let respond = |inv: &mut Inventory, id: i32, containers| {
+            inv.observe(&Protocol::ItemStackResponsePacket(Box::new(ItemStackResponsePacket {
+                responses: vec![ItemStackResponseInfo {
+                    result: ItemStackNetResult::Success,
+                    client_request_id: id,
+                    containers: Some(containers),
+                }],
+            })), Some(1));
+        };
+        let output = |id, stack_size| NetworkItemInstanceDescriptor {
+            id, stack_size, aux_value: 0, block_runtime_id: 0, user_data_buffer: Vec::new(),
+        };
+
+        let mut inv = Inventory::default();
+        inv.names.insert(30, "minecraft:oak_log".into());
+        inv.names.insert(31, "minecraft:oak_planks".into());
+        inv.names.insert(32, "minecraft:stick".into());
+        inv.replace(&[Stack { id: 30, stack_size: 3, net_id: Some(500), ..empty_stack() }]);
+        inv.observe(&Protocol::CraftingDataPacket(Box::new(CraftingDataPacket {
+            shaped_recipes: vec![ShapedRecipe {
+                recipe_unique_id: "minecraft:stick".into(),
+                width: 1,
+                height: 2,
+                ingredients: vec![
+                    CraftingRecipeIngredient {
+                        descriptor: CraftingItemDescriptor::ItemTag { item_tag: "minecraft:planks".into() },
+                        stack_size: 1,
+                    };
+                    2
+                ],
+                production_list: vec![output(32, 4)],
+                recipe_id: uuid::Uuid::nil(),
+                recipe_tag: "crafting_table".into(),
+                priority: 0,
+                assume_symmetry: true,
+                unlocking_requirement: None,
+                network_id: 88,
+            }],
+            shapeless_recipes: vec![ShapelessRecipe {
+                recipe_unique_id: "minecraft:oak_planks".into(),
+                ingredient_list: vec![CraftingRecipeIngredient {
+                    descriptor: CraftingItemDescriptor::Name { item_id: "minecraft:oak_log".into(), aux_value: -1 },
+                    stack_size: 1,
+                }],
+                production_list: vec![output(31, 4)],
+                recipe_id: uuid::Uuid::nil(),
+                recipe_tag: "crafting_table".into(),
+                priority: 0,
+                unlocking_requirement: None,
+                network_id: 42,
+            }],
+            multi_recipes: Vec::new(),
+            user_data_shapeless_recipes: Vec::new(),
+            shapeless_chemistry_recipes: Vec::new(),
+            shaped_chemistry_recipes: Vec::new(),
+            smithing_transform_recipes: Vec::new(),
+            smithing_trim_recipes: Vec::new(),
+            potion_mixes: Vec::new(),
+            container_mixes: Vec::new(),
+            material_reducers: Vec::new(),
+            clear_recipes: false,
+        })), Some(1));
+
+        let plan = inv.prepare_craft_plan(Some("oak_planks"), None, 1, None).unwrap();
+        assert!(plan.needs_player_inventory_open);
+        assert_eq!(plan.recipe.network_id, 42);
+        assert_eq!(plan.stages, vec![(0, 28, 1)]);
+        assert_eq!(plan.grid_consumptions, vec![(28, 1)]);
+        assert_eq!(plan.output_template.stack_size, 4);
+
+        // No container window yet: staging requires the (synthetic) player inventory UI.
+        assert!(inv.begin_craft_stage(0, 28, 1).is_err());
+        inv.ensure_synthetic_player_inventory();
+        assert!(!inv.has_open_real_container());
+        assert!(inv.container_close_packet().is_none());
+
+        let (stage_id, stage_packet) = inv.begin_craft_stage(0, 28, 1).unwrap();
+        let Protocol::ItemStackRequestPacket(request) = &stage_packet else { panic!("expected stack request") };
+        match request.requests[0].actions.as_slice() {
+            [ItemStackRequestActionType::Place { amount: 1, source, destination }] => {
+                assert!(matches!(source.container_name.container, ContainerEnumName::CombinedHotbarAndInventoryContainer));
+                assert_eq!((source.slot, source.raw_id), (0, 500));
+                assert!(matches!(destination.container_name.container, ContainerEnumName::CraftingInputContainer));
+                assert_eq!((destination.slot, destination.raw_id), (28, 0));
+            }
+            other => panic!("unexpected stage actions: {}", other.len()),
+        }
+        respond(&mut inv, stage_id, vec![
+            container(ContainerEnumName::HotbarContainer, vec![slot_info(0, 2, Some(500))]),
+            container(ContainerEnumName::CraftingInputContainer, vec![slot_info(28, 1, Some(601))]),
+        ]);
+        assert_eq!(inv.last_response(), Some((stage_id, true)));
+        assert!(inv.content_is_verified());
+        assert_eq!(inv.slots[0].as_ref().unwrap().stack_size, 2);
+
+        let (craft_id, craft_packet, meta) = inv.begin_craft_execute(&plan).unwrap();
+        assert_eq!(meta["output_item"], "minecraft:oak_planks");
+        assert_eq!(meta["output_count"], 4);
+        assert_eq!(meta["destination_slot"], 1);
+        let Protocol::ItemStackRequestPacket(request) = &craft_packet else { panic!("expected stack request") };
+        let actions = &request.requests[0].actions;
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(actions[0], ItemStackRequestActionType::CraftRecipe {
+            recipe_network_id: 42, number_of_requested_crafts: 1,
+        }));
+        match &actions[1] {
+            ItemStackRequestActionType::Consume { amount: 1, source } => {
+                assert!(matches!(source.container_name.container, ContainerEnumName::CraftingInputContainer));
+                assert_eq!((source.slot, source.raw_id), (28, 601));
+            }
+            _ => panic!("expected consume"),
+        }
+        match &actions[2] {
+            ItemStackRequestActionType::Place { amount: 4, source, destination } => {
+                assert!(matches!(source.container_name.container, ContainerEnumName::CreatedOutputContainer));
+                assert_eq!((source.slot, source.raw_id), (50, craft_id));
+                assert_eq!((destination.slot, destination.raw_id), (1, 0));
+            }
+            _ => panic!("expected place from created output"),
+        }
+        // CraftRecipe encodes only the recipe network id and craft count.
+        let mut bytes = Vec::new();
+        actions[0].serialize(&mut bytes).unwrap();
+        assert_eq!(&bytes[bytes.len() - 2..], &[42, 1]);
+        let mut packet_bytes = Vec::new();
+        request.serialize(&mut packet_bytes).unwrap();
+
+        respond(&mut inv, craft_id, vec![
+            container(ContainerEnumName::CraftingInputContainer, vec![slot_info(28, 0, None)]),
+            container(ContainerEnumName::HotbarContainer, vec![slot_info(1, 4, Some(700))]),
+        ]);
+        assert_eq!(inv.last_response(), Some((craft_id, true)));
+        assert!(inv.content_is_verified());
+        let planks = inv.slots[1].as_ref().unwrap();
+        assert_eq!((planks.id, planks.stack_size, planks.net_id), (31, 4, Some(700)));
+        inv.clear_synthetic_container();
+        assert!(inv.open_container.is_none());
+
+        // Shaped 1x2 recipe maps into a vertical column of the 2x2 grid.
+        inv.slots[1] = Some(Stack { id: 31, stack_size: 4, net_id: Some(700), ..empty_stack() });
+        let stick = inv.prepare_craft_plan(Some("stick"), None, 1, None).unwrap();
+        assert_eq!(stick.stages, vec![(1, 28, 1), (1, 30, 1)]);
+        assert_eq!(stick.grid_consumptions, vec![(28, 1), (30, 1)]);
     }
 
     #[test]

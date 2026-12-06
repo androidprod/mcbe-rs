@@ -66,6 +66,82 @@ pub enum SessionEvent {
         /// Storage layer from the packet; layer zero is the primary layer.
         layer: u32,
     },
+    /// Weather state changed via LevelEventPacket.
+    WeatherChanged {
+        raining: bool,
+        thundering: bool,
+        rain_level: f32,
+        lightning_level: f32,
+    },
+    /// Server sent SetTitlePacket (title, subtitle, actionbar, clear, reset, times).
+    TitleReceived {
+        kind: String,
+        text: String,
+        fade_in_ticks: i32,
+        stay_ticks: i32,
+        fade_out_ticks: i32,
+    },
+    /// Server sent ToastRequestPacket notification.
+    ToastReceived {
+        title: String,
+        content: String,
+    },
+    /// Server sent PlaySoundPacket or LevelSoundEventPacket.
+    SoundPlayed {
+        name: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+    },
+    /// Server sent SpawnParticleEffectPacket.
+    ParticleSpawned {
+        name: String,
+        position: [f32; 3],
+    },
+    /// Server reported an entity taking damage (ActorEvent::Hurt).
+    EntityHurt {
+        runtime_id: u64,
+    },
+    /// Server reported an entity animation (swing, critical_hit, wake_up, etc.).
+    EntityAnimated {
+        runtime_id: u64,
+        action: String,
+    },
+    /// Server updated a boss bar via BossEventPacket.
+    BossBarUpdated {
+        boss_unique_id: i64,
+        name: Option<String>,
+        health_percent: Option<f32>,
+        removed: bool,
+    },
+    /// Server requested a modal UI form (`SimpleForm`, `ModalForm`, `CustomForm`).
+    ModalFormRequested {
+        form_id: u32,
+        form_json: String,
+    },
+    /// Server closed all active modal forms.
+    ModalFormsClosed,
+    /// Server opened a container/workstation window.
+    ContainerOpened {
+        container_id: i8,
+        container_type: String,
+        position: Option<[i32; 3]>,
+    },
+    /// Server closed a container window.
+    ContainerClosed {
+        container_id: i8,
+    },
+    /// Server updated container progress data (furnace cook/fuel, brewing timer).
+    ContainerDataUpdated {
+        container_id: i8,
+        property_id: i32,
+        value: i32,
+    },
+    /// Server started an item category cooldown (ender pearl, wind charge, shield, etc.).
+    ItemCooldownStarted {
+        category: String,
+        duration_ticks: i32,
+    },
 }
 
 /// One received packet and its frontend-facing effects.
@@ -156,6 +232,161 @@ impl EventCursor {
                     z: p.z,
                     runtime_id: update.block_runtime_id,
                     layer: update.later,
+                });
+            }
+            Protocol::UpdateSubChunkBlocksPacket(bulk) => {
+                for entry in &bulk.standard_blocks_changed {
+                    events.push(SessionEvent::BlockUpdated {
+                        x: entry.pos.x,
+                        y: entry.pos.y,
+                        z: entry.pos.z,
+                        runtime_id: entry.runtime_id,
+                        layer: 0,
+                    });
+                }
+                for entry in &bulk.extra_blocks_changed {
+                    events.push(SessionEvent::BlockUpdated {
+                        x: entry.pos.x,
+                        y: entry.pos.y,
+                        z: entry.pos.z,
+                        runtime_id: entry.runtime_id,
+                        layer: 1,
+                    });
+                }
+            }
+            Protocol::LevelEventPacket(ev) => {
+                match ev.event_id {
+                    3001 => events.push(SessionEvent::WeatherChanged {
+                        raining: true,
+                        thundering: false,
+                        rain_level: (ev.data as f32 / 65535.0).clamp(0.0, 1.0),
+                        lightning_level: 0.0,
+                    }),
+                    3002 => events.push(SessionEvent::WeatherChanged {
+                        raining: true,
+                        thundering: true,
+                        rain_level: 1.0,
+                        lightning_level: (ev.data as f32 / 65535.0).clamp(0.0, 1.0),
+                    }),
+                    3003 => events.push(SessionEvent::WeatherChanged {
+                        raining: false,
+                        thundering: false,
+                        rain_level: 0.0,
+                        lightning_level: 0.0,
+                    }),
+                    3004 => events.push(SessionEvent::WeatherChanged {
+                        raining: false,
+                        thundering: false,
+                        rain_level: 0.0,
+                        lightning_level: 0.0,
+                    }),
+                    2001 => events.push(SessionEvent::ParticleSpawned {
+                        name: "destroy_block".to_owned(),
+                        position: [ev.position.0, ev.position.1, ev.position.2],
+                    }),
+                    _ => {}
+                }
+            }
+            Protocol::SetTitlePacket(title) => {
+                use bedrock::protocol::v712::packets::TitleType;
+                let kind = match title.title_type {
+                    TitleType::Clear => "clear",
+                    TitleType::Reset => "reset",
+                    TitleType::Title | TitleType::TitleTextObject => "title",
+                    TitleType::Subtitle | TitleType::SubtitleTextObject => "subtitle",
+                    TitleType::Actionbar | TitleType::ActionbarTextObject => "actionbar",
+                    TitleType::Times => "times",
+                };
+                let text = if !title.filtered_title_text.is_empty() {
+                    title.filtered_title_text.clone()
+                } else {
+                    title.title_text.clone()
+                };
+                events.push(SessionEvent::TitleReceived {
+                    kind: kind.to_owned(),
+                    text,
+                    fade_in_ticks: title.fade_in_time,
+                    stay_ticks: title.stay_time,
+                    fade_out_ticks: title.fade_out_time,
+                });
+            }
+            Protocol::ToastRequestPacket(toast) => {
+                events.push(SessionEvent::ToastReceived {
+                    title: toast.title.clone(),
+                    content: toast.content.clone(),
+                });
+            }
+            Protocol::LevelSoundEventPacket(snd) => {
+                events.push(SessionEvent::SoundPlayed {
+                    name: snd.event_name.clone(),
+                    position: [snd.position.0, snd.position.1, snd.position.2],
+                    volume: 1.0,
+                    pitch: 1.0,
+                });
+            }
+            Protocol::PlaySoundPacket(snd) => {
+                let (bx, by, bz) = snd.position.as_block_coords();
+                events.push(SessionEvent::SoundPlayed {
+                    name: snd.name.clone(),
+                    position: [bx as f32, by as f32, bz as f32],
+                    volume: snd.volume,
+                    pitch: snd.pitch,
+                });
+            }
+            Protocol::SpawnParticleEffectPacket(pt) => {
+                events.push(SessionEvent::ParticleSpawned {
+                    name: pt.effect_name.clone(),
+                    position: [pt.position.0, pt.position.1, pt.position.2],
+                });
+            }
+            Protocol::AnimatePacket(anim) => {
+                use bedrock::protocol::v898::packets::AnimatePacketAction;
+                let action = match anim.action {
+                    AnimatePacketAction::Swing => Some("swing"),
+                    AnimatePacketAction::WakeUp => Some("wake_up"),
+                    AnimatePacketAction::CriticalHit => Some("critical_hit"),
+                    AnimatePacketAction::MagicCriticalHit => Some("magic_critical_hit"),
+                    AnimatePacketAction::NoAction => None,
+                };
+                if let Some(action) = action {
+                    events.push(SessionEvent::EntityAnimated {
+                        runtime_id: anim.target_runtime_id.0,
+                        action: action.to_owned(),
+                    });
+                }
+            }
+            Protocol::ModalFormRequestPacket(form) => {
+                events.push(SessionEvent::ModalFormRequested {
+                    form_id: form.form_id,
+                    form_json: form.form_ui_json.clone(),
+                });
+            }
+            Protocol::ClientBoundCloseFormPacket(_) => {
+                events.push(SessionEvent::ModalFormsClosed);
+            }
+            Protocol::ContainerOpenPacket(open) => {
+                events.push(SessionEvent::ContainerOpened {
+                    container_id: open.container_id.0,
+                    container_type: format!("{:?}", open.container_type),
+                    position: Some([open.position.x, open.position.y, open.position.z]),
+                });
+            }
+            Protocol::ContainerClosePacket(close) => {
+                events.push(SessionEvent::ContainerClosed {
+                    container_id: close.container_id.0,
+                });
+            }
+            Protocol::ContainerSetDataPacket(data) => {
+                events.push(SessionEvent::ContainerDataUpdated {
+                    container_id: data.container_id.0,
+                    property_id: data.id,
+                    value: data.value,
+                });
+            }
+            Protocol::PlayerStartItemCooldownPacket(cd) => {
+                events.push(SessionEvent::ItemCooldownStarted {
+                    category: cd.item_category.clone(),
+                    duration_ticks: cd.duration_ticks,
                 });
             }
             _ => {}

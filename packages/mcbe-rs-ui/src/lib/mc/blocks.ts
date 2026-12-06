@@ -1,6 +1,7 @@
 export type BlockId = number;
 
-export type SoundType = "grass" | "stone" | "wood" | "sand" | "glass";
+export type { CatalogSound as SoundType } from "./blockCatalog";
+import type { CatalogSound as SoundType } from "./blockCatalog";
 
 export type BlockRenderKind =
   | "cube"
@@ -1024,8 +1025,9 @@ const NAME_TO_BLOCK: Record<string, BlockId> = {
 /** Resolve a Bedrock block name to the closest sandbox block id. */
 export function blockByName(name: string | undefined): BlockId {
   if (!name) return AIR;
-  if (Object.hasOwn(NAME_TO_BLOCK, name)) return NAME_TO_BLOCK[name]!;
   const short = name.replace(/^minecraft:/, "");
+  const qualified = `minecraft:${short}`;
+  if (Object.hasOwn(NAME_TO_BLOCK, qualified)) return NAME_TO_BLOCK[qualified]!;
   if (short.endsWith("_slab")) return short.includes("stone") || short.includes("brick") ? 70 : 69;
   if (short.endsWith("_planks") || short.endsWith("_stairs") || short.endsWith("_fence") || short.endsWith("_door") || short.endsWith("_trapdoor")) {
     if (short.includes("stone") || short.includes("cobble") || short.includes("brick")) return 50;

@@ -36,4 +36,66 @@ pub enum SessionEventDto {
     TimeUpdated { time: i32 },
     SubChunksReceived { loaded_sub_chunks: usize },
     BlockUpdated { x: i32, y: i32, z: i32, runtime_id: u32, layer: u32 },
+    WeatherChanged {
+        raining: bool,
+        thundering: bool,
+        rain_level: f32,
+        lightning_level: f32,
+    },
+    TitleReceived {
+        kind: String,
+        text: String,
+        fade_in_ticks: i32,
+        stay_ticks: i32,
+        fade_out_ticks: i32,
+    },
+    ToastReceived {
+        title: String,
+        content: String,
+    },
+    SoundPlayed {
+        name: String,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+    },
+    ParticleSpawned {
+        name: String,
+        position: [f32; 3],
+    },
+    EntityHurt {
+        runtime_id: String,
+    },
+    EntityAnimated {
+        runtime_id: String,
+        action: String,
+    },
+    BossBarUpdated {
+        boss_unique_id: String,
+        name: Option<String>,
+        health_percent: Option<f32>,
+        removed: bool,
+    },
+    ModalFormRequested {
+        form_id: u32,
+        form_json: String,
+    },
+    ModalFormsClosed,
+    ContainerOpened {
+        container_id: i8,
+        container_type: String,
+        position: Option<[i32; 3]>,
+    },
+    ContainerClosed {
+        container_id: i8,
+    },
+    ContainerDataUpdated {
+        container_id: i8,
+        property_id: i32,
+        value: i32,
+    },
+    ItemCooldownStarted {
+        category: String,
+        duration_ticks: i32,
+    },
 }

@@ -74,17 +74,15 @@ export class FirstPersonHand {
   /** Equip either a 3D block or a 2D Bedrock item sprite (or empty Steve arm). */
   setHeldItem(itemName?: string | null, blockName?: string | null) {
     const blockId = blockByName(blockName ?? itemName ?? undefined);
-    if (blockId !== AIR) {
-      this.currentItemKey = "";
-      this.setBlock(blockId);
-      return;
-    }
     const candidateBlock = blockName ?? itemName;
     if (candidateBlock && isCatalogBlockName(candidateBlock) && !/(?:_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle)$/.test(candidateBlock.replace(/^minecraft:/, ""))) {
-      const visual = resolveBlockVisual(candidateBlock);
-      const key = `block:${visual.key}`;
+      const key = `block:${candidateBlock}`;
       if (key === this.currentItemKey && this.blockMesh) return;
-      this.setVisualBlock(visual, key);
+      this.setVisualBlock(resolveBlockVisual(candidateBlock), key);
+      return;
+    }
+    if (blockId !== AIR) {
+      this.setBlock(blockId);
       return;
     }
     const key = itemName ?? "";
@@ -141,7 +139,7 @@ export class FirstPersonHand {
   }
 
   setBlock(id: BlockId) {
-    if (this.currentBlockId === id && !this.spriteMesh && (id === 0 || this.blockMesh)) return;
+    if (!this.currentItemKey && this.currentBlockId === id && !this.spriteMesh && (id === 0 || this.blockMesh)) return;
     this.currentBlockId = id;
     this.currentItemKey = "";
     this.equipProgress = 0;
@@ -232,14 +230,8 @@ export class FirstPersonHand {
     const height = firstBox ? Math.max(0.05, Math.min(0.24, (firstBox[4] - firstBox[1]) * 0.24)) : 0.24;
     const geo = new THREE.BoxGeometry(0.24, height, 0.24);
     const loader = new THREE.TextureLoader();
-    const texNames = [
-      visual.textures[1],
-      visual.textures[1],
-      visual.textures[0],
-      visual.textures[2],
-      visual.textures[1],
-      visual.textures[1],
-    ];
+    const [up, down, south, north, east, west] = visual.faceTextures;
+    const texNames = [east, west, up, down, south, north];
     const materials: THREE.MeshLambertMaterial[] = texNames.map((texName) => {
       const tint = visual.tint ?? [200, 200, 200];
       const material = new THREE.MeshLambertMaterial({

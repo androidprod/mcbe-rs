@@ -1,6 +1,8 @@
 // Web Audio API synthesizer for authentic Minecraft Bedrock sounds
 // Zero external audio files required, instant latency-free feedback.
 
+import type { SoundType } from "./blocks";
+
 class SoundManager {
   private ctx: AudioContext | null = null;
   private enabled = true;
@@ -85,7 +87,7 @@ class SoundManager {
   }
 
   /** Footstep sound depending on block type */
-  playStep(blockType: "grass" | "stone" | "wood" | "sand" | "glass" = "grass") {
+  playStep(blockType: SoundType = "grass") {
     if (!this.enabled) return;
     const ctx = this.initCtx();
     if (!ctx) return;
@@ -134,7 +136,7 @@ class SoundManager {
   }
 
   /** Block placement sound */
-  playPlace(blockType: "grass" | "stone" | "wood" | "sand" | "glass" = "grass") {
+  playPlace(blockType: SoundType = "grass") {
     if (!this.enabled) return;
     const ctx = this.initCtx();
     if (!ctx) return;
@@ -183,7 +185,7 @@ class SoundManager {
   }
 
   /** Block breaking sound (crunch + pop) */
-  playBreak(blockType: "grass" | "stone" | "wood" | "sand" | "glass" = "grass") {
+  playBreak(blockType: SoundType = "grass") {
     if (!this.enabled) return;
     const ctx = this.initCtx();
     if (!ctx) return;
@@ -306,7 +308,7 @@ class SoundManager {
   }
 
   /** Subtle mining scrape tick */
-  playMiningTick(blockType: "grass" | "stone" | "wood" | "sand" | "glass" = "stone") {
+  playMiningTick(blockType: SoundType = "stone") {
     if (!this.enabled) return;
     const ctx = this.initCtx();
     if (!ctx) return;

@@ -213,6 +213,9 @@ async fn connect_with_identity(
     let transport = NetherNetConnection::accepted(client.into_accepted()).await;
     let mut connection =
         Connection::<Protocol>::from_transport_conn(TransportLayerConnection::NetherNet(transport));
+    // Skip non-critical malformed packets (such as LegacyTelemetryEventPacket on player kills)
+    // instead of tearing down the entire session.
+    connection.bad_packets = bedrock::network::tokio::BadPacketPolicy::Skip;
 
     let deadline = tokio::time::Instant::now() + options.timeout;
     let pending = login(&mut connection, identity, deadline).await?;
