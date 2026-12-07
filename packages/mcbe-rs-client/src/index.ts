@@ -223,7 +223,7 @@ export interface McbeClient {
   sendCommand(cmd: Command): Promise<unknown>;
   sendDriveBinary?(x: number, z: number, pitch: number, yaw: number, sprint: boolean, sneak: boolean): boolean;
   getTerrain(): Promise<TerrainPayload | null>;
-  getTerrainBinary?(): Promise<TerrainPayload | null>;
+  getTerrainBinary?(radius?: number): Promise<TerrainPayload | null>;
   getBlockState(id: number): Promise<BlockStatePayload | null>;
   getSkin?(): Promise<CustomSkinInfo | null>;
   setSkin?(skin: SetSkinPayload): Promise<CustomSkinInfo>;
@@ -493,10 +493,14 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     async getTerrain() {
       return (await sendCommand({ op: "terrain" })) as TerrainPayload | null;
     },
-    async getTerrainBinary() {
+    async getTerrainBinary(radius?: number) {
       try {
         const apiToken = await getToken();
-        const res = await fetch(`${httpBase}/terrain.bin`, {
+        const query =
+          typeof radius === "number" && Number.isFinite(radius)
+            ? `?radius=${Math.max(16, Math.min(64, Math.round(radius)))}`
+            : "";
+        const res = await fetch(`${httpBase}/terrain.bin${query}`, {
           headers: { Authorization: `Bearer ${apiToken}` },
           signal: lifetime.signal,
         });

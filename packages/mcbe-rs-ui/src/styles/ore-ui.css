@@ -275,17 +275,61 @@ body,
   top: max(48px, calc(env(safe-area-inset-top) + 36px));
   left: 50%;
   transform: translateX(-50%);
-  width: min(364px, 55%);
-  max-height: 25%;
+  width: min(380px, 60%);
+  max-height: 28%;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   text-align: center;
 }
 
-.ore-boss-bars progress {
-  display: block;
+.ore-boss-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ore-boss-bar__title {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+  text-shadow: 0 2px 0 #141414, 0 0 6px rgba(0, 0, 0, 0.75);
+}
+
+.ore-boss-bar[data-raid="true"] .ore-boss-bar__title {
+  color: #fecaca;
+}
+
+.ore-boss-bar__track {
+  position: relative;
   width: 100%;
-  height: 10px;
-  accent-color: #b23bc8;
+  height: 11px;
+  background: rgba(16, 16, 20, 0.85);
+  border: 2px solid #141418;
+  box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.ore-boss-bar__fill {
+  height: 100%;
+  transition: width 120ms ease-out;
+}
+
+.ore-boss-bar__notches {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ore-boss-bar__notch {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(0, 0, 0, 0.6);
+  transform: translateX(-1px);
 }
 
 .ore-scoreboard {
@@ -401,12 +445,59 @@ body,
 
 .ore-hotbar-count {
   position: absolute;
-  right: 4px;
-  bottom: 2px;
-  font-size: 11px;
+  right: 2px;
+  bottom: 1px;
+  font-size: 13px;
+  font-weight: 800;
   line-height: 1;
   color: #fff;
-  text-shadow: 1px 1px #000, -1px 1px #000;
+  text-shadow: 1.5px 1.5px 0 #000, -1px 1px 0 #000, 1px -1px 0 #000;
+  pointer-events: none;
+  z-index: 4;
+}
+
+/* 3-Face Isometric Block Icon for Inventory, Hotbar, and Containers */
+.ore-iso-block {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  perspective: 120px;
+  pointer-events: none;
+}
+
+.ore-iso-block__cube {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  transform-style: preserve-3d;
+  transform: rotateX(-30deg) rotateY(-45deg);
+}
+
+.ore-iso-block__face {
+  position: absolute;
+  inset: 0;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  image-rendering: pixelated;
+  backface-visibility: hidden;
+}
+
+.ore-iso-block__face--top {
+  transform: rotateX(90deg) translateZ(8px);
+  filter: brightness(1.04);
+}
+
+.ore-iso-block__face--left {
+  transform: translateZ(8px);
+  filter: brightness(0.84);
+}
+
+.ore-iso-block__face--right {
+  transform: rotateY(90deg) translateZ(8px);
+  filter: brightness(0.66);
 }
 
 .ore-hotbar-item-name {

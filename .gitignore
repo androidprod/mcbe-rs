@@ -5,3 +5,4 @@ node_modules
 /apps/mcbe-rs-desktop/public/vanilla-packs/
 /apps/mcbe-rs-webui/dist/vanilla-packs/
 /bedrock_server/
+/.local/

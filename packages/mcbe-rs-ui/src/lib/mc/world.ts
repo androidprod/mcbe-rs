@@ -29,10 +29,20 @@ export type OnlineTerrain = {
   player?: [number, number, number];
 };
 
-export const WORLD_W = 64;
-export const WORLD_D = 64;
+export const WORLD_W = 144;
+export const WORLD_D = 144;
 export const WORLD_H = 48;
-const FULL_RENDER_BOUNDS = [0, 0, 0, WORLD_W, WORLD_H, WORLD_D] as const;
+const OFFLINE_SPAN = 64;
+const OFFLINE_MIN_X = Math.floor((WORLD_W - OFFLINE_SPAN) / 2);
+const OFFLINE_MIN_Z = Math.floor((WORLD_D - OFFLINE_SPAN) / 2);
+const OFFLINE_RENDER_BOUNDS = [
+  OFFLINE_MIN_X,
+  0,
+  OFFLINE_MIN_Z,
+  OFFLINE_MIN_X + OFFLINE_SPAN,
+  WORLD_H,
+  OFFLINE_MIN_Z + OFFLINE_SPAN,
+] as const;
 const EMPTY_COLLISION: readonly CollisionBox[] = [];
 const BOTTOM_SLAB: readonly CollisionBox[] = [[0, 0, 0, 1, 0.5, 1]];
 const TOP_SLAB: readonly CollisionBox[] = [[0, 0.5, 0, 1, 1, 1]];
@@ -67,7 +77,7 @@ export class VoxelWorld {
   private collisionOverrides = new Map<number, readonly CollisionBox[]>();
   private onlinePalette: Record<string, OnlinePaletteEntry> = {};
   private visualCache = new Map<string, ResolvedBlockVisual>();
-  renderBounds: readonly [number, number, number, number, number, number] = FULL_RENDER_BOUNDS;
+  renderBounds: readonly [number, number, number, number, number, number] = OFFLINE_RENDER_BOUNDS;
 
   /** Local coordinates where the current online snapshot is displayed. */
   readonly botOrigin: [number, number, number];
@@ -250,12 +260,12 @@ export class VoxelWorld {
     this.collisionOverrides.clear();
     this.onlinePalette = {};
     this.visualCache.clear();
-    this.renderBounds = FULL_RENDER_BOUNDS;
+    this.renderBounds = OFFLINE_RENDER_BOUNDS;
     this.cells.fill(0);
     this.runtimeIds.fill(NO_RUNTIME);
     this.waterlogged.fill(0);
-    for (let z = 0; z < WORLD_D; z++) {
-      for (let x = 0; x < WORLD_W; x++) {
+    for (let z = OFFLINE_MIN_Z; z < OFFLINE_MIN_Z + OFFLINE_SPAN; z++) {
+      for (let x = OFFLINE_MIN_X; x < OFFLINE_MIN_X + OFFLINE_SPAN; x++) {
         const h = heightAt(x, z);
         for (let y = 0; y <= h && y < WORLD_H; y++) {
           let id: BlockId = 3;
@@ -289,10 +299,15 @@ export class VoxelWorld {
    */
   applyOnlineTerrain(terrain: OnlineTerrain): boolean {
     const { layers, cells, palette } = terrain;
-    const [ox, oy, oz] = this.botOrigin;
     const depth = layers[0]?.length ?? 0;
     const width = layers[0]?.[0]?.length ?? 0;
     if (!width || !depth) return false;
+    const ox = Math.max(0, Math.floor((WORLD_W - width) / 2));
+    const oy = 8;
+    const oz = Math.max(0, Math.floor((WORLD_D - depth) / 2));
+    this.botOrigin[0] = ox;
+    this.botOrigin[1] = oy;
+    this.botOrigin[2] = oz;
     this.renderBounds = [ox, oy, oz, Math.min(WORLD_W, ox + width),
       Math.min(WORLD_H, oy + layers.length), Math.min(WORLD_D, oz + depth)];
 

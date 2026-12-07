@@ -66,6 +66,56 @@ impl BlockStorage {
     }
 }
 
+/// Normalize a chunk retention window width (in chunks) to an even value in `4..=12`.
+pub fn normalize_chunk_window(window: i32) -> i32 {
+    let clamped = window.clamp(4, 12);
+    if clamped % 2 == 0 {
+        clamped
+    } else {
+        (clamped + 1).min(12)
+    }
+}
+
+/// The `window` relative chunk offsets (along X or Z) around a coordinate.
+pub fn chunk_offsets_window(pos: f32, window: i32) -> Vec<i8> {
+    let w = normalize_chunk_window(window);
+    let half = w / 2;
+    let center = (pos / 16.0).floor() as i32;
+    let mid = (center * 16 + 8) as f32;
+    let range = if pos >= mid {
+        (-(half - 1))..=half
+    } else {
+        (-half)..=(half - 1)
+    };
+    range.map(|offset| offset as i8).collect()
+}
+
+/// The `window`-chunk range along an axis for a given coordinate.
+pub fn chunk_range_window(pos: f32, window: i32) -> std::ops::RangeInclusive<i32> {
+    let w = normalize_chunk_window(window);
+    let half = w / 2;
+    let center = (pos / 16.0).floor() as i32;
+    let mid = (center * 16 + 8) as f32;
+    if pos >= mid {
+        (center - (half - 1))..=(center + half)
+    } else {
+        (center - half)..=(center + (half - 1))
+    }
+}
+
+/// Returns whether chunk coordinate (chunk_x, chunk_z) is within the `window x window` area
+/// around the player at (player_x, player_z).
+pub fn is_chunk_in_window(
+    chunk_x: i32,
+    chunk_z: i32,
+    player_x: f32,
+    player_z: f32,
+    window: i32,
+) -> bool {
+    chunk_range_window(player_x, window).contains(&chunk_x)
+        && chunk_range_window(player_z, window).contains(&chunk_z)
+}
+
 /// The 4 relative chunk offsets (along X or Z) around a coordinate.
 ///
 /// If `pos` is in the upper half of its chunk (>= chunk_mid), offsets are `[-1, 0, 1, 2]`.
@@ -289,11 +339,11 @@ impl BlockWorld {
         self.block_entities.values()
     }
 
-    /// Retain only the 4x4 chunks (16 chunk columns) around the player's position,
+    /// Retain only the `window x window` chunks around the player's position,
     /// unloading any chunks outside this range.
-    pub fn retain_4x4(&mut self, player_x: f32, player_y: f32, player_z: f32) {
-        let x_range = chunk_range_4(player_x);
-        let z_range = chunk_range_4(player_z);
+    pub fn retain_window(&mut self, player_x: f32, player_y: f32, player_z: f32, window: i32) {
+        let x_range = chunk_range_window(player_x, window);
+        let z_range = chunk_range_window(player_z, window);
         let cy = (player_y / 16.0).floor() as i32;
         self.chunks.retain(|&(x, y, z), _| {
             x_range.contains(&x) && z_range.contains(&z) && y.abs_diff(cy) <= 3
@@ -304,6 +354,12 @@ impl BlockWorld {
                 && z_range.contains(&bz.div_euclid(16))
                 && by.div_euclid(16).abs_diff(cy) <= 3
         });
+    }
+
+    /// Retain only the 4x4 chunks (16 chunk columns) around the player's position,
+    /// unloading any chunks outside this range.
+    pub fn retain_4x4(&mut self, player_x: f32, player_y: f32, player_z: f32) {
+        self.retain_window(player_x, player_y, player_z, 4);
     }
 
     /// Whether retained runtime IDs identify hashed Bedrock block states.
@@ -1473,6 +1529,23 @@ mod tests {
         assert_eq!(world.chunks.len(), 16);
         for &(cx, _, cz) in world.chunks.keys() {
             assert!(is_chunk_in_4x4(cx, cz, 64.0, 64.0));
+        }
+    }
+
+    #[test]
+    fn retain_window_supports_larger_chunk_distances() {
+        assert_eq!(chunk_offsets_window(0.0, 8), vec![-4, -3, -2, -1, 0, 1, 2, 3]);
+        assert_eq!(chunk_offsets_window(8.0, 8), vec![-3, -2, -1, 0, 1, 2, 3, 4]);
+        let mut world = BlockWorld::default();
+        for cx in -6..=6 {
+            for cz in -6..=6 {
+                world.insert(0, cx, 4, cz, SubChunk::all_air()).unwrap();
+            }
+        }
+        world.retain_window(0.0, 70.0, 0.0, 8);
+        assert_eq!(world.chunks.len(), 64);
+        for &(cx, _, cz) in world.chunks.keys() {
+            assert!(is_chunk_in_window(cx, cz, 0.0, 0.0, 8));
         }
     }
 

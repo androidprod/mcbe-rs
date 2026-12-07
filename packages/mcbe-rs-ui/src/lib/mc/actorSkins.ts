@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { RemoteActorPayload } from "@mcbe-rs/api-types";
 import { buildActorModel, type ActorGeometry } from "./vanillaActors";
+import { applyBoxUV } from "./skin";
 
 type SkinPayload = Pick<
   RemoteActorPayload,
@@ -262,29 +263,40 @@ function buildSkin(
     capeTexture.magFilter = THREE.NearestFilter;
     capeTexture.minFilter = THREE.NearestFilter;
     capeTexture.colorSpace = THREE.SRGBColorSpace;
-    const capeGeo: ActorGeometry = {
-      width: cape.width,
-      height: cape.height,
-      bones: [
-        {
-          name: "cape",
-          pivot: [0, 24, 2],
-          cubes: [{ origin: [-5, 8, 2], size: [10, 16, 1], uv: [0, 0] }],
-        },
-      ],
-    };
-    const builtCape = buildActorModel(capeGeo, capeTexture);
-    capeMaterial = builtCape.material;
-    const capeBone = builtCape.model.getObjectByName("cape");
-    if (capeBone) {
-      // Place cape at upper back of body (local coords: 1/16 scale in buildActorModel)
-      const bodyBone = model.getObjectByName("body");
-      if (bodyBone) {
-        capeBone.position.set(0, 12, 2);
-        bodyBone.add(capeBone);
-      } else {
-        model.add(builtCape.model);
+    capeMaterial = new THREE.MeshLambertMaterial({
+      map: capeTexture,
+      alphaTest: 0.3,
+      side: THREE.DoubleSide,
+    });
+    // Pack coordinates: -Z is front, +Z is back. applyBoxUV puts the front cape
+    // pattern on +Z (outward back), so no Y flip is needed and negative X rotation
+    // smoothly billows the cape backward (+Z) away from the player's back.
+    const capeGeo = new THREE.BoxGeometry(10, 16, 1);
+    applyBoxUV(capeGeo, [10, 16, 1], [0, 0], cape.width, cape.height, false);
+    const capeMesh = new THREE.Mesh(capeGeo, capeMaterial);
+    capeMesh.position.set(0, -8, 0.5);
+    const capeBone = new THREE.Group();
+    capeBone.name = "cape";
+    capeBone.add(capeMesh);
+    const bodyBone = model.getObjectByName("body");
+    if (bodyBone) {
+      // Anchor the cape at exact shoulder height (model Y = 24) regardless of whether
+      // the skin's `body` bone pivot is at the waist (12), shoulders (24), or origin (0).
+      let bodyX = 0;
+      let bodyY = 0;
+      let bodyZ = 0;
+      let cur: THREE.Object3D | null = bodyBone;
+      while (cur && cur !== model) {
+        bodyX += cur.position.x;
+        bodyY += cur.position.y;
+        bodyZ += cur.position.z;
+        cur = cur.parent;
       }
+      capeBone.position.set(-bodyX, 24 - bodyY, 2.1 - bodyZ);
+      bodyBone.add(capeBone);
+    } else {
+      capeBone.position.set(0, 24, 2.1);
+      model.add(capeBone);
     }
   }
 

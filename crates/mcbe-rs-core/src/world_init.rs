@@ -95,7 +95,9 @@ pub(super) struct WorldInit {
     /// survives a center reset when the server transfers the player.
     pub(super) dimension: Option<i32>,
     pub(super) requested_center: Option<(i32, i32, i32, i32)>,
-    pub(super) requested_offsets: Option<([i8; 4], [i8; 4])>,
+    pub(super) requested_offsets: Option<(Vec<i8>, Vec<i8>)>,
+    /// Width of the retained square chunk window (even, 4..=12). 0 uses the default (4).
+    pub(super) chunk_window: i32,
     pub(super) radius_requested: bool,
     pub(super) radius_accepted: bool,
     pub(super) chunk_radius: Option<i32>,
@@ -383,11 +385,12 @@ impl WorldInit {
                     && player.position.1.is_finite()
                     && player.position.2.is_finite()
                 {
-                    if !crate::subchunk::is_chunk_in_4x4(
+                    if !crate::subchunk::is_chunk_in_window(
                         chunk.chunk_position.x,
                         chunk.chunk_position.z,
                         player.position.0,
                         player.position.2,
+                        self.effective_chunk_window(),
                     ) {
                         return None;
                     }
@@ -471,6 +474,24 @@ impl WorldInit {
         self.request_neighborhood_at(dim, center, position)
     }
 
+    pub(super) fn effective_chunk_window(&self) -> i32 {
+        if self.chunk_window <= 0 {
+            4
+        } else {
+            crate::subchunk::normalize_chunk_window(self.chunk_window)
+        }
+    }
+
+    pub(super) fn set_chunk_window(&mut self, window: i32) -> bool {
+        let normalized = crate::subchunk::normalize_chunk_window(window);
+        if self.effective_chunk_window() == normalized {
+            return false;
+        }
+        self.chunk_window = normalized;
+        self.requested_offsets = None;
+        true
+    }
+
     pub(super) fn request_neighborhood_at(
         &mut self,
         dim: i32,
@@ -478,22 +499,26 @@ impl WorldInit {
         position: Option<(f32, f32)>,
     ) -> Option<Protocol> {
         self.dimension = Some(dim);
+        let window = self.effective_chunk_window();
         let key = (dim, center.0, center.1, center.2);
         let (x_offsets, z_offsets) = match position {
             Some((x, z)) => (
-                crate::subchunk::chunk_offsets_4(x),
-                crate::subchunk::chunk_offsets_4(z),
+                crate::subchunk::chunk_offsets_window(x, window),
+                crate::subchunk::chunk_offsets_window(z, window),
             ),
-            None => ([-2, -1, 0, 1], [-2, -1, 0, 1]),
+            None => (
+                crate::subchunk::chunk_offsets_window(0.0, window),
+                crate::subchunk::chunk_offsets_window(0.0, window),
+            ),
         };
         if self.requested_center == Some(key)
-            && self.requested_offsets == Some((x_offsets, z_offsets))
+            && self.requested_offsets.as_ref() == Some(&(x_offsets.clone(), z_offsets.clone()))
         {
             return None;
         }
         self.requested_center = Some(key);
-        self.requested_offsets = Some((x_offsets, z_offsets));
-        let mut sub_chunk_pos_offsets = Vec::with_capacity(16 * 3);
+        self.requested_offsets = Some((x_offsets.clone(), z_offsets.clone()));
+        let mut sub_chunk_pos_offsets = Vec::with_capacity(x_offsets.len() * z_offsets.len() * 3);
         for &offset_x in &x_offsets {
             for &offset_z in &z_offsets {
                 for offset_y in -1..=1 {
@@ -505,6 +530,12 @@ impl WorldInit {
                 }
             }
         }
+        sub_chunk_pos_offsets.sort_by_key(|o| {
+            let dx = i32::from(o.offset_x);
+            let dz = i32::from(o.offset_z);
+            let dy = i32::from(o.offset_y).abs();
+            (dx * dx + dz * dz, dy)
+        });
         Some(Protocol::SubChunkRequestPacket(Box::new(
             SubChunkRequestPacket {
                 dimension_type: dim,

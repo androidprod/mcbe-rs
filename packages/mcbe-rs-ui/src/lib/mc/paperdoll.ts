@@ -497,20 +497,20 @@ export class PaperDollRenderer {
     } else if (sb > 0.01) {
       this.modelRoot.rotation.x = 0;
       this.modelRoot.position.y = -0.15;
-      this.body.rotation.x = 0.52 * sb;
-      this.body.position.set(0, 0.3 - 0.06 * sb, -0.05 * sb);
+      this.body.rotation.x = 0.38 * sb;
+      this.body.position.set(0, 0.3 - 0.05 * sb, -0.04 * sb);
       this.head.rotation.x = headPitch;
-      this.head.position.set(0, 0.6 - 0.14 * sb, 0.11 * sb);
-      this.leftArm.position.y = 0.54 - 0.11 * sb;
-      this.leftArm.position.z = 0.08 * sb;
-      this.rightArm.position.y = 0.54 - 0.11 * sb;
-      this.rightArm.position.z = 0.08 * sb;
-      this.leftArm.rotation.x -= 0.36 * sb;
-      this.rightArm.rotation.x -= 0.36 * sb;
-      this.leftLeg.position.y = 0.02 - 0.03 * sb;
-      this.leftLeg.position.z = -0.08 * sb;
-      this.rightLeg.position.y = 0.02 - 0.03 * sb;
-      this.rightLeg.position.z = -0.08 * sb;
+      this.head.position.set(0, 0.6 - 0.12 * sb, 0.09 * sb);
+      this.leftArm.position.y = 0.54 - 0.10 * sb;
+      this.leftArm.position.z = 0.06 * sb;
+      this.rightArm.position.y = 0.54 - 0.10 * sb;
+      this.rightArm.position.z = 0.06 * sb;
+      this.leftArm.rotation.x -= 0.28 * sb;
+      this.rightArm.rotation.x -= 0.28 * sb;
+      this.leftLeg.position.y = 0.02 - 0.02 * sb;
+      this.leftLeg.position.z = -0.06 * sb;
+      this.rightLeg.position.y = 0.02 - 0.02 * sb;
+      this.rightLeg.position.z = -0.06 * sb;
     } else if (state.isSprinting) {
       // Sprint lean forward
       this.modelRoot.rotation.x = 0;

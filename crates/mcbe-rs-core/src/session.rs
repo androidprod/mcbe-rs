@@ -2637,7 +2637,7 @@ impl Session {
         let eye = self.interaction_eye()?;
         let dim = self.world_init.dimension.context("dimension is unavailable")?;
         ensure!(
-            subchunk::is_chunk_in_4x4(x, z, eye.0, eye.2)
+            subchunk::is_chunk_in_window(x, z, eye.0, eye.2, self.world_init.effective_chunk_window())
                 && y.abs_diff((eye.1 / 16.0).floor() as i32) <= 3
                 && self.blocks.dimension_bounds(dim).is_some_and(|(_, min, max)| {
                     (min.div_euclid(16)..max.div_euclid(16)).contains(&y)
@@ -3081,6 +3081,20 @@ impl Session {
         })
     }
 
+    /// Update the retained square chunk window width (even, 4..=12 chunks).
+    /// Expanding the window triggers immediate sub-chunk requests on the next tick.
+    pub fn set_chunk_window(&mut self, window: i32) {
+        if self.world_init.set_chunk_window(window) {
+            self.chunk_retry_count = 0;
+            self.last_chunk_retry = None;
+        }
+    }
+
+    /// Current retained square chunk window width (in chunks).
+    pub fn chunk_window(&self) -> i32 {
+        self.world_init.effective_chunk_window()
+    }
+
     /// Send a `RequestChunkRadiusPacket` to update the client's view distance.
     pub async fn request_chunk_radius(&mut self, radius: i32) -> Result<()> {
         self.lifecycle.ensure_active()?;
@@ -3253,6 +3267,8 @@ impl Session {
             "unique_id": id.to_string(),
             "name": bar.name,
             "health_percent": bar.health_percent,
+            "color": bar.color,
+            "overlay": bar.overlay,
         })).collect()
     }
 
@@ -4360,6 +4376,7 @@ impl Session {
                 (y / 16.).floor() as i32,
                 (z / 16.).floor() as i32,
             );
+            let window = self.world_init.effective_chunk_window();
             if let Some(request) = self.world_init.request_neighborhood_at(dim, center, Some((x, z))) {
                 if let Err(e) = self
                     .connection
@@ -4370,18 +4387,18 @@ impl Session {
                     self.lifecycle.fail();
                     return Err(e);
                 }
-                self.blocks.retain_4x4(x, y, z);
+                self.blocks.retain_window(x, y, z, window);
                 self.last_chunk_retry = Some(now);
                 self.chunk_retry_count = 0;
-            } else if self.chunk_retry_count < 6
+            } else if self.chunk_retry_count < 8
                 && self
                     .last_chunk_retry
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1200))
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1000))
             {
                 use bedrock::protocol::v662::types::SubChunkPosOffset;
                 use bedrock::protocol::v1001::packets::SubChunkRequestPacket;
-                let x_offsets = subchunk::chunk_offsets_4(x);
-                let z_offsets = subchunk::chunk_offsets_4(z);
+                let x_offsets = subchunk::chunk_offsets_window(x, window);
+                let z_offsets = subchunk::chunk_offsets_window(z, window);
                 let mut missing = Vec::new();
                 for &ox in &x_offsets {
                     for &oz in &z_offsets {
@@ -4402,6 +4419,13 @@ impl Session {
                 }
                 self.last_chunk_retry = Some(now);
                 if !missing.is_empty() {
+                    missing.sort_by_key(|o| {
+                        let dx = i32::from(o.offset_x);
+                        let dz = i32::from(o.offset_z);
+                        let dy = i32::from(o.offset_y).abs();
+                        (dx * dx + dz * dz, dy)
+                    });
+                    missing.truncate(96);
                     self.chunk_retry_count = self.chunk_retry_count.saturating_add(1);
                     let retry = Protocol::SubChunkRequestPacket(Box::new(SubChunkRequestPacket {
                         dimension_type: dim,
@@ -5088,10 +5112,12 @@ impl Session {
             Protocol::BiomeDefinitionListPacket(packet) => self.blocks.observe_biome_definitions(&packet),
             Protocol::DimensionDataPacket(packet) => self.blocks.observe_dimensions(&packet),
             Protocol::LevelChunkPacket(packet) if self.world_init.dimension == Some(packet.dimension_id) => {
+                let window = self.world_init.effective_chunk_window();
                 if let Some(player) = self.world_init.player
-                    && subchunk::is_chunk_in_4x4(
+                    && subchunk::is_chunk_in_window(
                         packet.chunk_position.x, packet.chunk_position.z,
                         player.position.0, player.position.2,
+                        window,
                     )
                 {
                     self.blocks.observe_chunk_biomes(&packet);
@@ -5155,7 +5181,13 @@ impl Session {
                         bail!("sub-chunk response coordinates overflowed");
                     };
                     if let Some((px, pz)) = player_pos
-                        && !subchunk::is_chunk_in_4x4(x, z, px, pz)
+                        && !subchunk::is_chunk_in_window(
+                            x,
+                            z,
+                            px,
+                            pz,
+                            self.world_init.effective_chunk_window(),
+                        )
                     {
                         continue;
                     }
@@ -5274,10 +5306,12 @@ impl Session {
                 message: None,
             }));
             if self.connection.send(&[packet]).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Allow RakNet/NetherNet enough time to flush and deliver the disconnect packet.
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
         self.close().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// Mark the session locally closed before awaiting transport shutdown.

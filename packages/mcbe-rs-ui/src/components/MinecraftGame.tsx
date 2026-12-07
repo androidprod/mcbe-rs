@@ -55,6 +55,7 @@ import {
 import { PracticeSlime } from "../lib/mc/practiceSlime";
 import { RemoteActors } from "../lib/mc/remoteActors";
 import { WorldRenderer } from "../lib/mc/renderer";
+import { createViewportRenderer, type ViewportRenderer } from "../lib/mc/gpuRenderer";
 import { sound } from "../lib/mc/sound";
 import {
   clearCustomSkin,
@@ -341,6 +342,8 @@ export function MinecraftGame({
   const [soundVolume, setSoundVolume] = useState(initialSettings.soundVolume);
   const [fov, setFov] = useState(initialSettings.fov);
   const [sensitivity, setSensitivity] = useState(initialSettings.sensitivity);
+  const [renderDistance, setRenderDistance] = useState(initialSettings.renderDistance);
+  const refetchTerrainRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     sound.setEnabled(soundEnabled);
@@ -361,6 +364,7 @@ export function MinecraftGame({
       soundVolume,
       fov,
       sensitivity,
+      renderDistance,
     });
   }, [
     autoJump,
@@ -375,6 +379,7 @@ export function MinecraftGame({
     soundVolume,
     fov,
     sensitivity,
+    renderDistance,
   ]);
   const inputBlocked =
     pauseOpen ||
@@ -389,6 +394,7 @@ export function MinecraftGame({
   const viewOptions = useRef({
     fov,
     sensitivity,
+    renderDistance,
     inputBlocked,
     cameraMode,
     debugHudOpen,
@@ -400,6 +406,7 @@ export function MinecraftGame({
     viewOptions.current = {
       fov,
       sensitivity,
+      renderDistance,
       inputBlocked,
       cameraMode,
       debugHudOpen,
@@ -415,7 +422,7 @@ export function MinecraftGame({
       jumpUntil.current = 0;
       if (lockedRef.current) document.exitPointerLock?.();
     }
-  }, [fov, sensitivity, inputBlocked, cameraMode, debugHudOpen, toggleSneakMode, toggleSprintMode]);
+  }, [fov, sensitivity, renderDistance, inputBlocked, cameraMode, debugHudOpen, toggleSneakMode, toggleSprintMode]);
 
   useEffect(() => {
     if (chatOpen) chatInputRef.current?.focus();
@@ -477,6 +484,7 @@ export function MinecraftGame({
     localAvatarRef.current?.setSkinUrl(url);
     paperDollRef.current?.setSkinUrl(url);
     if (typeof slim === "boolean") {
+      handRef.current?.setSlimArms(slim);
       localAvatarRef.current?.setSlimArms(slim);
       paperDollRef.current?.setSlimArms(slim);
     }
@@ -649,6 +657,13 @@ export function MinecraftGame({
     [appendLog, client, networkErrFacet, statusFacet],
   );
 
+  useEffect(() => {
+    refetchTerrainRef.current?.();
+    if (!practice && statusFacet.get()?.connected) {
+      void sendCommand({ op: "request_chunk_radius", radius: Math.max(8, renderDistance + 4) }).catch(() => {});
+    }
+  }, [renderDistance, practice, sendCommand]);
+
   const listContainerRecipes = useCallback(
     () => client.sendCommand({ op: "list_recipes", limit: 256 }),
     [client],
@@ -718,10 +733,12 @@ export function MinecraftGame({
     let terrainEpoch = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const terrainAnchor = (coord: number) => Math.floor((Math.floor(coord) + 4) / 8) * 8;
+    const terrainRadiusBlocks = () =>
+      Math.max(16, Math.min(64, Math.round(viewOptions.current.renderDistance * 8)));
     const terrainKeyFor = (obs: StatusPayload) => {
       const feet = obs.predicted_feet ?? (obs.server_eye ? [obs.server_eye[0], obs.server_eye[1] - 1.62, obs.server_eye[2]] : null);
       if (!feet || !feet.every(Number.isFinite)) return "";
-      return `${terrainAnchor(feet[0])},${terrainAnchor(feet[1])},${terrainAnchor(feet[2])}:${obs.loaded_sub_chunks ?? 0}`;
+      return `${terrainAnchor(feet[0])},${terrainAnchor(feet[1])},${terrainAnchor(feet[2])}:${obs.loaded_sub_chunks ?? 0}:r${terrainRadiusBlocks()}`;
     };
     const maybeFetchBinaryTerrain = (obs: StatusPayload, force = false) => {
       if (!obs.connected || terrainFetchInFlight) return;
@@ -739,7 +756,7 @@ export function MinecraftGame({
       const fetchEpoch = terrainEpoch;
       let refetchAfter = false;
       const fetchTerrain = client.getTerrainBinary
-        ? client.getTerrainBinary()
+        ? client.getTerrainBinary(terrainRadiusBlocks())
         : client.getTerrain();
       void fetchTerrain
         .then((terrain) => {
@@ -766,6 +783,13 @@ export function MinecraftGame({
             if (latest?.connected) maybeFetchBinaryTerrain(latest, true);
           }
         });
+    };
+    refetchTerrainRef.current = () => {
+      terrainEpoch += 1;
+      terrainCache.clear();
+      lastTerrainKey = "";
+      const latest = statusFacet.get();
+      if (latest?.connected) maybeFetchBinaryTerrain(latest, true);
     };
     const language = new AbortController();
     void fetch("/vanilla-packs/ja_JP.json", { signal: language.signal }).then(async (response) => {
@@ -961,6 +985,30 @@ export function MinecraftGame({
           break;
         case "vitals_changed":
           statusFacet.set((prev) => (prev ? { ...prev, vitals: event.vitals } : prev));
+          break;
+        case "boss_bar_updated":
+          statusFacet.set((prev) => {
+            if (!prev) return prev;
+            const current = [...(prev.boss_bars ?? [])];
+            const idx = current.findIndex((b) => b.unique_id === event.boss_unique_id);
+            if (event.removed) {
+              if (idx >= 0) current.splice(idx, 1);
+            } else if (idx >= 0) {
+              current[idx] = {
+                ...current[idx],
+                ...(event.name != null ? { name: event.name } : {}),
+                ...(event.health_percent != null ? { health_percent: event.health_percent } : {}),
+              };
+            } else {
+              current.push({
+                unique_id: event.boss_unique_id,
+                name: event.name ?? "",
+                health_percent: event.health_percent ?? 1,
+              });
+            }
+            return { ...prev, boss_bars: current };
+          });
+          scheduleObservationRefresh();
           break;
         case "respawning_changed":
           statusFacet.set((prev) => (prev ? { ...prev, respawning: event.respawning } : prev));
@@ -1190,10 +1238,19 @@ export function MinecraftGame({
     );
     camera.rotation.order = "YXZ";
 
-    const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    renderer.setSize(host.clientWidth, host.clientHeight);
-    host.appendChild(renderer.domElement);
+    const canvas = document.createElement("canvas");
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.display = "block";
+    host.appendChild(canvas);
+    let activeRenderer: ViewportRenderer | null = null;
+    void createViewportRenderer(canvas, host.clientWidth, host.clientHeight).then((r) => {
+      if (!running) {
+        r.dispose();
+        return;
+      }
+      activeRenderer = r;
+    });
 
     const hemi = new THREE.HemisphereLight(0xffffff, 0x444455, 0.9);
     scene.add(hemi);
@@ -1219,6 +1276,7 @@ export function MinecraftGame({
     const hand = new FirstPersonHand();
     handRef.current = hand;
     hand.setSkinUrl(skinUrlRef.current);
+    hand.setSlimArms(skinSlimArms);
     hand.resize(host.clientWidth, host.clientHeight);
     scene.add(camera);
 
@@ -1240,13 +1298,13 @@ export function MinecraftGame({
       if (!host) return;
       camera.aspect = host.clientWidth / Math.max(1, host.clientHeight);
       camera.updateProjectionMatrix();
-      renderer.setSize(host.clientWidth, host.clientHeight);
+      activeRenderer?.setSize(host.clientWidth, host.clientHeight);
       hand.resize(host.clientWidth, host.clientHeight);
     };
     window.addEventListener("resize", onResize);
 
     const onPointerLockChange = () => {
-      lockedRef.current = document.pointerLockElement === renderer.domElement;
+      lockedRef.current = document.pointerLockElement === canvas;
     };
     document.addEventListener("pointerlockchange", onPointerLockChange);
 
@@ -1486,7 +1544,7 @@ export function MinecraftGame({
       if (!lockedRef.current && !touchActiveRef.current) {
         if (code === kb.attack || code === kb.use || code === kb.pickBlock) {
           host.focus({ preventScroll: true });
-          renderer.domElement.requestPointerLock?.();
+          canvas.requestPointerLock?.();
         }
         return;
       }
@@ -1515,8 +1573,8 @@ export function MinecraftGame({
       endAttack();
     };
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
-    renderer.domElement.addEventListener("mousedown", onMouseDown);
-    renderer.domElement.addEventListener("contextmenu", onContextMenu);
+    canvas.addEventListener("mousedown", onMouseDown);
+    canvas.addEventListener("contextmenu", onContextMenu);
     window.addEventListener("mouseup", onMouseUp);
     window.addEventListener("blur", onWindowBlur);
 
@@ -1815,12 +1873,23 @@ export function MinecraftGame({
           setPracticeAir(nextAir);
         }
       }
+      const viewBlocks = Math.max(16, viewOptions.current.renderDistance * 8);
+      const targetFar = Math.max(150, viewBlocks * 2.5);
+      if (Math.abs(camera.far - targetFar) > 0.5) {
+        camera.far = targetFar;
+        camera.updateProjectionMatrix();
+      }
       const sky = worldRenderer.computeSky(camera.position);
       (scene.background as THREE.Color).copy(sky.skyColor);
       if (scene.fog instanceof THREE.Fog) {
         scene.fog.color.copy(sky.fogColor);
-        scene.fog.near = sky.fogNear;
-        scene.fog.far = sky.fogFar;
+        if (sky.fogFar >= 24) {
+          scene.fog.near = Math.max(sky.fogNear, viewBlocks * 0.8);
+          scene.fog.far = Math.max(sky.fogFar, viewBlocks * 1.35);
+        } else {
+          scene.fog.near = sky.fogNear;
+          scene.fog.far = sky.fogFar;
+        }
       }
       hemi.intensity = sky.hemiIntensity;
       sun.intensity = sky.sunIntensity;
@@ -2102,9 +2171,11 @@ export function MinecraftGame({
         });
       }
 
-      renderer.render(scene, camera);
-      if (activeCamera === "first") {
-        hand.render(renderer);
+      if (activeRenderer) {
+        activeRenderer.render(scene, camera);
+        if (activeCamera === "first") {
+          hand.render(activeRenderer);
+        }
       }
     };
 
@@ -2120,11 +2191,11 @@ export function MinecraftGame({
       window.removeEventListener("resize", onResize);
       window.removeEventListener("mousemove", onMouseMove);
       document.removeEventListener("pointerlockchange", onPointerLockChange);
-      renderer.domElement.removeEventListener("mousedown", onMouseDown);
-      renderer.domElement.removeEventListener("contextmenu", onContextMenu);
+      canvas.removeEventListener("mousedown", onMouseDown);
+      canvas.removeEventListener("contextmenu", onContextMenu);
       window.removeEventListener("mouseup", onMouseUp);
       window.removeEventListener("blur", onWindowBlur);
-      if (document.pointerLockElement === renderer.domElement) document.exitPointerLock?.();
+      if (document.pointerLockElement === canvas) document.exitPointerLock?.();
       lockedRef.current = false;
       keysRef.current = { ...RELEASED_KEYS };
       sprintToggleRef.current = false;
@@ -2144,9 +2215,10 @@ export function MinecraftGame({
       remoteActors?.dispose();
       if (remoteActorsRef.current === remoteActors) remoteActorsRef.current = null;
       gameActionsRef.current = null;
-      renderer.dispose();
-      if (renderer.domElement.parentNode === host) {
-        host.removeChild(renderer.domElement);
+      activeRenderer?.dispose();
+      activeRenderer = null;
+      if (canvas.parentNode === host) {
+        host.removeChild(canvas);
       }
     };
   }, [
@@ -3017,6 +3089,7 @@ export function MinecraftGame({
             checked={skinSlimArms}
             onChange={(slim) => {
               setSkinSlimArms(slim);
+              handRef.current?.setSlimArms(slim);
               localAvatarRef.current?.setSlimArms(slim);
               paperDollRef.current?.setSlimArms(slim);
             }}
@@ -3091,6 +3164,18 @@ export function MinecraftGame({
         </label>
 
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+          <span>表示チャンク距離 (Render Distance): {renderDistance} チャンク ({renderDistance * 16} ブロック)</span>
+          <input
+            type="range"
+            min={2}
+            max={8}
+            step={1}
+            value={renderDistance}
+            onChange={(e) => setRenderDistance(Number(e.target.value))}
+          />
+        </label>
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
           <span>FOV: {fov}</span>
           <input
             type="range"
@@ -3132,6 +3217,7 @@ export function MinecraftGame({
             setSoundVolume(defaults.soundVolume);
             setFov(defaults.fov);
             setSensitivity(defaults.sensitivity);
+            setRenderDistance(defaults.renderDistance);
             if (!practice) {
               void sendCommand({ op: "set_auto_jump", enabled: defaults.autoJump });
             }

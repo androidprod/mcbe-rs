@@ -118,9 +118,19 @@ export function buildActorModel(def: ActorGeometry, texture: THREE.Texture, visi
     if (/(wing|fin|tail)/.test(name)) group.userData.flap = /right|1$/.test(name) ? -1 : 1;
     (bone.parent ? bones.get(bone.parent) ?? model : model).add(group);
     if (bone.neverRender || !isActorPartVisible(bone.name, visibility)) continue;
-    const cubeRoot = bone.bind_pose_rotation ? new THREE.Group() : group;
+    // Polar bear adult (`geometry.polarbear`) stores its two torso cubes vertically
+    // (Y=14..40) and relies on animation-time +90° X rotation to lay the body horizontal.
+    const polarBearUprightBody =
+      name === "body" &&
+      !bone.bind_pose_rotation &&
+      !bone.rotation &&
+      (bone.cubes?.length ?? 0) === 2 &&
+      bone.cubes!.some((c) => c.origin[1] >= 26 && c.size[1] >= 10) &&
+      (pivots.get("head")?.[2] ?? 0) <= -14;
+    const bindPoseRot: Vec | undefined = bone.bind_pose_rotation ?? (polarBearUprightBody ? [90, 0, 0] : undefined);
+    const cubeRoot = bindPoseRot ? new THREE.Group() : group;
     if (cubeRoot !== group) {
-      rotate(cubeRoot, bone.bind_pose_rotation);
+      rotate(cubeRoot, bindPoseRot);
       group.add(cubeRoot);
     }
     for (const cube of bone.cubes ?? []) {

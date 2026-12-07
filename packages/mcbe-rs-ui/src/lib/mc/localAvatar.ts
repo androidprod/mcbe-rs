@@ -352,30 +352,30 @@ export class LocalAvatar {
       this.rightArm.rotation.x *= 0.85;
     }
 
-    // Smooth Minecraft-style sneak crouch (feet stay on ground, hips back, torso & arms forward)
+    // Smooth Minecraft-style sneak crouch (+Z is front, feet stay planted, gentle forward lean)
     const sneakTarget = opts.isSneaking ? 1 : 0;
     this.sneakBlend += (sneakTarget - this.sneakBlend) * Math.min(1, dt * 16);
     const sb = this.sneakBlend;
 
     this.bodyGroup.position.y = 0;
-    this.torso.rotation.x = 0.52 * sb;
-    this.torso.position.y = 0.675 - 0.08 * sb;
-    this.torso.position.z = 0.08 * sb;
+    this.torso.rotation.x = 0.38 * sb;
+    this.torso.position.y = 0.675 - 0.06 * sb;
+    this.torso.position.z = -0.05 * sb;
 
-    this.head.position.y = 1.35 - 0.17 * sb;
-    this.head.position.z = -0.14 * sb;
+    this.head.position.y = 1.35 - 0.14 * sb;
+    this.head.position.z = 0.11 * sb;
 
-    this.leftArm.position.y = 1.32 - 0.14 * sb;
-    this.leftArm.position.z = -0.10 * sb;
-    this.rightArm.position.y = 1.32 - 0.14 * sb;
-    this.rightArm.position.z = -0.10 * sb;
-    this.leftArm.rotation.x += 0.36 * sb;
-    this.rightArm.rotation.x += 0.36 * sb;
+    this.leftArm.position.y = 1.32 - 0.12 * sb;
+    this.leftArm.position.z = 0.08 * sb;
+    this.rightArm.position.y = 1.32 - 0.12 * sb;
+    this.rightArm.position.z = 0.08 * sb;
+    this.leftArm.rotation.x -= 0.28 * sb;
+    this.rightArm.rotation.x -= 0.28 * sb;
 
-    this.leftLeg.position.y = 0.675 - 0.04 * sb;
-    this.leftLeg.position.z = 0.10 * sb;
-    this.rightLeg.position.y = 0.675 - 0.04 * sb;
-    this.rightLeg.position.z = 0.10 * sb;
+    this.leftLeg.position.y = 0.675 - 0.03 * sb;
+    this.leftLeg.position.z = -0.08 * sb;
+    this.rightLeg.position.y = 0.675 - 0.03 * sb;
+    this.rightLeg.position.z = -0.08 * sb;
 
     if (opts.isSwinging) {
       this.swingPhase = Math.min(1, this.swingPhase + dt * 6);

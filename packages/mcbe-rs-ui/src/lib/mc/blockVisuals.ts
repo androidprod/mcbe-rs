@@ -245,6 +245,29 @@ export function resolveBlockVisual(
     const front = facing === "east" ? 4 : facing === "west" ? 5 : facing === "south" ? 2 : 3;
     faceTextures[front] = `${appliance}_front_${shortName.startsWith("lit_") ? "on" : "off"}`;
   }
+  if (shortName === "chest" || shortName === "trapped_chest" || shortName === "ender_chest") {
+    const facing = properties?.["minecraft:cardinal_direction"] ?? properties?.facing_direction;
+    const isEnder = shortName === "ender_chest";
+    const topTex = isEnder ? "ender_chest_top" : "chest_top";
+    const sideTex = isEnder ? "ender_chest_side" : "chest_side";
+    const frontTex = isEnder
+      ? "ender_chest_front"
+      : shortName === "trapped_chest"
+        ? "trapped_chest_front"
+        : "chest_front";
+    faceTextures[0] = topTex;
+    faceTextures[1] = topTex;
+    faceTextures.fill(sideTex, 2);
+    const front =
+      facing === "east" || facing === 5
+        ? 4
+        : facing === "west" || facing === 4
+          ? 5
+          : facing === "south" || facing === 3
+            ? 2
+            : 3;
+    faceTextures[front] = frontTex;
+  }
 
   const baseKind =
     materialDef

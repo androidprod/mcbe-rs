@@ -6,7 +6,29 @@ use std::time::Duration;
 const USAGE: &str = include_str!("api-reference.txt");
 
 async fn disconnect_with_timeout(bot: &Controller) {
-    let _ = tokio::time::timeout(Duration::from_millis(400), bot.call(Command::Disconnect)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), bot.call(Command::Disconnect)).await;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]
@@ -42,7 +64,7 @@ async fn main() -> Result<()> {
         let ctrl_bot = controller.clone();
         return tokio::select! {
             res = mcp::stdio_direct(controller) => res,
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 disconnect_with_timeout(&ctrl_bot).await;
                 Ok(())
             }
@@ -58,7 +80,7 @@ async fn main() -> Result<()> {
         let ctrl_bot = controller.clone();
         return tokio::select! {
             res = mcp::stdio_direct(controller) => res,
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 disconnect_with_timeout(&ctrl_bot).await;
                 Ok(())
             }

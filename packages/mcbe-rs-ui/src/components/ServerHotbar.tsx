@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import type { InventoryItem, PlayerInventory } from "@mcbe-rs/api-types";
-import { itemTexturePath } from "../lib/mc/blocks";
-import { resolveAnyTexturePath } from "../lib/mc/blockVisuals";
+import { AIR, blockByName, itemTexturePath } from "../lib/mc/blocks";
+import { isCatalogBlockName, resolveAnyTexturePath, resolveBlockVisual } from "../lib/mc/blockVisuals";
 
 const VANILLA_MAX_DURABILITY: Record<string, number> = {
   // Helmets / Chestplates / Leggings / Boots
@@ -70,10 +70,89 @@ export function formatItemLabel(item: InventoryItem): string {
   return (item.name ?? item.block_name ?? `ID ${item.runtime_id}`).replace(/^minecraft:/, "");
 }
 
+const FLAT_ITEM_BLOCK_PATTERN =
+  /(?:_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle|rail|torch|lantern|chain|sapling|flower|tulip|orchid|allium|poppy|dandelion|cornflower|lily|rose|fern|grass$|tallgrass|vine|ladder|web|sugar_cane|kelp|seagrass|coral_fan|lever|tripwire|button|pressure_plate|carpet|pane|bars|bell|painting|armor_stand)$/;
+
+function blockTexUrl(tex: string): string {
+  return `/mc-textures/blocks/${tex.split("/").map(encodeURIComponent).join("/")}.png`;
+}
+
+function resolveIsoBlockFaces(
+  item: InventoryItem,
+): { top: string; front: string; side: string; topTint?: string; sideTint?: string } | null {
+  const candidate = item.block_name ?? item.name;
+  if (!candidate) return null;
+  const clean = candidate.replace(/^minecraft:/, "");
+  if (!clean || clean === "air" || FLAT_ITEM_BLOCK_PATTERN.test(clean)) return null;
+  const isKnownBlock = Boolean(item.block_name) || blockByName(candidate) !== AIR || isCatalogBlockName(candidate);
+  if (!isKnownBlock) return null;
+  const visual = resolveBlockVisual(candidate);
+  if (!visual || visual.name === "air" || (visual.kind !== "cube" && visual.kind !== "boxes")) {
+    return null;
+  }
+  const topTex = visual.faceTextures[0] || visual.textures[0];
+  // Use north/south front face so chests & furnaces show their front latch/face on the left face
+  const frontTex = visual.faceTextures[3] || visual.faceTextures[2] || visual.textures[1] || topTex;
+  const sideTex = visual.faceTextures[4] || visual.textures[1] || topTex;
+  if (!topTex || !frontTex || !sideTex) return null;
+
+  const tintCss = visual.tint
+    ? `rgb(${visual.tint[0]}, ${visual.tint[1]}, ${visual.tint[2]})`
+    : undefined;
+  const tintOnlyTop = clean === "grass_block" || clean === "grass";
+  return {
+    top: blockTexUrl(topTex),
+    front: blockTexUrl(frontTex),
+    side: blockTexUrl(sideTex),
+    topTint: tintCss,
+    sideTint: tintOnlyTop ? undefined : tintCss,
+  };
+}
+
 export function ItemIcon({ item, name }: { item: InventoryItem; name: string }) {
+  const isoFaces = resolveIsoBlockFaces(item);
   const primary = resolveAnyTexturePath(item.name, item.block_name);
   const fallback = itemTexturePath(item.name, item.block_name);
+  const [isoFailed, setIsoFailed] = useState(false);
   const [stage, setStage] = useState<0 | 1 | 2>(0);
+
+  if (isoFaces && !isoFailed) {
+    return (
+      <span className="ore-iso-block" aria-hidden="true">
+        <span className="ore-iso-block__cube">
+          <span
+            className="ore-iso-block__face ore-iso-block__face--top"
+            style={{
+              backgroundImage: `url("${isoFaces.top}")`,
+              ...(isoFaces.topTint ? { backgroundColor: isoFaces.topTint, backgroundBlendMode: "multiply" } : {}),
+            }}
+          />
+          <span
+            className="ore-iso-block__face ore-iso-block__face--left"
+            style={{
+              backgroundImage: `url("${isoFaces.front}")`,
+              ...(isoFaces.sideTint ? { backgroundColor: isoFaces.sideTint, backgroundBlendMode: "multiply" } : {}),
+            }}
+          />
+          <span
+            className="ore-iso-block__face ore-iso-block__face--right"
+            style={{
+              backgroundImage: `url("${isoFaces.side}")`,
+              ...(isoFaces.sideTint ? { backgroundColor: isoFaces.sideTint, backgroundBlendMode: "multiply" } : {}),
+            }}
+          />
+        </span>
+        {/* Preload probe to fall back cleanly if a block texture is missing */}
+        <img
+          alt=""
+          src={isoFaces.front}
+          style={{ display: "none" }}
+          onError={() => setIsoFailed(true)}
+        />
+      </span>
+    );
+  }
+
   const src = stage === 0 ? primary : stage === 1 && fallback && fallback !== primary ? fallback : null;
   return src ? (
     <img

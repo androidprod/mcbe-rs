@@ -165,6 +165,8 @@ export interface BossBarInfo {
   unique_id: string;
   name: string;
   health_percent: number;
+  color?: number;
+  overlay?: number;
 }
 
 export interface ScoreboardSidebarEntry {
@@ -518,6 +520,7 @@ export type Command =
       projectile_gravity?: number;
     }
   | { op: "set_auto_jump"; enabled: boolean }
+  | { op: "request_chunk_radius"; radius: number }
   | { op: "select_hotbar"; slot: number }
   | { op: "move_inventory"; from: number; to: number }
   | { op: "place_block"; position: [number, number, number]; face: number; click: [number, number, number]; slot: number }

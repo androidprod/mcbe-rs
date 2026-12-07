@@ -541,20 +541,41 @@ export class RemoteActors {
         }
       }
       if (isPlayerModel) {
-        const bodyBone = model.visual.getObjectByName("body");
+        const sneaking = Boolean(actor?.sneaking);
+        const shiftBone = (boneName: string, dy: number, dz: number) => {
+          const bone = model.visual.getObjectByName(boneName);
+          if (!bone) return null;
+          let basePos = bone.userData.basePos as THREE.Vector3 | undefined;
+          if (!basePos) {
+            basePos = bone.position.clone();
+            bone.userData.basePos = basePos;
+          }
+          bone.position.set(basePos.x, basePos.y + (sneaking ? dy : 0), basePos.z + (sneaking ? dz : 0));
+          return bone;
+        };
+        // Pack coordinates face -Z, so negative X rotation leans torso forward (-Z),
+        // head & arms shift forward (-Z) and down (-Y), and legs shift slightly back (+Z)
+        // to stay seamlessly joined at the waist with feet planted on the ground.
+        const bodyBone = shiftBone("body", -1.2, 0.8);
         if (bodyBone) {
-          bodyBone.rotation.x = actor?.sneaking ? 0.5 : 0;
+          bodyBone.rotation.x = sneaking ? -0.42 : 0;
         }
+        shiftBone("head", -2.2, -3.2);
+        shiftBone("leftArm", -2.0, -2.6);
+        shiftBone("rightArm", -2.0, -2.6);
+        shiftBone("leftLeg", -0.5, 3.2);
+        shiftBone("rightLeg", -0.5, 3.2);
+
         const capeBone = model.visual.getObjectByName("cape");
         if (capeBone) {
-          const capeSwing = 0.14 + model.gaitAmount * 0.95 + (actor?.sneaking ? 0.32 : 0) + Math.sin(now * 0.003) * 0.03;
-          capeBone.rotation.x = capeSwing;
+          const capeSwing = 0.14 + model.gaitAmount * 0.9 + (sneaking ? 0.25 : 0) + Math.sin(now * 0.003) * 0.03;
+          capeBone.rotation.x = -capeSwing;
         }
-        if (actor?.sneaking) {
+        if (sneaking) {
           for (const { joint } of model.gait) {
             const jn = joint.name.toLowerCase().replaceAll("_", "");
             if (jn === "leftarm" || jn === "rightarm") {
-              joint.rotation.x += 0.32;
+              joint.rotation.x += 0.26;
             }
           }
         }
@@ -566,7 +587,8 @@ export class RemoteActors {
         } else {
           for (const { joint } of model.gait) {
             if (joint.name.toLowerCase().replaceAll("_", "") === model.swing.arm) {
-              joint.rotation.x -= Math.sin(phase * Math.PI) * 1.3;
+              // Pack coordinates face -Z and arms hang toward -Y, so positive X rotation swings the arm forward (-Z).
+              joint.rotation.x += Math.sin(phase * Math.PI) * 1.3;
             }
           }
         }

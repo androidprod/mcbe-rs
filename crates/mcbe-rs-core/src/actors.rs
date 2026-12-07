@@ -334,6 +334,8 @@ pub(crate) struct PlayerSkinRecord {
 pub struct BossBarState {
     pub name: String,
     pub health_percent: f32,
+    pub color: u8,
+    pub overlay: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1061,6 +1063,8 @@ impl Actors {
                         self.boss_bars.insert(uid, BossBarState {
                             name,
                             health_percent: p.health_percent,
+                            color: p.color,
+                            overlay: p.overlay,
                         });
                     }
                     BossEventUpdateType::UpdatePercent => {
@@ -1079,6 +1083,12 @@ impl Actors {
                         let name = if p.name.is_empty() { p.filtered_name.clone() } else { p.name.clone() };
                         if let Some(bar) = self.boss_bars.get_mut(&uid) {
                             bar.name = name;
+                        }
+                    }
+                    BossEventUpdateType::UpdateStyle => {
+                        if let Some(bar) = self.boss_bars.get_mut(&uid) {
+                            bar.color = p.color;
+                            bar.overlay = p.overlay;
                         }
                     }
                     BossEventUpdateType::Remove => {

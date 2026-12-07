@@ -14,6 +14,8 @@ export interface UiSettings {
   soundVolume: number;
   fov: number;
   sensitivity: number;
+  /** Render distance in chunks (2..=8). Controls terrain snapshot radius and fog distance. */
+  renderDistance: number;
 }
 
 export const UI_SETTINGS_STORAGE_KEY = "mcbe-rs.ui-settings.v1";
@@ -31,6 +33,7 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
   soundVolume: 0.7,
   fov: 75,
   sensitivity: 1.0,
+  renderDistance: 4,
 };
 
 type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -82,6 +85,9 @@ export function sanitizeUiSettings(raw: unknown): UiSettings {
     soundVolume: clamp(obj.soundVolume as number, 0, 1, DEFAULT_UI_SETTINGS.soundVolume),
     fov: clamp(obj.fov as number, 55, 110, DEFAULT_UI_SETTINGS.fov),
     sensitivity: clamp(obj.sensitivity as number, 0.3, 2.5, DEFAULT_UI_SETTINGS.sensitivity),
+    renderDistance: Math.round(
+      clamp(obj.renderDistance as number, 2, 8, DEFAULT_UI_SETTINGS.renderDistance),
+    ),
   };
 }
 

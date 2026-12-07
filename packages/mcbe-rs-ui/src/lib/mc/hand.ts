@@ -54,11 +54,12 @@ export class FirstPersonHand {
   }
 
   private createSteveArm() {
-    const geo = new THREE.BoxGeometry(0.13, 0.42, 0.13);
+    // Crisp Minecraft 4x12x4 boxy arm (square 0.18x0.18 cross-section extended to 0.54 length)
+    const geo = new THREE.BoxGeometry(0.18, 0.54, 0.18);
     applySkinUV(geo, { size: [4, 12, 4], base: [40, 16] }, false);
     const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, alphaTest: 0.5 });
 
-    const sleeveGeo = new THREE.BoxGeometry(0.146, 0.436, 0.146);
+    const sleeveGeo = new THREE.BoxGeometry(0.198, 0.558, 0.198);
     applySkinUV(sleeveGeo, { size: [4, 12, 4], base: [40, 32] }, false);
     const sleeveMat = new THREE.MeshLambertMaterial({
       color: 0xffffff,
@@ -74,11 +75,17 @@ export class FirstPersonHand {
     this.sleeveMesh = sleeveMesh;
     this.armMesh = new THREE.Mesh(geo, mat);
     this.armMesh.add(sleeveMesh);
-    this.armMesh.position.set(0.08, -0.06, 0.05);
-    this.armMesh.rotation.set(-0.25, -0.3, 0.3);
+    this.armMesh.position.set(0.06, -0.14, 0.06);
+    this.armMesh.rotation.set(-0.95, 0.42, 0.52);
     this.armMesh.visible = false;
     this.itemGroup.add(this.armMesh);
     this.setSkinUrl("/mc-textures/entity/droidprod.png");
+  }
+
+  setSlimArms(slim: boolean) {
+    if (this.armMesh) {
+      this.armMesh.scale.x = slim ? 0.75 : 1.0;
+    }
   }
 
   setSkinUrl(url: string) {
@@ -357,7 +364,7 @@ export class FirstPersonHand {
     this.root.rotation.z = swingSin * 0.35;
   }
 
-  render(renderer: THREE.WebGLRenderer) {
+  render(renderer: { autoClear: boolean; clearDepth(): void; render(scene: THREE.Scene, camera: THREE.Camera): void }) {
     renderer.autoClear = false;
     renderer.clearDepth();
     renderer.render(this.scene, this.camera);

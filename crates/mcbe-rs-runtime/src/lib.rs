@@ -25,7 +25,13 @@ pub enum Login {
     CachedOnline,
 }
 
-type Request = (Command, oneshot::Sender<Result<Value>>);
+enum Request {
+    Command(Command, oneshot::Sender<Result<Value>>),
+    TerrainSnapshot {
+        radius: i32,
+        reply: oneshot::Sender<Result<Option<Value>>>,
+    },
+}
 
 #[derive(Debug)]
 pub enum Failure {
@@ -374,7 +380,21 @@ impl Controller {
         };
         let (reply, result) = oneshot::channel();
         self.tx
-            .try_send((cmd, reply))
+            .try_send(Request::Command(cmd, reply))
+            .map_err(|_| anyhow::anyhow!("bot busy or stopped"))
+            .context(Failure::Unavailable)?;
+        result
+            .await
+            .context("bot controller stopped")
+            .context(Failure::Unavailable)?
+    }
+
+    /// Return a terrain snapshot centered on the player with a configurable horizontal radius (`16..=64` blocks).
+    pub async fn terrain_snapshot(&self, radius: Option<i32>) -> Result<Option<Value>> {
+        let radius = radius.unwrap_or(16).clamp(16, 64);
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .try_send(Request::TerrainSnapshot { radius, reply })
             .map_err(|_| anyhow::anyhow!("bot busy or stopped"))
             .context(Failure::Unavailable)?;
         result
@@ -912,6 +932,138 @@ fn collision_name(collision: BlockCollision) -> &'static str {
     }
 }
 
+fn build_terrain_payload(s: &Session, sample_radius: i32) -> Option<Value> {
+    let snap = s.snapshot();
+    let feet = s
+        .simulated_position()
+        .map(|motion| motion.feet)
+        .or_else(|| {
+            snap.player.map(|p| {
+                (
+                    p.position.0,
+                    p.position.1 - mcbe_rs_core::physics::STANDING_EYE_HEIGHT,
+                    p.position.2,
+                )
+            })
+        });
+    feet.filter(|(x, y, z)| x.is_finite() && y.is_finite() && z.is_finite())
+        .map(|(x, feet, z)| {
+            let sample_radius = sample_radius.clamp(16, 64);
+            const SAMPLE_HEIGHT: i32 = 32;
+            let y = terrain_anchor(feet);
+            let cx = terrain_anchor(x);
+            let cz = terrain_anchor(z);
+            let bottom = y.saturating_sub(SAMPLE_HEIGHT / 2);
+            let mut palette = std::collections::BTreeMap::new();
+            let width = (sample_radius * 2 + 1) as usize;
+            let mut cells = Vec::with_capacity(SAMPLE_HEIGHT as usize * width * width);
+            let layers: Vec<Vec<String>> = (0..SAMPLE_HEIGHT)
+                .map(|dy| {
+                    (-sample_radius..=sample_radius)
+                        .map(|dz| {
+                            (-sample_radius..=sample_radius)
+                                .map(|dx| {
+                                    let bx = cx.saturating_add(dx);
+                                    let by = bottom.saturating_add(dy);
+                                    let bz = cz.saturating_add(dz);
+                                    let ids = s.blocks().runtime_ids(bx, by, bz);
+                                    let mut visible = None;
+                                    if s.blocks().uses_hashed_ids() {
+                                        for &id in ids.iter().flatten() {
+                                            if let Some(state) =
+                                                mcbe_rs_core::registry::resolve_block(id)
+                                            {
+                                                let is_air = state.name == "minecraft:air";
+                                                let state_name = if visible.is_none() && !is_air {
+                                                    Some(state.name.clone())
+                                                } else {
+                                                    None
+                                                };
+                                                palette.entry(id).or_insert_with(|| {
+                                                    json!({
+                                                        "name": state.name,
+                                                        "properties": state.properties,
+                                                        "boxes": state.collision_boxes,
+                                                        "outline_box": state.outline_box,
+                                                        "visual_box": state.visual_box,
+                                                        "hardness": state.hardness,
+                                                        "friction": state.friction,
+                                                        "is_solid": state.is_solid,
+                                                        "break_seconds": state.break_seconds,
+                                                        "source": state.source
+                                                    })
+                                                });
+                                                if state_name.is_some() {
+                                                    visible = state_name;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let collision = s
+                                        .blocks()
+                                        .collision_for_ids(ids.as_deref().unwrap_or_default());
+                                    let known_ids =
+                                        ids.as_ref().is_some_and(|ids| !ids.is_empty());
+                                    cells.push(ids);
+                                    if matches!(
+                                        visible.as_deref(),
+                                        Some(
+                                            "minecraft:short_grass"
+                                                | "minecraft:tall_grass"
+                                                | "minecraft:fern"
+                                                | "minecraft:large_fern"
+                                        )
+                                    ) {
+                                        return 'g';
+                                    }
+                                    if visible.as_deref() == Some("minecraft:grass_block") {
+                                        return 'b';
+                                    }
+                                    match collision {
+                                        BlockCollision::Solid => '#',
+                                        BlockCollision::DirtPath => '=',
+                                        BlockCollision::TopSlab => '^',
+                                        BlockCollision::BottomSlab => '-',
+                                        BlockCollision::Air if visible.is_some() => '+',
+                                        BlockCollision::Air => '.',
+                                        BlockCollision::Passable => '+',
+                                        BlockCollision::Fluid => '~',
+                                        BlockCollision::Shape(_) | BlockCollision::Dynamic(_) => 's',
+                                        BlockCollision::Unknown
+                                            if s.blocks().uses_hashed_ids() && known_ids =>
+                                        {
+                                            'u'
+                                        }
+                                        BlockCollision::Unknown => '?',
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            json!({
+                "y": y,
+                "rows": layers[5],
+                "layers": layers,
+                "bottom": bottom,
+                "origin": [
+                    cx.saturating_sub(sample_radius),
+                    bottom,
+                    cz.saturating_sub(sample_radius)
+                ],
+                "cells": cells,
+                "palette": palette,
+                "registry_size": mcbe_rs_core::registry::state_count(),
+                "player": [
+                    x - cx.saturating_sub(sample_radius) as f32,
+                    feet - bottom as f32,
+                    z - cz.saturating_sub(sample_radius) as f32
+                ]
+            })
+        })
+}
+
 fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
     let snap = s.snapshot();
     let feet = s
@@ -927,122 +1079,7 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
             })
         });
     let terrain = if include_terrain {
-        feet.filter(|(x, y, z)| x.is_finite() && y.is_finite() && z.is_finite())
-            .map(|(x, feet, z)| {
-                const SAMPLE_RADIUS: i32 = 16;
-                const SAMPLE_HEIGHT: i32 = 32;
-                let y = terrain_anchor(feet);
-                let cx = terrain_anchor(x);
-                let cz = terrain_anchor(z);
-                let bottom = y.saturating_sub(SAMPLE_HEIGHT / 2);
-                let mut palette = std::collections::BTreeMap::new();
-                let width = (SAMPLE_RADIUS * 2 + 1) as usize;
-                let mut cells = Vec::with_capacity(SAMPLE_HEIGHT as usize * width * width);
-                let layers: Vec<Vec<String>> = (0..SAMPLE_HEIGHT)
-                    .map(|dy| {
-                        (-SAMPLE_RADIUS..=SAMPLE_RADIUS)
-                            .map(|dz| {
-                                (-SAMPLE_RADIUS..=SAMPLE_RADIUS)
-                                    .map(|dx| {
-                                        let bx = cx.saturating_add(dx);
-                                        let by = bottom.saturating_add(dy);
-                                        let bz = cz.saturating_add(dz);
-                                        let ids = s.blocks().runtime_ids(bx, by, bz);
-                                        let mut visible = None;
-                                        if s.blocks().uses_hashed_ids() {
-                                            for &id in ids.iter().flatten() {
-                                                if let Some(state) =
-                                                    mcbe_rs_core::registry::resolve_block(id)
-                                                {
-                                                    let is_air = state.name == "minecraft:air";
-                                                    let state_name = if visible.is_none() && !is_air {
-                                                        Some(state.name.clone())
-                                                    } else {
-                                                        None
-                                                    };
-                                                    palette.entry(id).or_insert_with(|| {
-                                                        json!({
-                                                            "name": state.name,
-                                                            "properties": state.properties,
-                                                            "boxes": state.collision_boxes,
-                                                            "outline_box": state.outline_box,
-                                                            "visual_box": state.visual_box,
-                                                            "hardness": state.hardness,
-                                                            "friction": state.friction,
-                                                            "is_solid": state.is_solid,
-                                                            "break_seconds": state.break_seconds,
-                                                            "source": state.source
-                                                        })
-                                                    });
-                                                    if state_name.is_some() {
-                                                        visible = state_name;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let collision = s
-                                            .blocks()
-                                            .collision_for_ids(ids.as_deref().unwrap_or_default());
-                                        let known_ids =
-                                            ids.as_ref().is_some_and(|ids| !ids.is_empty());
-                                        cells.push(ids);
-                                        if matches!(
-                                            visible.as_deref(),
-                                            Some(
-                                                "minecraft:short_grass"
-                                                    | "minecraft:tall_grass"
-                                                    | "minecraft:fern"
-                                                    | "minecraft:large_fern"
-                                            )
-                                        ) {
-                                            return 'g';
-                                        }
-                                        if visible.as_deref() == Some("minecraft:grass_block") {
-                                            return 'b';
-                                        }
-                                        match collision {
-                                            BlockCollision::Solid => '#',
-                                            BlockCollision::DirtPath => '=',
-                                            BlockCollision::TopSlab => '^',
-                                            BlockCollision::BottomSlab => '-',
-                                            BlockCollision::Air if visible.is_some() => '+',
-                                            BlockCollision::Air => '.',
-                                            BlockCollision::Passable => '+',
-                                            BlockCollision::Fluid => '~',
-                                            BlockCollision::Shape(_) | BlockCollision::Dynamic(_) => 's',
-                                            BlockCollision::Unknown
-                                                if s.blocks().uses_hashed_ids() && known_ids =>
-                                            {
-                                                'u'
-                                            }
-                                            BlockCollision::Unknown => '?',
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .collect()
-                    })
-                    .collect();
-                json!({
-                    "y": y,
-                    "rows": layers[5],
-                    "layers": layers,
-                    "bottom": bottom,
-                    "origin": [
-                        cx.saturating_sub(SAMPLE_RADIUS),
-                        bottom,
-                        cz.saturating_sub(SAMPLE_RADIUS)
-                    ],
-                    "cells": cells,
-                    "palette": palette,
-                    "registry_size": mcbe_rs_core::registry::state_count(),
-                    "player": [
-                        x - cx.saturating_sub(SAMPLE_RADIUS) as f32,
-                        feet - bottom as f32,
-                        z - cz.saturating_sub(SAMPLE_RADIUS) as f32
-                    ]
-                })
-            })
+        build_terrain_payload(s, 16)
     } else {
         None
     };
@@ -1260,6 +1297,12 @@ async fn operate(
         Command::Disconnect => {
             if let Some(mut s) = session.take() {
                 s.disconnect_and_close().await;
+                let _ = events.send(SessionEventDto::Disconnected(
+                    mcbe_rs_types::state::DisconnectInfo {
+                        reason_code: 0,
+                        message: Some("Client disconnected".to_owned()),
+                    },
+                ));
             }
             Ok(json!({"connected":false}))
         }
@@ -3389,7 +3432,22 @@ async fn owner(
         } else {
             rx.recv().await
         };
-        let Some((cmd, reply)) = request else { break };
+        let (cmd, reply) = match request {
+            Some(Request::Command(cmd, reply)) => (cmd, reply),
+            Some(Request::TerrainSnapshot { radius, reply }) => {
+                let res = match session.as_mut() {
+                    Some(s) => {
+                        let needed_window = ((radius * 2 + 47) / 16).clamp(4, 10);
+                        s.set_chunk_window(needed_window);
+                        Ok(build_terrain_payload(s, radius))
+                    }
+                    None => Ok(None),
+                };
+                let _ = reply.send(res);
+                continue;
+            }
+            None => break,
+        };
         let record_action = !matches!(
             cmd,
             Command::GetActionResult | Command::GetActionStatus | Command::GetActionHistory { .. }

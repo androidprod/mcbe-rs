@@ -4,7 +4,7 @@ use super::{Command, Controller, Failure};
 use axum::{
     Extension, Json, Router,
     extract::{
-        DefaultBodyLimit, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
@@ -540,12 +540,17 @@ async fn terrain(bot: State<Controller>) -> (StatusCode, Json<Value>) {
     command(bot, Json(Command::Terrain)).await
 }
 
-async fn terrain_binary(State(bot): State<Controller>) -> Response {
-    match bot.call(Command::Status).await {
-        Ok(value) => match value
-            .get("terrain")
-            .and_then(crate::binary::encode_terrain_binary)
-        {
+#[derive(serde::Deserialize, Default)]
+struct TerrainBinaryQuery {
+    radius: Option<i32>,
+}
+
+async fn terrain_binary(
+    State(bot): State<Controller>,
+    Query(query): Query<TerrainBinaryQuery>,
+) -> Response {
+    match bot.terrain_snapshot(query.radius).await {
+        Ok(Some(terrain)) => match crate::binary::encode_terrain_binary(&terrain) {
             Some(bytes) => (
                 StatusCode::OK,
                 [
@@ -557,6 +562,7 @@ async fn terrain_binary(State(bot): State<Controller>) -> Response {
                 .into_response(),
             None => StatusCode::NO_CONTENT.into_response(),
         },
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             let status = match error.downcast_ref::<Failure>() {
                 Some(Failure::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
