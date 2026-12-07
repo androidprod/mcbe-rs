@@ -42,6 +42,11 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .layer(DefaultBodyLimit::max(65536))
         .with_state(mcp_state);
 
+    let skin_routes = Router::new()
+        .route("/skin", get(get_skin).post(set_skin).delete(reset_skin))
+        .layer(DefaultBodyLimit::max(512 * 1024))
+        .with_state(controller.clone());
+
     let expected_header = token.as_deref().map(|t| format!("Bearer {t}"));
     let api_routes = Router::new()
         .route("/command", post(command))
@@ -58,6 +63,7 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .route("/ws", get(upgrade))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(controller)
+        .merge(skin_routes)
         .merge(mcp_routes)
         .layer(middleware::from_fn_with_state(
             expected_header,
@@ -406,6 +412,116 @@ async fn command(
             (status, Json(json!({"error":format!("{error:#}"), "code":code})))
         }
     }
+}
+
+async fn get_skin() -> Response {
+    let path = mcbe_rs_core::skin::custom_skin_file_path()
+        .display()
+        .to_string();
+    match mcbe_rs_core::skin::load_custom_skin() {
+        Some(skin) => Json(json!({
+            "result": {
+                "custom": true,
+                "path": path,
+                "width": skin.width,
+                "height": skin.height,
+                "slim_arms": skin.slim_arms,
+                "png_data_url": skin.png_data_url,
+            }
+        }))
+        .into_response(),
+        None => Json(json!({
+            "result": {
+                "custom": false,
+                "path": path,
+                "width": 64,
+                "height": 64,
+                "slim_arms": false,
+                "png_data_url": Value::Null,
+            }
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SetSkinRequest {
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    slim_arms: bool,
+    rgba_base64: String,
+    #[serde(default)]
+    png_data_url: Option<String>,
+    #[serde(default = "default_true")]
+    reconnect_if_connected: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn set_skin(State(bot): State<Controller>, Json(body): Json<SetSkinRequest>) -> Response {
+    let skin = mcbe_rs_core::skin::StoredSkin {
+        width: body.width,
+        height: body.height,
+        slim_arms: body.slim_arms,
+        rgba_base64: body.rgba_base64,
+        png_data_url: body.png_data_url,
+    };
+    if let Err(err) = mcbe_rs_core::skin::save_custom_skin(&skin) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response();
+    }
+    let mut reconnected = false;
+    if body.reconnect_if_connected
+        && let Ok(obs) = bot.call(Command::Observation).await
+        && obs.get("connected").and_then(|v| v.as_bool()) == Some(true)
+    {
+        reconnected = bot.call(Command::Reconnect).await.is_ok();
+    }
+    Json(json!({
+        "result": {
+            "custom": true,
+            "saved": true,
+            "reconnected": reconnected,
+            "width": skin.width,
+            "height": skin.height,
+            "slim_arms": skin.slim_arms,
+            "png_data_url": skin.png_data_url,
+        }
+    }))
+    .into_response()
+}
+
+async fn reset_skin(State(bot): State<Controller>) -> Response {
+    let cleared = match mcbe_rs_core::skin::clear_custom_skin() {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let mut reconnected = false;
+    if let Ok(obs) = bot.call(Command::Observation).await
+        && obs.get("connected").and_then(|v| v.as_bool()) == Some(true)
+    {
+        reconnected = bot.call(Command::Reconnect).await.is_ok();
+    }
+    Json(json!({
+        "result": {
+            "custom": false,
+            "cleared": cleared,
+            "reconnected": reconnected,
+        }
+    }))
+    .into_response()
 }
 
 async fn status(bot: State<Controller>) -> (StatusCode, Json<Value>) {

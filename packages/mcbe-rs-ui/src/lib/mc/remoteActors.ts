@@ -514,7 +514,8 @@ export class RemoteActors {
       model.currentHeadYaw = lerpAngle(model.currentHeadYaw, model.targetHeadYaw, rotAlpha);
       model.mesh.rotation.y = model.currentYaw;
       model.visual.rotation.z = model.deathAt === undefined ? 0 : Math.min(1, (now - model.deathAt) / 420) * Math.PI / 2;
-      model.visual.position.y = actor?.sneaking ? -0.12 : 0;
+      const isPlayerModel = actorKind(actor?.kind ?? "") === "minecraft:player";
+      model.visual.position.y = actor?.sneaking && !isPlayerModel ? -0.12 : 0;
       model.visual.rotation.x = actor?.swimming || actor?.gliding ? Math.PI / 2 : 0;
       const hurting = now < model.hurtUntil;
       const hurtAlpha = hurting ? (model.hurtUntil - now) / 220 : 0;
@@ -537,6 +538,25 @@ export class RemoteActors {
         model.gaitAmount += (target - model.gaitAmount) * (1 - Math.exp(-14 * dt));
         for (const { joint, base, sign } of model.gait) {
           joint.rotation.x = base.x + Math.sin(model.gaitPhase) * model.gaitAmount * sign;
+        }
+      }
+      if (isPlayerModel) {
+        const bodyBone = model.visual.getObjectByName("body");
+        if (bodyBone) {
+          bodyBone.rotation.x = actor?.sneaking ? 0.5 : 0;
+        }
+        const capeBone = model.visual.getObjectByName("cape");
+        if (capeBone) {
+          const capeSwing = 0.14 + model.gaitAmount * 0.95 + (actor?.sneaking ? 0.32 : 0) + Math.sin(now * 0.003) * 0.03;
+          capeBone.rotation.x = capeSwing;
+        }
+        if (actor?.sneaking) {
+          for (const { joint } of model.gait) {
+            const jn = joint.name.toLowerCase().replaceAll("_", "");
+            if (jn === "leftarm" || jn === "rightarm") {
+              joint.rotation.x += 0.32;
+            }
+          }
         }
       }
       if (model.swing) {

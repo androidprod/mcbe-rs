@@ -2,7 +2,154 @@ import * as THREE from "three";
 import type { RemoteActorPayload } from "@mcbe-rs/api-types";
 import { buildActorModel, type ActorGeometry } from "./vanillaActors";
 
-type SkinPayload = Pick<RemoteActorPayload, "skin_width" | "skin_height" | "skin_rgba_base64" | "slim_arms" | "skin_revision">;
+type SkinPayload = Pick<
+  RemoteActorPayload,
+  | "skin_width"
+  | "skin_height"
+  | "skin_rgba_base64"
+  | "slim_arms"
+  | "skin_revision"
+  | "cape_rgba_base64"
+  | "cape_width"
+  | "cape_height"
+  | "skin_geometry_json"
+  | "skin_resource_patch_json"
+>;
+
+function asVec3(v: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(v) || v.length !== 3) return undefined;
+  const a = Number(v[0]);
+  const b = Number(v[1]);
+  const c = Number(v[2]);
+  return Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) ? [a, b, c] : undefined;
+}
+
+function asVec2(v: unknown): [number, number] | undefined {
+  if (!Array.isArray(v) || v.length !== 2) return undefined;
+  const a = Number(v[0]);
+  const b = Number(v[1]);
+  return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : undefined;
+}
+
+/**
+ * Parse a Bedrock 4D custom skin geometry JSON (supports both 1.12+ `minecraft:geometry`
+ * and 1.8.0 `geometry.*` formats) into an `ActorGeometry` compatible with `buildActorModel`.
+ */
+export function parseCustomSkinGeometry(
+  geometryJson: string | null | undefined,
+  resourcePatchJson: string | null | undefined,
+  fallbackWidth: number,
+  fallbackHeight: number,
+): ActorGeometry | undefined {
+  if (!geometryJson?.trim()) return undefined;
+  let root: unknown;
+  try {
+    root = JSON.parse(geometryJson);
+  } catch {
+    return undefined;
+  }
+  if (!root || typeof root !== "object") return undefined;
+  const obj = root as Record<string, unknown>;
+
+  let preferredName: string | undefined;
+  if (resourcePatchJson?.trim()) {
+    try {
+      const patch = JSON.parse(resourcePatchJson) as { geometry?: { default?: unknown } };
+      if (typeof patch?.geometry?.default === "string") {
+        preferredName = patch.geometry.default;
+      }
+    } catch {
+      // ignore malformed resource patch
+    }
+  }
+
+  let rawBones: unknown[] | undefined;
+  let texW = fallbackWidth;
+  let texH = fallbackHeight;
+
+  if (Array.isArray(obj["minecraft:geometry"])) {
+    const list = obj["minecraft:geometry"].filter((g): g is Record<string, unknown> => !!g && typeof g === "object");
+    const chosen =
+      (preferredName
+        ? list.find((g) => (g.description as Record<string, unknown> | undefined)?.identifier === preferredName)
+        : undefined) ?? list[0];
+    if (!chosen || !Array.isArray(chosen.bones)) return undefined;
+    const desc = chosen.description as Record<string, unknown> | undefined;
+    if (typeof desc?.texture_width === "number" && desc.texture_width > 0) texW = desc.texture_width;
+    if (typeof desc?.texture_height === "number" && desc.texture_height > 0) texH = desc.texture_height;
+    rawBones = chosen.bones;
+  } else {
+    const candidates = Object.entries(obj).filter(
+      ([k, v]) => k.startsWith("geometry.") && !!v && typeof v === "object" && Array.isArray((v as Record<string, unknown>).bones),
+    );
+    const chosenEntry =
+      (preferredName ? candidates.find(([k]) => k === preferredName) : undefined) ?? candidates[0];
+    if (!chosenEntry) return undefined;
+    const chosen = chosenEntry[1] as Record<string, unknown>;
+    if (typeof chosen.texturewidth === "number" && chosen.texturewidth > 0) texW = chosen.texturewidth;
+    if (typeof chosen.textureheight === "number" && chosen.textureheight > 0) texH = chosen.textureheight;
+    rawBones = chosen.bones as unknown[];
+  }
+
+  if (!rawBones || rawBones.length === 0 || rawBones.length > 128) return undefined;
+
+  let totalCubes = 0;
+  const bones: ActorGeometry["bones"] = [];
+  for (const rawBone of rawBones) {
+    if (!rawBone || typeof rawBone !== "object") continue;
+    const b = rawBone as Record<string, unknown>;
+    if (typeof b.name !== "string" || !b.name) continue;
+    const cubes: NonNullable<ActorGeometry["bones"][number]["cubes"]> = [];
+    if (Array.isArray(b.cubes)) {
+      for (const rawCube of b.cubes) {
+        if (++totalCubes > 512) return undefined;
+        if (!rawCube || typeof rawCube !== "object") continue;
+        const c = rawCube as Record<string, unknown>;
+        const origin = asVec3(c.origin);
+        const size = asVec3(c.size);
+        if (!origin || !size) continue;
+        let uv: NonNullable<ActorGeometry["bones"][number]["cubes"]>[number]["uv"];
+        const uv2 = asVec2(c.uv);
+        if (uv2) {
+          uv = uv2;
+        } else if (c.uv && typeof c.uv === "object" && !Array.isArray(c.uv)) {
+          const faceMap: Record<string, { uv: [number, number]; uv_size?: [number, number] }> = {};
+          for (const [face, faceVal] of Object.entries(c.uv as Record<string, unknown>)) {
+            if (!faceVal || typeof faceVal !== "object") continue;
+            const fv = faceVal as Record<string, unknown>;
+            const fuv = asVec2(fv.uv);
+            if (!fuv) continue;
+            const fsize = asVec2(fv.uv_size);
+            faceMap[face] = fsize ? { uv: fuv, uv_size: fsize } : { uv: fuv };
+          }
+          if (Object.keys(faceMap).length > 0) uv = faceMap;
+        }
+        cubes.push({
+          origin,
+          size,
+          uv,
+          inflate: typeof c.inflate === "number" && Number.isFinite(c.inflate) ? c.inflate : undefined,
+          pivot: asVec3(c.pivot),
+          rotation: asVec3(c.rotation),
+          mirror: typeof c.mirror === "boolean" ? c.mirror : undefined,
+        });
+      }
+    }
+    bones.push({
+      name: b.name,
+      parent: typeof b.parent === "string" && b.parent ? b.parent : undefined,
+      pivot: asVec3(b.pivot),
+      rotation: asVec3(b.rotation),
+      bind_pose_rotation: asVec3(b.bind_pose_rotation),
+      mirror: typeof b.mirror === "boolean" ? b.mirror : undefined,
+      inflate: typeof b.inflate === "number" && Number.isFinite(b.inflate) ? b.inflate : undefined,
+      neverRender: typeof b.neverRender === "boolean" ? b.neverRender : undefined,
+      cubes,
+    });
+  }
+
+  return bones.length > 0 && totalCubes > 0 ? { width: texW, height: texH, bones } : undefined;
+}
 
 function humanoid(slim: boolean, legacy: boolean): ActorGeometry {
   type Part = [string, [number, number, number], [number, number, number], [number, number, number], [number, number], [number, number]];
@@ -35,10 +182,50 @@ const ARMOR_SLOTS = {
   feet: ["leftLeg", "rightLeg"],
 } as const;
 
-export function actorArmor(item: string, slot: keyof typeof ARMOR_SLOTS) {
-  const match = /^minecraft:(leather|chainmail|iron|golden|diamond|netherite|turtle)_(helmet|chestplate|leggings|boots)$/.exec(item);
-  if (!match) return;
-  const material = ({ leather: "leather", chainmail: "chain", golden: "gold" } as Record<string, string>)[match[1]] ?? match[1];
+export type ArmorSlotName = keyof typeof ARMOR_SLOTS;
+
+export function armorTextureInfo(
+  item: string,
+  slot: ArmorSlotName,
+): { texture: string; isLeather: boolean; isElytra: boolean } | undefined {
+  const clean = item.replace(/^minecraft:/, "");
+  if (clean === "elytra" && slot === "torso") {
+    return { texture: "/mc-textures/models/armor/elytra.png", isLeather: false, isElytra: true };
+  }
+  const match = /^(leather|chainmail|iron|golden|diamond|netherite|turtle)_(helmet|chestplate|leggings|boots)$/.exec(clean);
+  if (!match) return undefined;
+  const rawMat = match[1];
+  const material = ({ leather: "leather", chainmail: "chain", golden: "gold" } as Record<string, string>)[rawMat] ?? rawMat;
+  const isLeggings = slot === "legs";
+  return {
+    texture: `/mc-textures/models/armor/${material}_${isLeggings ? 2 : 1}.png`,
+    isLeather: rawMat === "leather",
+    isElytra: false,
+  };
+}
+
+export function actorArmor(item: string, slot: ArmorSlotName) {
+  const info = armorTextureInfo(item, slot);
+  if (!info) return;
+  if (info.isElytra) {
+    return {
+      texture: info.texture,
+      geometry: {
+        width: 64,
+        height: 32,
+        bones: [
+          {
+            name: "body",
+            pivot: [0, 24, 0] as [number, number, number],
+            cubes: [
+              { origin: [-9, 4, 2] as [number, number, number], size: [10, 20, 2] as [number, number, number], uv: [22, 0] as [number, number] },
+              { origin: [-1, 4, 2] as [number, number, number], size: [10, 20, 2] as [number, number, number], uv: [22, 0] as [number, number], mirror: true },
+            ],
+          },
+        ],
+      },
+    };
+  }
   const isLeggings = slot === "legs";
   const bones = humanoid(false, true).bones
     .filter((bone) => (ARMOR_SLOTS[slot] as readonly string[]).includes(bone.name))
@@ -50,22 +237,65 @@ export function actorArmor(item: string, slot: keyof typeof ARMOR_SLOTS) {
       })),
     }));
   return {
-    texture: `/mc-textures/models/armor/${material}_${isLeggings ? 2 : 1}.png`,
+    texture: info.texture,
     geometry: { width: 64, height: 32, bones },
   };
 }
 
-function buildSkin(texture: THREE.Texture, slim: boolean, legacy: boolean) {
+function buildSkin(
+  texture: THREE.Texture,
+  slim: boolean,
+  legacy: boolean,
+  customGeometry?: ActorGeometry,
+  cape?: { texture: THREE.Texture; width: number; height: number },
+) {
   texture.magFilter = THREE.NearestFilter;
   texture.minFilter = THREE.NearestFilter;
   texture.colorSpace = THREE.SRGBColorSpace;
-  const { model, material } = buildActorModel(humanoid(slim, legacy), texture);
+  const geometry = customGeometry ?? humanoid(slim, legacy);
+  const { model, material } = buildActorModel(geometry, texture);
+
+  let capeMaterial: THREE.Material | undefined;
+  let capeTexture: THREE.Texture | undefined;
+  if (cape) {
+    capeTexture = cape.texture;
+    capeTexture.magFilter = THREE.NearestFilter;
+    capeTexture.minFilter = THREE.NearestFilter;
+    capeTexture.colorSpace = THREE.SRGBColorSpace;
+    const capeGeo: ActorGeometry = {
+      width: cape.width,
+      height: cape.height,
+      bones: [
+        {
+          name: "cape",
+          pivot: [0, 24, 2],
+          cubes: [{ origin: [-5, 8, 2], size: [10, 16, 1], uv: [0, 0] }],
+        },
+      ],
+    };
+    const builtCape = buildActorModel(capeGeo, capeTexture);
+    capeMaterial = builtCape.material;
+    const capeBone = builtCape.model.getObjectByName("cape");
+    if (capeBone) {
+      // Place cape at upper back of body (local coords: 1/16 scale in buildActorModel)
+      const bodyBone = model.getObjectByName("body");
+      if (bodyBone) {
+        capeBone.position.set(0, 12, 2);
+        bodyBone.add(capeBone);
+      } else {
+        model.add(builtCape.model);
+      }
+    }
+  }
+
   return {
     model,
     dispose() {
       model.traverse((object) => { if (object instanceof THREE.Mesh) object.geometry.dispose(); });
       material.dispose();
       texture.dispose();
+      capeMaterial?.dispose();
+      capeTexture?.dispose();
     },
   };
 }
@@ -79,7 +309,29 @@ function fromServer(skin: SkinPayload) {
   const texture = new THREE.DataTexture(data, width, height);
   texture.flipY = true;
   texture.needsUpdate = true;
-  return buildSkin(texture, !!skin.slim_arms, height === width / 2);
+
+  const customGeometry = parseCustomSkinGeometry(
+    skin.skin_geometry_json,
+    skin.skin_resource_patch_json,
+    width,
+    height,
+  );
+
+  let cape: { texture: THREE.Texture; width: number; height: number } | undefined;
+  if (skin.cape_rgba_base64 && skin.cape_width && skin.cape_height) {
+    const cw = skin.cape_width;
+    const ch = skin.cape_height;
+    const capeRaw = atob(skin.cape_rgba_base64);
+    if (capeRaw.length === cw * ch * 4) {
+      const capeData = Uint8Array.from(capeRaw, (value) => value.charCodeAt(0));
+      const capeTex = new THREE.DataTexture(capeData, cw, ch);
+      capeTex.flipY = true;
+      capeTex.needsUpdate = true;
+      cape = { texture: capeTex, width: cw, height: ch };
+    }
+  }
+
+  return buildSkin(texture, !!skin.slim_arms, height === width / 2, customGeometry, cape);
 }
 
 export class ActorSkins {

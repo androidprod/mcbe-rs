@@ -42,6 +42,7 @@ import { PaperDollRenderer } from "../lib/mc/paperdoll";
 import {
   blockClick,
   blockFace,
+  bridgePlaceTarget,
   lookDirection,
   movementDirection,
   raycast,
@@ -55,12 +56,23 @@ import { PracticeSlime } from "../lib/mc/practiceSlime";
 import { RemoteActors } from "../lib/mc/remoteActors";
 import { WorldRenderer } from "../lib/mc/renderer";
 import { sound } from "../lib/mc/sound";
+import {
+  clearCustomSkin,
+  DEFAULT_SKIN_URL,
+  loadCustomSkin,
+  loadUiSettings,
+  resetUiSettings,
+  saveCustomSkin,
+  saveUiSettings,
+  type StoredCustomSkin,
+} from "../lib/mc/settings";
 import { VoxelWorld, type OnlinePaletteEntry } from "../lib/mc/world";
 import { createFacet, useFacetValue } from "../facet";
 import { formatMinecraftText, type Translations } from "../lib/mc/chatText";
 import { BedrockDebugHud, type DebugPlayerState, type DebugTargetInfo } from "./BedrockDebugHud";
 import { KeybindsSettings } from "./KeybindsSettings";
 import { SurvivalHud } from "./SurvivalHud";
+import { LocatorBar } from "./LocatorBar";
 import { ServerWorldHud } from "./ServerWorldHud";
 import { HotbarSlot, ServerHotbar, formatItemLabel } from "./ServerHotbar";
 import { useMenuGamepad } from "./useMenuGamepad";
@@ -189,6 +201,8 @@ export function MinecraftGame({
   const bodyRef = useRef<PlayerBody | null>(null);
   const worldRendererRef = useRef<WorldRenderer | null>(null);
   const handRef = useRef<FirstPersonHand | null>(null);
+  const localAvatarRef = useRef<LocalAvatar | null>(null);
+  const paperDollRef = useRef<PaperDollRenderer | null>(null);
   const remoteActorsRef = useRef<RemoteActors | null>(null);
   const keysRef = useRef<Keys>({ ...RELEASED_KEYS });
   const sprintToggleRef = useRef(false);
@@ -206,6 +220,7 @@ export function MinecraftGame({
   const hotbarRef = useRef<BlockId[]>([...HOTBAR_BLOCKS]);
   const jumpUntil = useRef(0);
   const onlineTerrain = useRef<{ origin?: [number, number, number] } | null>(null);
+  const appliedTerrainRef = useRef<StatusPayload["terrain"] | null>(null);
 
   const lastLocalSwingAt = useRef(0);
   const externalSwingUntil = useRef(0);
@@ -223,6 +238,7 @@ export function MinecraftGame({
         x: 0,
         y: 0,
         z: 0,
+        yaw: 0,
       }),
     [],
   );
@@ -266,17 +282,26 @@ export function MinecraftGame({
   const [practice, setPractice] = useState(false);
   const [pauseOpen, setPauseOpen] = useState(false);
   const [invOpen, setInvOpen] = useState(false);
+  const [manualContainerOpen, setManualContainerOpen] = useState(false);
   const [pendingForm, setPendingForm] = useState<PendingModalForm | null>(null);
+  const manualUiUntilRef = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
 
-  const [debugHudOpen, setDebugHudOpen] = useState(false);
+  const [initialSettings] = useState(() => loadUiSettings());
+  const [customSkin, setCustomSkin] = useState<StoredCustomSkin | null>(() => loadCustomSkin());
+  const [skinSlimArms, setSkinSlimArms] = useState<boolean>(() => loadCustomSkin()?.slimArms ?? false);
+  const [skinBusy, setSkinBusy] = useState(false);
+  const [skinStatusMsg, setSkinStatusMsg] = useState("");
+  const skinUrlRef = useRef<string>(customSkin?.pngDataUrl ?? DEFAULT_SKIN_URL);
+  const skinFileInputRef = useRef<HTMLInputElement>(null);
+  const [debugHudOpen, setDebugHudOpen] = useState(initialSettings.debugHudOpen);
   const [hudHidden, setHudHidden] = useState(false);
-  const [cameraMode, setCameraMode] = useState<CameraPerspective>("first");
-  const [touchMode, setTouchMode] = useState<TouchMode>("auto");
-  const [touchScale, setTouchScale] = useState(1.0);
-  const [toggleSneakMode, setToggleSneakMode] = useState(false);
-  const [toggleSprintMode, setToggleSprintMode] = useState(false);
+  const [cameraMode, setCameraMode] = useState<CameraPerspective>(initialSettings.cameraMode);
+  const [touchMode, setTouchMode] = useState<TouchMode>(initialSettings.touchMode);
+  const [touchScale, setTouchScale] = useState(initialSettings.touchScale);
+  const [toggleSneakMode, setToggleSneakMode] = useState(initialSettings.toggleSneakMode);
+  const [toggleSprintMode, setToggleSprintMode] = useState(initialSettings.toggleSprintMode);
   const [touchSneaking, setTouchSneaking] = useState(false);
   const [touchSprinting, setTouchSprinting] = useState(false);
   const [practiceAir, setPracticeAir] = useState(300);
@@ -310,18 +335,53 @@ export function MinecraftGame({
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const [busy, setBusy] = useState(false);
-  const [autoJump, setAutoJump] = useState(true);
-  const [showCoords, setShowCoords] = useState(true);
-  const [soundEnabled, setSoundEnabled] = useState(() => sound.getEnabled());
-  const [soundVolume, setSoundVolume] = useState(() => sound.getVolume());
-  const [fov, setFov] = useState(75);
-  const [sensitivity, setSensitivity] = useState(1.0);
+  const [autoJump, setAutoJump] = useState(initialSettings.autoJump);
+  const [showCoords, setShowCoords] = useState(initialSettings.showCoords);
+  const [soundEnabled, setSoundEnabled] = useState(initialSettings.soundEnabled);
+  const [soundVolume, setSoundVolume] = useState(initialSettings.soundVolume);
+  const [fov, setFov] = useState(initialSettings.fov);
+  const [sensitivity, setSensitivity] = useState(initialSettings.sensitivity);
+
+  useEffect(() => {
+    sound.setEnabled(soundEnabled);
+    sound.setVolume(soundVolume);
+  }, [soundEnabled, soundVolume]);
+
+  useEffect(() => {
+    saveUiSettings({
+      autoJump,
+      showCoords,
+      debugHudOpen,
+      cameraMode,
+      touchMode,
+      touchScale,
+      toggleSneakMode,
+      toggleSprintMode,
+      soundEnabled,
+      soundVolume,
+      fov,
+      sensitivity,
+    });
+  }, [
+    autoJump,
+    showCoords,
+    debugHudOpen,
+    cameraMode,
+    touchMode,
+    touchScale,
+    toggleSneakMode,
+    toggleSprintMode,
+    soundEnabled,
+    soundVolume,
+    fov,
+    sensitivity,
+  ]);
   const inputBlocked =
     pauseOpen ||
     invOpen ||
     settingsOpen ||
     chatOpen ||
-    Boolean(status?.open_container?.open) ||
+    Boolean(manualContainerOpen && status?.open_container?.open) ||
     Boolean(pendingForm);
   useMenuGamepad(shellRef, () => {
     if (playing && !inputBlocked) setPauseOpen(true);
@@ -411,6 +471,138 @@ export function MinecraftGame({
     if (label) setHeldLabel(label);
   }, []);
 
+  const applySkinToModels = useCallback((url: string, slim?: boolean) => {
+    skinUrlRef.current = url;
+    handRef.current?.setSkinUrl(url);
+    localAvatarRef.current?.setSkinUrl(url);
+    paperDollRef.current?.setSkinUrl(url);
+    if (typeof slim === "boolean") {
+      localAvatarRef.current?.setSlimArms(slim);
+      paperDollRef.current?.setSlimArms(slim);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!client.getSkin) return;
+    void client.getSkin().then((info) => {
+      if (!active || !info) return;
+      if (info.custom && info.png_data_url) {
+        const stored: StoredCustomSkin = {
+          pngDataUrl: info.png_data_url,
+          width: info.width,
+          height: info.height,
+          slimArms: Boolean(info.slim_arms),
+        };
+        saveCustomSkin(stored);
+        setCustomSkin(stored);
+        setSkinSlimArms(stored.slimArms);
+        applySkinToModels(stored.pngDataUrl);
+      } else if (!info.custom) {
+        clearCustomSkin();
+        setCustomSkin(null);
+        setSkinSlimArms(false);
+        applySkinToModels(DEFAULT_SKIN_URL);
+      }
+    }).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [applySkinToModels, client]);
+
+  const handleSkinUpload = useCallback(async (file: File) => {
+    setSkinBusy(true);
+    setSkinStatusMsg("");
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ""));
+        reader.onerror = () => reject(new Error("スキン画像の読み込みに失敗しました"));
+        reader.readAsDataURL(file);
+      });
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("有効な PNG 画像ではありません"));
+        el.src = dataUrl;
+      });
+      const width = img.naturalWidth;
+      const height = img.naturalHeight;
+      if ((width !== 64 && width !== 128) || (height !== width && height !== width / 2)) {
+        throw new Error(`スキンサイズは 64×64 / 64×32 / 128×128 の PNG にしてください (現在: ${width}×${height})`);
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas の初期化に失敗しました");
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+      const rgba = ctx.getImageData(0, 0, width, height).data;
+      let binary = "";
+      for (let i = 0; i < rgba.length; i += 0x8000) {
+        binary += String.fromCharCode(...rgba.subarray(i, i + 0x8000));
+      }
+      const rgbaBase64 = btoa(binary);
+      const normalizedPng = canvas.toDataURL("image/png");
+      const stored: StoredCustomSkin = {
+        pngDataUrl: normalizedPng,
+        width,
+        height,
+        slimArms: skinSlimArms,
+      };
+      saveCustomSkin(stored);
+      setCustomSkin(stored);
+      applySkinToModels(normalizedPng);
+      if (client.setSkin) {
+        const res = await client.setSkin({
+          width,
+          height,
+          slim_arms: skinSlimArms,
+          rgba_base64: rgbaBase64,
+          png_data_url: normalizedPng,
+          reconnect_if_connected: true,
+        });
+        setSkinStatusMsg(
+          res.reconnected
+            ? "スキンを永久保存し、サーバーへ再接続して反映しました"
+            : "スキンを永久保存しました（次回接続時にサーバーへ反映されます）",
+        );
+      } else {
+        setSkinStatusMsg("スキンをローカルに保存しました");
+      }
+    } catch (err) {
+      setSkinStatusMsg(err instanceof Error ? err.message : "スキン変更に失敗しました");
+    } finally {
+      setSkinBusy(false);
+    }
+  }, [applySkinToModels, client, skinSlimArms]);
+
+  const handleResetSkin = useCallback(async () => {
+    setSkinBusy(true);
+    setSkinStatusMsg("");
+    try {
+      clearCustomSkin();
+      setCustomSkin(null);
+      setSkinSlimArms(false);
+      applySkinToModels(DEFAULT_SKIN_URL);
+      if (client.resetSkin) {
+        const res = await client.resetSkin();
+        setSkinStatusMsg(
+          res.reconnected
+            ? "デフォルトスキンに戻し、サーバーへ再接続して反映しました"
+            : "デフォルトスキンに戻しました",
+        );
+      } else {
+        setSkinStatusMsg("デフォルトスキンに戻しました");
+      }
+    } catch (err) {
+      setSkinStatusMsg(err instanceof Error ? err.message : "スキンリセットに失敗しました");
+    } finally {
+      setSkinBusy(false);
+    }
+  }, [applySkinToModels, client]);
+
   const sendCommand = useCallback(
     async (cmd: Command) => {
       const isLifecycle =
@@ -422,9 +614,11 @@ export function MinecraftGame({
       try {
         const result = await client.sendCommand(cmd);
         if (cmd.op === "chat") {
+          manualUiUntilRef.current = performance.now() + 3000;
           setChatInput("");
           appendLog(`You: ${cmd.text}`);
         } else if (cmd.op === "disconnect") {
+          setManualContainerOpen(false);
           statusFacet.set({ connected: false, loaded_sub_chunks: 0, terrain: null });
           externalMotionRef.current = null;
           worldTimeRef.current = null;
@@ -521,6 +715,7 @@ export function MinecraftGame({
     const terrainCache = new Map<string, NonNullable<StatusPayload["terrain"]>>();
     let lastTerrainKey = "";
     let terrainFetchInFlight = false;
+    let terrainEpoch = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const terrainAnchor = (coord: number) => Math.floor((Math.floor(coord) + 4) / 8) * 8;
     const terrainKeyFor = (obs: StatusPayload) => {
@@ -541,12 +736,20 @@ export function MinecraftGame({
         return;
       }
       terrainFetchInFlight = true;
+      const fetchEpoch = terrainEpoch;
+      let refetchAfter = false;
       const fetchTerrain = client.getTerrainBinary
         ? client.getTerrainBinary()
         : client.getTerrain();
       void fetchTerrain
         .then((terrain) => {
           if (!active || !terrain) return;
+          if (fetchEpoch !== terrainEpoch) {
+            // A block_updated or sub-chunk update arrived while /terrain.bin was in flight.
+            // Do not overwrite fresher live edits with a stale snapshot or cache it.
+            refetchAfter = true;
+            return;
+          }
           lastTerrainKey = key;
           if (terrainCache.size >= 64) {
             const oldest = terrainCache.keys().next().value;
@@ -558,6 +761,10 @@ export function MinecraftGame({
         .catch(() => {})
         .finally(() => {
           terrainFetchInFlight = false;
+          if (active && refetchAfter) {
+            const latest = statusFacet.get();
+            if (latest?.connected) maybeFetchBinaryTerrain(latest, true);
+          }
         });
     };
     const language = new AbortController();
@@ -568,11 +775,64 @@ export function MinecraftGame({
     }).catch(() => { /* Built-in translations still cover common messages. */ });
 
     let obsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastResyncAt = 0;
+    let containerReqSeq = 0;
+    const invalidateTerrainCacheAt = (wx: number, wy: number, wz: number) => {
+      for (const [key, cached] of terrainCache.entries()) {
+        const origin = cached.origin;
+        const layers = cached.layers;
+        if (!origin || !layers?.length) {
+          terrainCache.delete(key);
+          continue;
+        }
+        const sizeY = layers.length;
+        const sizeZ = layers[0]?.length ?? 0;
+        const sizeX = layers[0]?.[0]?.length ?? 0;
+        if (
+          wx >= origin[0] &&
+          wx < origin[0] + sizeX &&
+          wy >= origin[1] &&
+          wy < origin[1] + sizeY &&
+          wz >= origin[2] &&
+          wz < origin[2] + sizeZ
+        ) {
+          terrainCache.delete(key);
+        }
+      }
+    };
+    const syncExternalMotionFromStatus = (obs: StatusPayload, force = false) => {
+      if (!obs.connected) return;
+      const feet = obs.predicted_feet ?? (obs.server_eye ? [obs.server_eye[0], obs.server_eye[1] - STANDING_EYE, obs.server_eye[2]] : null);
+      const rot = obs.rotation;
+      if (!feet || !feet.every(Number.isFinite) || !rot || !rot.every(Number.isFinite)) return;
+      const now = performance.now();
+      const prev = externalMotionRef.current;
+      if (!force && prev && now - prev.at < 600) return;
+      const changed = !prev ||
+        Math.abs(prev.feet[0] - feet[0]) > 1e-3 ||
+        Math.abs(prev.feet[1] - feet[1]) > 1e-3 ||
+        Math.abs(prev.feet[2] - feet[2]) > 1e-3 ||
+        Math.abs(prev.rotation[0] - rot[0]) > 0.05 ||
+        Math.abs(prev.rotation[1] - rot[1]) > 0.05;
+      externalMotionRef.current = {
+        feet: [feet[0], feet[1], feet[2]],
+        rotation: [rot[0], rot[1]],
+        on_ground: prev?.on_ground ?? true,
+        sprinting: prev?.sprinting ?? false,
+        sneaking: prev?.sneaking ?? false,
+        at: changed ? now : (prev?.at ?? 0),
+      };
+    };
     const refreshObservation = () => {
       const fetchObs = client.getObservation ? client.getObservation() : client.getStatus();
       void fetchObs.then((obs) => {
         if (!active) return;
+        if (!obs.open_container?.open) {
+          containerReqSeq += 1;
+          setManualContainerOpen(false);
+        }
         statusFacet.set((prev) => prev ? { ...prev, ...obs, terrain: obs.terrain ?? prev.terrain } : obs);
+        syncExternalMotionFromStatus(obs, false);
       }).catch(() => {});
     };
     const scheduleObservationRefresh = () => {
@@ -583,10 +843,51 @@ export function MinecraftGame({
       }, 50);
     };
     const refreshContainer = () => {
+      const seq = ++containerReqSeq;
       void client.sendCommand({ op: "get_container" }).then((container) => {
-        if (!active || !container || typeof container !== "object") return;
+        if (!active || seq !== containerReqSeq || !container || typeof container !== "object") return;
         statusFacet.set((prev) => prev ? { ...prev, open_container: container as StatusPayload["open_container"] } : prev);
       }).catch(() => {});
+    };
+    const resyncSession = async (forceTerrain = true) => {
+      if (!active) return;
+      const now = performance.now();
+      if (forceTerrain && now - lastResyncAt < 400) return;
+      if (forceTerrain) {
+        lastResyncAt = now;
+        terrainCache.clear();
+      }
+      try {
+        const next = client.getObservation
+          ? await client.getObservation()
+          : await client.getStatus();
+        if (!active) return;
+        if (!next.open_container?.open) {
+          containerReqSeq += 1;
+          setManualContainerOpen(false);
+        }
+        statusFacet.set((prev) =>
+          prev
+            ? { ...prev, ...next, terrain: next.terrain ?? prev.terrain }
+            : next,
+        );
+        syncExternalMotionFromStatus(next, forceTerrain);
+        if (!next.terrain && next.connected) {
+          maybeFetchBinaryTerrain(next, forceTerrain);
+        }
+        if (typeof next.last_server_time === "number" && (forceTerrain || !worldTimeRef.current)) {
+          worldTimeRef.current = { baseTicks: next.last_server_time, receivedAt: performance.now() };
+        }
+        if (forceTerrain && next.open_container?.open) {
+          refreshContainer();
+        }
+        networkErrFacet.set("");
+      } catch (err) {
+        if (!active) return;
+        networkErrFacet.set(
+          err instanceof Error ? err.message : "Server unreachable",
+        );
+      }
     };
 
     const unsub = client.subscribeEvents((event: SessionEventDto) => {
@@ -606,9 +907,12 @@ export function MinecraftGame({
           blockStates.clear();
           terrainCache.clear();
           lastTerrainKey = "";
+          terrainEpoch += 1;
+          containerReqSeq += 1;
+          setManualContainerOpen(false);
           setPendingForm(null);
           appendLog(`Disconnected (code ${event.reason_code}): ${event.message ?? ""}`);
-          statusFacet.set((prev) => prev ? { ...prev, connected: false, terrain: null } : prev);
+          statusFacet.set((prev) => prev ? { ...prev, connected: false, terrain: null, open_container: { open: false } } : prev);
           externalMotionRef.current = null;
           break;
         case "status_changed":
@@ -617,9 +921,11 @@ export function MinecraftGame({
             blockStates.clear();
             terrainCache.clear();
             lastTerrainKey = "";
+            containerReqSeq += 1;
+            setManualContainerOpen(false);
             setPendingForm(null);
             statusFacet.set((prev) =>
-              prev ? { ...prev, connected: false, terrain: null } : prev,
+              prev ? { ...prev, connected: false, terrain: null, open_container: { open: false } } : prev,
             );
             externalMotionRef.current = null;
           }
@@ -628,6 +934,8 @@ export function MinecraftGame({
           statusFacet.set((prev) => (prev ? { ...prev, phase: event.phase } : prev));
           break;
         case "sub_chunks_received":
+          terrainCache.clear();
+          terrainEpoch += 1;
           statusFacet.set((prev) => {
             if (!prev) return prev;
             const next = { ...prev, loaded_sub_chunks: event.loaded_sub_chunks };
@@ -640,6 +948,7 @@ export function MinecraftGame({
           blockStates.clear();
           terrainCache.clear();
           lastTerrainKey = "";
+          terrainEpoch += 1;
           statusFacet.set((prev) =>
             prev ? { ...prev, terrain: null, loaded_sub_chunks: 0 } : prev,
           );
@@ -662,10 +971,15 @@ export function MinecraftGame({
           if (statusFacet.get()?.open_container?.open) refreshContainer();
           break;
         case "container_opened":
-          setInvOpen(false);
-          refreshContainer();
+          if (performance.now() <= manualUiUntilRef.current) {
+            setInvOpen(false);
+            setManualContainerOpen(true);
+            refreshContainer();
+          }
           break;
         case "container_closed":
+          containerReqSeq += 1;
+          setManualContainerOpen(false);
           statusFacet.set((prev) => prev ? { ...prev, open_container: { open: false } } : prev);
           break;
         case "container_data_updated":
@@ -684,8 +998,10 @@ export function MinecraftGame({
           });
           break;
         case "modal_form_requested":
-          setInvOpen(false);
-          setPendingForm({ form_id: event.form_id, form_json: event.form_json });
+          if (performance.now() <= manualUiUntilRef.current) {
+            setInvOpen(false);
+            setPendingForm({ form_id: event.form_id, form_json: event.form_json });
+          }
           break;
         case "modal_forms_closed":
           setPendingForm(null);
@@ -699,7 +1015,7 @@ export function MinecraftGame({
         case "item_picked_up":
           scheduleObservationRefresh();
           break;
-        case "motion_updated":
+        case "motion_updated": {
           externalMotionRef.current = {
             feet: event.feet,
             rotation: event.rotation,
@@ -708,6 +1024,17 @@ export function MinecraftGame({
             sneaking: event.sneaking,
             at: performance.now(),
           };
+          const live = statusFacet.get();
+          if (live?.connected && event.feet.every(Number.isFinite)) {
+            const nextKey = `${terrainAnchor(event.feet[0])},${terrainAnchor(event.feet[1])},${terrainAnchor(event.feet[2])}:${live.loaded_sub_chunks ?? 0}`;
+            if (nextKey !== lastTerrainKey) {
+              maybeFetchBinaryTerrain({ ...live, predicted_feet: event.feet });
+            }
+          }
+          break;
+        }
+        case "events_lagged":
+          void resyncSession(true);
           break;
         case "local_swing":
           if (performance.now() - lastLocalSwingAt.current > 180) {
@@ -726,6 +1053,8 @@ export function MinecraftGame({
           remoteActorsRef.current?.die(event.runtime_id, performance.now());
           break;
         case "block_updated": {
+          terrainEpoch += 1;
+          invalidateTerrainCacheAt(event.x, event.y, event.z);
           const terrain = onlineTerrain.current;
           const renderer = worldRendererRef.current;
           if (!terrain?.origin || !renderer) break;
@@ -793,27 +1122,7 @@ export function MinecraftGame({
 
     async function poll() {
       try {
-        const next = client.getObservation
-          ? await client.getObservation()
-          : await client.getStatus();
-        if (!active) return;
-        statusFacet.set((prev) =>
-          prev
-            ? { ...prev, ...next, terrain: next.terrain ?? prev.terrain }
-            : next,
-        );
-        if (!next.terrain && next.connected) {
-          maybeFetchBinaryTerrain(next);
-        }
-        if (typeof next.last_server_time === "number" && !worldTimeRef.current) {
-          worldTimeRef.current = { baseTicks: next.last_server_time, receivedAt: performance.now() };
-        }
-        networkErrFacet.set("");
-      } catch (err) {
-        if (!active) return;
-        networkErrFacet.set(
-          err instanceof Error ? err.message : "Server unreachable",
-        );
+        await resyncSession(false);
       } finally {
         if (active) {
           timer = setTimeout(poll, document.hidden ? 2500 : 800);
@@ -821,12 +1130,29 @@ export function MinecraftGame({
       }
     }
 
+    const handleResume = () => {
+      if (!active || document.hidden) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      void resyncSession(true).finally(() => {
+        if (active && !timer) {
+          timer = setTimeout(poll, document.hidden ? 2500 : 800);
+        }
+      });
+    };
+    document.addEventListener("visibilitychange", handleResume);
+    window.addEventListener("focus", handleResume);
+
     void poll();
 
     return () => {
       active = false;
       language.abort();
       unsub();
+      document.removeEventListener("visibilitychange", handleResume);
+      window.removeEventListener("focus", handleResume);
       if (obsRefreshTimer) clearTimeout(obsRefreshTimer);
       if (timer) clearTimeout(timer);
     };
@@ -840,6 +1166,7 @@ export function MinecraftGame({
 
     world.resetOnlineTerrain();
     onlineTerrain.current = null;
+    appliedTerrainRef.current = null;
     const spawn = world.spawnPoint();
     const body: PlayerBody = {
       pos: { x: spawn.x, y: spawn.y, z: spawn.z },
@@ -891,15 +1218,22 @@ export function MinecraftGame({
 
     const hand = new FirstPersonHand();
     handRef.current = hand;
+    hand.setSkinUrl(skinUrlRef.current);
     hand.resize(host.clientWidth, host.clientHeight);
     scene.add(camera);
 
     const localAvatar = new LocalAvatar();
+    localAvatarRef.current = localAvatar;
+    localAvatar.setSkinUrl(skinUrlRef.current);
+    localAvatar.setSlimArms(skinSlimArms);
     scene.add(localAvatar.group);
 
     let paperDoll: PaperDollRenderer | null = null;
     if (paperDollCanvasRef.current) {
       paperDoll = new PaperDollRenderer(paperDollCanvasRef.current);
+      paperDollRef.current = paperDoll;
+      paperDoll.setSkinUrl(skinUrlRef.current);
+      paperDoll.setSlimArms(skinSlimArms);
     }
 
     const onResize = () => {
@@ -1003,7 +1337,13 @@ export function MinecraftGame({
     const triggerUse = () => {
       if (viewOptions.current.inputBlocked) return;
       const now = performance.now();
-      const { block, remoteId } = getTarget();
+      const { block: rawBlock, remoteId } = getTarget();
+      const feetBlockY = Math.floor(body.pos.y - (body.eyeHeight ?? STANDING_EYE) - 0.05);
+      const bridgeFallback =
+        !rawBlock || (rawBlock.distance > 3.2 && rawBlock.y < feetBlockY)
+          ? bridgePlaceTarget(world, body)
+          : null;
+      const block = bridgeFallback ?? rawBlock;
       if (practice && block && (block.nx || block.ny || block.nz)) {
         const blockId = hotbarRef.current[slotRef.current] ?? 1;
         const nx = block.x + block.nx;
@@ -1026,6 +1366,7 @@ export function MinecraftGame({
       if (requested && requested.until > now && requested.slot !== curSlot) return;
 
       if (remoteId) {
+        manualUiUntilRef.current = now + 3000;
         void sendCommand({ op: "interact_actor", runtime_id: remoteId });
         swing(now);
         return;
@@ -1038,32 +1379,40 @@ export function MinecraftGame({
             blockByName(placeTargetName ?? undefined) !== AIR ||
             isCatalogBlockName(placeTargetName)),
       );
-      if (block && origin && live.can_mine && isPlaceableBlock) {
-        const face = blockFace(block);
+      const placeBlockHit = isPlaceableBlock ? block : rawBlock;
+      if (placeBlockHit && origin && live.can_mine && isPlaceableBlock) {
+        const face = blockFace(placeBlockHit);
         if (face === null) return;
         const [ox, oy, oz] = world.botOrigin;
+        manualUiUntilRef.current = now + 3000;
         void sendCommand({
           op: "place_block",
-          position: [block.x + origin[0] - ox, block.y + origin[1] - oy, block.z + origin[2] - oz],
+          position: [
+            placeBlockHit.x + origin[0] - ox,
+            placeBlockHit.y + origin[1] - oy,
+            placeBlockHit.z + origin[2] - oz,
+          ],
           face,
-          click: blockClick(block, body.pos, body.yaw, body.pitch),
+          click: blockClick(placeBlockHit, body.pos, body.yaw, body.pitch),
           slot: curSlot,
         });
         swing(now);
         sound.playPlace(resolveBlockVisual(placeTargetName).sound);
-      } else if (block && origin) {
-        const face = blockFace(block);
+      } else if (rawBlock && origin) {
+        const face = blockFace(rawBlock);
         if (face === null) return;
         const [ox, oy, oz] = world.botOrigin;
+        manualUiUntilRef.current = now + 3000;
         void sendCommand({
           op: "use_item",
           slot: curSlot,
-          position: [block.x + origin[0] - ox, block.y + origin[1] - oy, block.z + origin[2] - oz],
+          position: [rawBlock.x + origin[0] - ox, rawBlock.y + origin[1] - oy, rawBlock.z + origin[2] - oz],
           face,
-          click: blockClick(block, body.pos, body.yaw, body.pitch),
+          click: blockClick(rawBlock, body.pos, body.yaw, body.pitch),
         });
         swing(now);
       } else if (equipped) {
+        manualUiUntilRef.current = now + 3000;
         void sendCommand({ op: "use_item", slot: curSlot });
         swing(now);
       }
@@ -1247,51 +1596,51 @@ export function MinecraftGame({
       const userLooking = (lockedRef.current || touchActiveRef.current) && now - lastMouseMoveAt < 250;
       const userControlling = userMoving || userLooking || sneaking || Boolean(jumpRequest);
 
-      if (practice || driveReady) {
-        if (practice || userControlling || wasUserActive) {
-          const fixedStep = 1 / 120;
-          physicsTime += dt;
-          while (physicsTime >= fixedStep) {
-            const jumped = stepPlayer(world, body, {
-              forward,
-              strafe,
-              jump: jumpHeldInWaterOrClimb || (jumpUntil.current !== 0 && jumpRequest !== 0),
-              sneak: sneaking,
-              sprint: sprinting,
-            }, fixedStep);
-            if (jumped) jumpUntil.current = 0;
-            physicsTime -= fixedStep;
-          }
-        } else {
-          physicsTime = 0;
-          // Mirror external AI / API motion smoothly when WebUI user is idle
-          const ext = externalMotionRef.current;
-          const origin = onlineTerrain.current?.origin;
-          const [ox, oy, oz] = world.botOrigin;
-          if (ext && origin) {
-            const tx = ext.feet[0] - origin[0] + ox;
-            const ty = ext.feet[1] - origin[1] + oy + 1.62;
-            const tz = ext.feet[2] - origin[2] + oz;
-            const lerpAlpha = 1 - Math.exp(-16 * dt);
-            if (Math.hypot(tx - body.pos.x, ty - body.pos.y, tz - body.pos.z) > 4) {
-              body.pos = { x: tx, y: ty, z: tz };
-            } else {
-              body.pos.x += (tx - body.pos.x) * lerpAlpha;
-              body.pos.y += (ty - body.pos.y) * lerpAlpha;
-              body.pos.z += (tz - body.pos.z) * lerpAlpha;
-            }
-            const targetPitch = (-ext.rotation[0] * Math.PI) / 180;
-            const targetYaw = ((180 - ext.rotation[1]) * Math.PI) / 180;
+      if (practice || (driveReady && (userControlling || wasUserActive))) {
+        const fixedStep = 1 / 120;
+        physicsTime += dt;
+        while (physicsTime >= fixedStep) {
+          const jumped = stepPlayer(world, body, {
+            forward,
+            strafe,
+            jump: jumpHeldInWaterOrClimb || (jumpUntil.current !== 0 && jumpRequest !== 0),
+            sneak: sneaking,
+            sprint: sprinting,
+          }, fixedStep);
+          if (jumped) jumpUntil.current = 0;
+          physicsTime -= fixedStep;
+        }
+      } else if (!practice && serverReady) {
+        physicsTime = 0;
+        // Mirror external AI / MCP / API motion smoothly when WebUI user is idle
+        const ext = externalMotionRef.current;
+        const origin = onlineTerrain.current?.origin;
+        const [ox, oy, oz] = world.botOrigin;
+        if (ext && origin) {
+          const tx = ext.feet[0] - origin[0] + ox;
+          const ty = ext.feet[1] - origin[1] + oy + STANDING_EYE;
+          const tz = ext.feet[2] - origin[2] + oz;
+          const targetPitch = (-ext.rotation[0] * Math.PI) / 180;
+          const targetYaw = ((180 - ext.rotation[1]) * Math.PI) / 180;
+          const lerpAlpha = 1 - Math.exp(-16 * dt);
+          if (Math.hypot(tx - body.pos.x, ty - body.pos.y, tz - body.pos.z) > 4) {
+            body.pos = { x: tx, y: ty, z: tz };
+            body.yaw = targetYaw;
+            body.pitch = targetPitch;
+          } else {
+            body.pos.x += (tx - body.pos.x) * lerpAlpha;
+            body.pos.y += (ty - body.pos.y) * lerpAlpha;
+            body.pos.z += (tz - body.pos.z) * lerpAlpha;
             const yawDiff = Math.atan2(Math.sin(targetYaw - body.yaw), Math.cos(targetYaw - body.yaw));
             body.yaw += yawDiff * lerpAlpha;
             body.pitch += (targetPitch - body.pitch) * lerpAlpha;
-            body.onGround = ext.on_ground;
-            body.sneaking = ext.sneaking;
-            const aiActive = now - ext.at < 1200;
-            if (aiActive !== lastAiBadge) {
-              lastAiBadge = aiActive;
-              setAiSyncing(aiActive);
-            }
+          }
+          body.onGround = ext.on_ground;
+          body.sneaking = ext.sneaking;
+          const aiActive = now - ext.at < 1200;
+          if (aiActive !== lastAiBadge) {
+            lastAiBadge = aiActive;
+            setAiSyncing(aiActive);
           }
         }
       } else {
@@ -1404,12 +1753,13 @@ export function MinecraftGame({
           : Boolean(externalMotionRef.current?.sneaking);
       const targetFov = keys.zoom ? Math.min(35, baseFov * 0.45) : baseFov + (effectiveSprinting ? 8 : 0);
       currentFov += (targetFov - currentFov) * Math.min(1, dt * 14);
-      const externalDrop = !userControlling && !practice && effectiveSneaking ? 0.35 : 0;
-      sneakDrop += (externalDrop - sneakDrop) * Math.min(1, dt * 14);
-
-      const eyeY = body.pos.y - sneakDrop;
       const eyeHeight = body.eyeHeight ?? STANDING_EYE;
-      const feetY = eyeY - eyeHeight;
+      const baseFeetY = body.pos.y - eyeHeight;
+      const targetSneakDrop = effectiveSneaking ? 0.35 : 0;
+      sneakDrop += (targetSneakDrop - sneakDrop) * Math.min(1, dt * 16);
+
+      const feetY = baseFeetY;
+      const eyeY = feetY + STANDING_EYE - sneakDrop;
       if (activeCamera === "first") {
         camera.position.set(body.pos.x, eyeY, body.pos.z);
         camera.rotation.set(body.pitch, body.yaw, 0, "YXZ");
@@ -1498,7 +1848,12 @@ export function MinecraftGame({
       slime?.update(world, now);
       remoteActors?.update(serverReady ? liveStatus?.actors : undefined, origin, world.botOrigin, dt);
       const { block: currentHit } = getTarget();
-      worldRenderer.setHighlight(currentHit);
+      const feetBlockY = Math.floor(body.pos.y - (body.eyeHeight ?? STANDING_EYE) - 0.05);
+      const highlightHit =
+        currentHit && !(currentHit.distance > 3.2 && currentHit.y < feetBlockY)
+          ? currentHit
+          : bridgePlaceTarget(world, body) ?? currentHit;
+      worldRenderer.setHighlight(highlightHit);
       if (blocked || (!lockedRef.current && !touchActiveRef.current)) {
         leftMouseDown = false;
         miningTarget = null;
@@ -1621,6 +1976,7 @@ export function MinecraftGame({
       hand.update(dt, isMoving, effectiveSprinting);
 
       const swingingNow = now < swingUntil || now < externalSwingUntil.current;
+      localAvatar.setArmor(liveStatus?.inventory?.armor?.map((item) => item?.name ?? null));
       localAvatar.update(dt, {
         visible: activeCamera !== "first",
         feetX: body.pos.x,
@@ -1634,6 +1990,8 @@ export function MinecraftGame({
         isSwinging: swingingNow,
       });
       if (paperDoll) {
+        paperDoll.setArmor(liveStatus?.inventory?.armor?.map((item) => item?.name ?? null));
+        paperDoll.setHeldItems(equipped ?? null, liveStatus?.inventory?.offhand ?? null);
         paperDollDt += dt;
         if (paperDollDt >= 1 / 30) {
           paperDoll.update(paperDollDt, {
@@ -1642,6 +2000,9 @@ export function MinecraftGame({
             isSneaking: effectiveSneaking,
             isOnGround: body.onGround,
             isSwinging: swingingNow,
+            pitch: body.pitch,
+            isSwimming: Boolean(liveStatus?.swimming),
+            isGliding: Boolean(liveStatus?.gliding),
           });
           paperDollDt = 0;
         }
@@ -1653,18 +2014,20 @@ export function MinecraftGame({
       const worldZ = body.pos.z + (origin ? origin[2] - oz : 0);
       const worldFeetY = feetY + (origin ? origin[1] - oy : 0);
 
-      if (now - lastCoordUpdate > 120) {
+      if (now - lastCoordUpdate > 60) {
         lastCoordUpdate = now;
         const next = {
           x: Math.floor(worldX),
           y: Math.floor(worldFeetY),
           z: Math.floor(worldZ),
+          yaw: body.yaw,
         };
         const current = coordsFacet.get();
         if (
           next.x !== current.x ||
           next.y !== current.y ||
-          next.z !== current.z
+          next.z !== current.z ||
+          Math.abs(next.yaw - current.yaw) > 0.015
         ) {
           coordsFacet.set(next);
         }
@@ -1773,7 +2136,9 @@ export function MinecraftGame({
         worldRendererRef.current = null;
       }
       paperDoll?.dispose();
+      if (paperDollRef.current === paperDoll) paperDollRef.current = null;
       localAvatar.dispose();
+      if (localAvatarRef.current === localAvatar) localAvatarRef.current = null;
       hand.dispose();
       slime?.dispose();
       remoteActors?.dispose();
@@ -1807,6 +2172,7 @@ export function MinecraftGame({
     if (!terrain || !layers?.[0]?.[0]?.length) {
       if (previous) {
         onlineTerrain.current = null;
+        appliedTerrainRef.current = null;
         world.resetOnlineTerrain();
         worldRendererRef.current?.markDirty();
         body.pos = world.spawnPoint();
@@ -1816,19 +2182,22 @@ export function MinecraftGame({
       return;
     }
 
-    const changed = world.applyOnlineTerrain({
-      layers,
-      player: terrain.player,
-      cells: terrain.cells,
-      palette: terrain.palette,
-    });
-    if (changed) worldRendererRef.current?.markDirty();
-    if (previous?.origin && terrain.origin) {
-      body.pos.x += previous.origin[0] - terrain.origin[0];
-      body.pos.y += previous.origin[1] - terrain.origin[1];
-      body.pos.z += previous.origin[2] - terrain.origin[2];
+    if (appliedTerrainRef.current !== terrain) {
+      appliedTerrainRef.current = terrain;
+      const changed = world.applyOnlineTerrain({
+        layers,
+        player: terrain.player,
+        cells: terrain.cells,
+        palette: terrain.palette,
+      });
+      if (changed) worldRendererRef.current?.markDirty();
+      if (previous?.origin && terrain.origin) {
+        body.pos.x += previous.origin[0] - terrain.origin[0];
+        body.pos.y += previous.origin[1] - terrain.origin[1];
+        body.pos.z += previous.origin[2] - terrain.origin[2];
+      }
+      onlineTerrain.current = { origin: terrain.origin };
     }
-    onlineTerrain.current = { origin: terrain.origin };
 
     if (!previous || status?.respawning) {
       body.pos = world.spawnPoint();
@@ -2370,6 +2739,13 @@ export function MinecraftGame({
               {status.game_mode !== "creative" && status.game_mode !== "spectator" && (
                 <SurvivalHud vitals={status.vitals} submergedAir={submerged === "water" ? practiceAir : null} />
               )}
+              <LocatorBar
+                playerX={coords.x}
+                playerY={coords.y}
+                playerZ={coords.z}
+                playerYaw={coords.yaw}
+                actors={status.actors}
+              />
               {status.inventory && (
                 <ServerHotbar inventory={status.inventory} onSelect={selectHotbar} disabled={!!status.respawning} />
               )}
@@ -2457,6 +2833,7 @@ export function MinecraftGame({
           open={invOpen}
           inventory={status?.inventory}
           vitals={status?.vitals}
+          skinUrl={customSkin?.pngDataUrl ?? DEFAULT_SKIN_URL}
           disabled={Boolean(status?.respawning)}
           onClose={() => setInvOpen(false)}
           onSelectHotbar={selectHotbar}
@@ -2466,15 +2843,22 @@ export function MinecraftGame({
           onMoveSlot={async (from, to) => {
             await sendCommand({ op: "move_inventory", from, to });
           }}
+          onEquipItem={async (equipSlot, target) => {
+            await sendCommand({ op: "equip_item", slot: equipSlot, ...(target ? { target } : {}) });
+          }}
+          onUnequipItem={async (target, dstSlot) => {
+            await sendCommand({ op: "unequip_item", target, slot: dstSlot });
+          }}
         />
       )}
 
       {!practice && (
         <ContainerDialog
-          container={status?.open_container}
+          container={manualContainerOpen ? status?.open_container : undefined}
           inventory={status?.inventory}
           disabled={Boolean(status?.respawning)}
           onClose={() => {
+            setManualContainerOpen(false);
             void sendCommand({ op: "close_container" }).then((ok) => {
               if (ok) statusFacet.set((prev) => prev ? { ...prev, open_container: { open: false } } : prev);
             });
@@ -2579,6 +2963,71 @@ export function MinecraftGame({
         />
 
         <OrePanel style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <strong style={{ fontSize: 13 }}>スキン設定 (Player Skin / サーバー永久保存)</strong>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <img
+              src={customSkin?.pngDataUrl ?? DEFAULT_SKIN_URL}
+              alt="現在のスキン"
+              style={{
+                width: 48,
+                height: 48,
+                imageRendering: "pixelated",
+                border: "1px solid rgba(255,255,255,0.25)",
+                background: "rgba(0,0,0,0.35)",
+                objectFit: "contain",
+              }}
+            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1 }}>
+              <span style={{ fontSize: 12, color: "var(--ore-text-muted)" }}>
+                {customSkin
+                  ? `カスタムスキン (${customSkin.width}×${customSkin.height}${customSkin.slimArms ? " / スリム" : ""})`
+                  : "デフォルトスキン (droidprod.png)"}
+              </span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <input
+                  ref={skinFileInputRef}
+                  type="file"
+                  accept="image/png"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file) void handleSkinUpload(file);
+                  }}
+                />
+                <OreButton
+                  size="sm"
+                  variant="primary"
+                  disabled={skinBusy}
+                  onClick={() => skinFileInputRef.current?.click()}
+                >
+                  {skinBusy ? "反映中..." : "スキンを変更 (PNG)"}
+                </OreButton>
+                <OreButton
+                  size="sm"
+                  disabled={skinBusy || !customSkin}
+                  onClick={() => void handleResetSkin()}
+                >
+                  デフォルトに戻す
+                </OreButton>
+              </div>
+            </div>
+          </div>
+          <OreToggle
+            checked={skinSlimArms}
+            onChange={(slim) => {
+              setSkinSlimArms(slim);
+              localAvatarRef.current?.setSlimArms(slim);
+              paperDollRef.current?.setSlimArms(slim);
+            }}
+            label="スリム腕モデル (Alex / 3px)"
+          />
+          {skinStatusMsg && (
+            <div style={{ fontSize: 11, color: "var(--ore-text-muted)" }}>{skinStatusMsg}</div>
+          )}
+        </OrePanel>
+
+        <OrePanel style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
           <strong style={{ fontSize: 13 }}>タッチ UI / 操作モード (Touch Controls)</strong>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
             <OreButton
@@ -2665,6 +3114,31 @@ export function MinecraftGame({
         </label>
 
         <KeybindsSettings bindings={keybindings} onChange={setKeybindings} />
+
+        <OreButton
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            const defaults = resetUiSettings();
+            setAutoJump(defaults.autoJump);
+            setShowCoords(defaults.showCoords);
+            setDebugHudOpen(defaults.debugHudOpen);
+            setCameraMode(defaults.cameraMode);
+            setTouchMode(defaults.touchMode);
+            setTouchScale(defaults.touchScale);
+            setToggleSneakMode(defaults.toggleSneakMode);
+            setToggleSprintMode(defaults.toggleSprintMode);
+            setSoundEnabled(defaults.soundEnabled);
+            setSoundVolume(defaults.soundVolume);
+            setFov(defaults.fov);
+            setSensitivity(defaults.sensitivity);
+            if (!practice) {
+              void sendCommand({ op: "set_auto_jump", enabled: defaults.autoJump });
+            }
+          }}
+        >
+          表示・操作設定を初期値に戻す
+        </OreButton>
 
         {onApplyConnectionSettings && (
           <OrePanel style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>

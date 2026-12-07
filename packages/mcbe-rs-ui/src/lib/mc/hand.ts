@@ -14,6 +14,11 @@ export class FirstPersonHand {
   private root = new THREE.Group();
   private itemGroup = new THREE.Group();
   private armMesh: THREE.Mesh | null = null;
+  private armMat: THREE.MeshLambertMaterial | null = null;
+  private sleeveMat: THREE.MeshLambertMaterial | null = null;
+  private sleeveMesh: THREE.Mesh | null = null;
+  private armSkinTex: THREE.Texture | null = null;
+  private armSkinUrl = "";
   private blockMesh: THREE.Mesh | null = null;
   private spriteMesh: THREE.Mesh | null = null;
 
@@ -51,19 +56,59 @@ export class FirstPersonHand {
   private createSteveArm() {
     const geo = new THREE.BoxGeometry(0.13, 0.42, 0.13);
     applySkinUV(geo, { size: [4, 12, 4], base: [40, 16] }, false);
-    const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    new THREE.TextureLoader().load("/mc-textures/entity/droidprod.png", (tex) => {
-      tex.magFilter = THREE.NearestFilter;
-      tex.minFilter = THREE.NearestFilter;
-      tex.colorSpace = THREE.SRGBColorSpace;
-      mat.map = tex;
-      mat.needsUpdate = true;
+    const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, alphaTest: 0.5 });
+
+    const sleeveGeo = new THREE.BoxGeometry(0.146, 0.436, 0.146);
+    applySkinUV(sleeveGeo, { size: [4, 12, 4], base: [40, 32] }, false);
+    const sleeveMat = new THREE.MeshLambertMaterial({
+      color: 0xffffff,
+      alphaTest: 0.5,
+      transparent: true,
+      side: THREE.DoubleSide,
     });
+    const sleeveMesh = new THREE.Mesh(sleeveGeo, sleeveMat);
+    sleeveMesh.visible = false;
+
+    this.armMat = mat;
+    this.sleeveMat = sleeveMat;
+    this.sleeveMesh = sleeveMesh;
     this.armMesh = new THREE.Mesh(geo, mat);
+    this.armMesh.add(sleeveMesh);
     this.armMesh.position.set(0.08, -0.06, 0.05);
     this.armMesh.rotation.set(-0.25, -0.3, 0.3);
     this.armMesh.visible = false;
     this.itemGroup.add(this.armMesh);
+    this.setSkinUrl("/mc-textures/entity/droidprod.png");
+  }
+
+  setSkinUrl(url: string) {
+    const nextUrl = url || "/mc-textures/entity/droidprod.png";
+    if (nextUrl === this.armSkinUrl || !this.armMat || !this.sleeveMat || !this.sleeveMesh) return;
+    this.armSkinUrl = nextUrl;
+    const mat = this.armMat;
+    const sleeveMat = this.sleeveMat;
+    const sleeveMesh = this.sleeveMesh;
+    new THREE.TextureLoader().load(nextUrl, (tex) => {
+      if (this.armSkinUrl !== nextUrl) {
+        tex.dispose();
+        return;
+      }
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      this.armSkinTex?.dispose();
+      this.armSkinTex = tex;
+      mat.map = tex;
+      mat.needsUpdate = true;
+      const legacy = tex.image?.height === tex.image?.width / 2;
+      if (!legacy) {
+        sleeveMat.map = tex;
+        sleeveMat.needsUpdate = true;
+        sleeveMesh.visible = true;
+      } else {
+        sleeveMesh.visible = false;
+      }
+    });
   }
 
   /** Equip either a 3D block or a 2D Bedrock item sprite (or empty Steve arm). */

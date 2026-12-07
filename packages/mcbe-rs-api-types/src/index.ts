@@ -354,6 +354,11 @@ export interface RemoteActorPayload {
   skin_width?: number;
   skin_height?: number;
   slim_arms?: boolean;
+  cape_rgba_base64?: string | null;
+  cape_width?: number | null;
+  cape_height?: number | null;
+  skin_geometry_json?: string | null;
+  skin_resource_patch_json?: string | null;
   dimensions?: [number, number];
   bounding_box?: [number, number, number, number, number, number];
   distance?: number;
@@ -445,7 +450,7 @@ export type Command =
   | { op: "resync_inventory"; wait?: boolean; timeout_ms?: number }
   | { op: "equip_armor"; slot: number; armor_slot?: "head" | "torso" | "legs" | "feet" }
   | { op: "equip_item"; slot?: number; item?: string; target?: EquipTarget; hotbar_slot?: number }
-  | { op: "unequip_item"; target: Exclude<EquipTarget, "main_hand">; slot: number }
+  | { op: "unequip_item"; target: Exclude<EquipTarget, "main_hand">; slot?: number }
   | { op: "craft"; item?: string; recipe_network_id?: number; count?: number; destination_slot?: number; filter?: string }
   | { op: "drop_item"; slot?: number; count?: number; randomly?: boolean }
   | { op: "player_info" | "get_player_inventory"; name?: string; runtime_id?: string }

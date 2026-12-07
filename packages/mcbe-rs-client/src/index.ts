@@ -195,6 +195,27 @@ export interface SessionConfig {
   playerName?: string;
 }
 
+export interface CustomSkinInfo {
+  custom: boolean;
+  path?: string;
+  width: number;
+  height: number;
+  slim_arms: boolean;
+  png_data_url?: string | null;
+  saved?: boolean;
+  cleared?: boolean;
+  reconnected?: boolean;
+}
+
+export interface SetSkinPayload {
+  width: number;
+  height: number;
+  slim_arms: boolean;
+  rgba_base64: string;
+  png_data_url: string;
+  reconnect_if_connected?: boolean;
+}
+
 export interface McbeClient {
   readonly mode: "tauri" | "websocket";
   getStatus(): Promise<StatusPayload>;
@@ -204,6 +225,9 @@ export interface McbeClient {
   getTerrain(): Promise<TerrainPayload | null>;
   getTerrainBinary?(): Promise<TerrainPayload | null>;
   getBlockState(id: number): Promise<BlockStatePayload | null>;
+  getSkin?(): Promise<CustomSkinInfo | null>;
+  setSkin?(skin: SetSkinPayload): Promise<CustomSkinInfo>;
+  resetSkin?(): Promise<CustomSkinInfo>;
   subscribeEvents(handler: (event: SessionEventDto) => void): () => void;
   configureSession?(config: SessionConfig): Promise<void>;
   dispose?(): void;
@@ -360,6 +384,26 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
     }
   }
 
+  function reconnectNowIfDisconnected() {
+    if (disposed || typeof WebSocket === "undefined") return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    void connect();
+  }
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", reconnectNowIfDisconnected);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", reconnectNowIfDisconnected);
+  }
+
   void connect();
 
   async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
@@ -474,6 +518,25 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
         return null;
       }
     },
+    async getSkin() {
+      try {
+        return (await callHttp("/skin")) as CustomSkinInfo;
+      } catch {
+        return null;
+      }
+    },
+    async setSkin(skin: SetSkinPayload) {
+      return (await callHttp("/skin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(skin),
+      })) as CustomSkinInfo;
+    },
+    async resetSkin() {
+      return (await callHttp("/skin", {
+        method: "DELETE",
+      })) as CustomSkinInfo;
+    },
     subscribeEvents(handler) {
       listeners.add(handler);
       return () => {
@@ -484,6 +547,12 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
       if (disposed) return;
       disposed = true;
       lifetime.abort();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", reconnectNowIfDisconnected);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", reconnectNowIfDisconnected);
+      }
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       reconnectTimer = null;
       rejectPending("WebSocket client disposed");

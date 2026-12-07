@@ -1,8 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
-use mcbe_rs_api::{Controller, Login, mcp, web};
+use mcbe_rs_api::{Command, Controller, Login, mcp, web};
 use std::net::SocketAddr;
+use std::time::Duration;
 
 const USAGE: &str = include_str!("api-reference.txt");
+
+async fn disconnect_with_timeout(bot: &Controller) {
+    let _ = tokio::time::timeout(Duration::from_millis(400), bot.call(Command::Disconnect)).await;
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -34,7 +39,14 @@ async fn main() -> Result<()> {
     {
         let server = target.parse().context("use Bedrock IP:port")?;
         let controller = Controller::start(server, Login::Offline(name.clone()));
-        return mcp::stdio_direct(controller).await;
+        let ctrl_bot = controller.clone();
+        return tokio::select! {
+            res = mcp::stdio_direct(controller) => res,
+            _ = tokio::signal::ctrl_c() => {
+                disconnect_with_timeout(&ctrl_bot).await;
+                Ok(())
+            }
+        };
     }
     if let [mode, flag, target, auth_flag] = cmd_args.as_slice()
         && mode == "mcp"
@@ -43,7 +55,14 @@ async fn main() -> Result<()> {
     {
         let server = target.parse().context("use Bedrock IP:port")?;
         let controller = Controller::start(server, Login::CachedOnline);
-        return mcp::stdio_direct(controller).await;
+        let ctrl_bot = controller.clone();
+        return tokio::select! {
+            res = mcp::stdio_direct(controller) => res,
+            _ = tokio::signal::ctrl_c() => {
+                disconnect_with_timeout(&ctrl_bot).await;
+                Ok(())
+            }
+        };
     }
     let token = if no_auth {
         None
@@ -51,7 +70,10 @@ async fn main() -> Result<()> {
         Some(mcbe_rs_core::storage::api_token()?)
     };
     if matches!(cmd_args.as_slice(), [mode, flag] if mode == "mcp" && flag == "--stdio") {
-        return mcp::stdio(address, token.unwrap_or_else(|| "no-auth".into())).await;
+        return tokio::select! {
+            res = mcp::stdio(address, token.unwrap_or_else(|| "no-auth".into())) => res,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        };
     }
     let (mcp_mode, target, login) = match cmd_args.as_slice() {
         [mode, target, flag, name]
@@ -81,11 +103,20 @@ async fn main() -> Result<()> {
     } else {
         eprintln!("mcbe-rs-api listening on http://{bound} (MCP: http://{bound}/mcp)");
     }
-    axum::serve(listener, web::router_with_auth(bot, token))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let server_bot = bot.clone();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, web::router_with_auth(server_bot, token)).await
+    });
+    tokio::select! {
+        res = &mut server => {
+            res.context("API server task failed")??;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\nShutting down mcbe-rs-api...");
+            disconnect_with_timeout(&bot).await;
+            server.abort();
+        }
+    }
     Ok(())
 }
 

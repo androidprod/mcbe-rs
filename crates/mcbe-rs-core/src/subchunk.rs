@@ -428,6 +428,10 @@ impl BlockWorld {
         self.chunks.len()
     }
 
+    pub fn has_sub_chunk(&self, cx: i32, cy: i32, cz: i32) -> bool {
+        self.chunks.contains_key(&(cx, cy, cz))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }

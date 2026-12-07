@@ -275,6 +275,8 @@ pub struct Session {
     resource_packs: crate::resource_packs::ResourcePackNegotiation,
     world_init: WorldInit,
     blocks: subchunk::BlockWorld,
+    last_chunk_retry: Option<Instant>,
+    chunk_retry_count: u8,
     motion: Option<physics::VerticalMotion>,
     client_tick: u64,
     last_correction_tick: Option<u64>,
@@ -359,6 +361,8 @@ impl Session {
             resource_packs: crate::resource_packs::ResourcePackNegotiation::new(resource_pack_policy),
             world_init: WorldInit::default(),
             blocks: subchunk::BlockWorld::default(),
+            last_chunk_retry: None,
+            chunk_retry_count: 0,
             motion: None,
             client_tick: 0,
             last_correction_tick: None,
@@ -741,6 +745,11 @@ impl Session {
             "skin_width": skin.map(|s| s.width),
             "skin_height": skin.map(|s| s.height),
             "slim_arms": skin.map(|s| s.slim_arms),
+            "cape_rgba_base64": skin.and_then(|s| s.cape_rgba_base64.as_deref()),
+            "cape_width": skin.and_then(|s| s.cape_width),
+            "cape_height": skin.and_then(|s| s.cape_height),
+            "skin_geometry_json": skin.and_then(|s| s.skin_geometry_json.as_deref()),
+            "skin_resource_patch_json": skin.and_then(|s| s.skin_resource_patch_json.as_deref()),
             "health": actor.health,
             "max_health": actor.max_health,
             "scale": actor.scale,
@@ -3563,19 +3572,57 @@ impl Session {
 
     /// Request respawn when dead or in credits.
     pub async fn respawn(&mut self) -> Result<Value> {
+        use bedrock::protocol::v662::{
+            enums::PlayerActionType, packets::PlayerActionPacket,
+        };
+        use bedrock::protocol::v944::types::NetworkBlockPosition;
         self.lifecycle.ensure_active()?;
         ensure!(self.world_init.initialized, "world is not ready");
         let player = self.player().context("player is unavailable")?;
-        let packet = Protocol::RespawnPacket(Box::new(bedrock::protocol::v662::packets::RespawnPacket {
-            position: player.position,
-            state: bedrock::protocol::v662::enums::PlayerRespawnState::ReadyToSpawn,
-            player_runtime_id: ActorRuntimeID(player.runtime_id),
-        }));
-        if let Err(error) = self.connection.send(&[packet]).await {
+        let zero = NetworkBlockPosition { x: 0, y: 0, z: 0 };
+        let packets = [
+            Protocol::RespawnPacket(Box::new(bedrock::protocol::v662::packets::RespawnPacket {
+                position: player.position,
+                state: bedrock::protocol::v662::enums::PlayerRespawnState::ClientReadyToSpawn,
+                player_runtime_id: ActorRuntimeID(player.runtime_id),
+            })),
+            Protocol::PlayerActionPacket(Box::new(PlayerActionPacket {
+                player_runtime_id: ActorRuntimeID(player.runtime_id),
+                action: PlayerActionType::Respawn,
+                block_position: zero.clone(),
+                result_pos: zero,
+                face: 0,
+            })),
+        ];
+        if let Err(error) = self.connection.send(&packets).await {
             self.lifecycle.fail();
             return Err(error).context("sending respawn request");
         }
+        if self.world_init.life != crate::world_init::Life::Alive {
+            self.world_init.life = crate::world_init::Life::AwaitingSpawn;
+        }
+        self.reset_transient_actions();
         Ok(json!({"accepted": true}))
+    }
+
+    fn reset_transient_actions(&mut self) {
+        self.navigation = None;
+        self.drive = None;
+        self.vertical_drive = None;
+        self.vehicle_drive = None;
+        self.repeat_interaction = None;
+        self.placement = None;
+        self.using_item = None;
+        self.mining_target = None;
+        self.block_actions.clear();
+        self.motion = None;
+        self.walk_goal_z = None;
+        self.walk_distance_z = None;
+        self.walk_blocked = false;
+        self.jump_pending = 0;
+        self.teleport_ack = None;
+        self.last_chunk_retry = None;
+        self.chunk_retry_count = 0;
     }
 
     /// Submit a JSON response string to an open Bedrock server modal form.
@@ -3630,8 +3677,9 @@ impl Session {
         self.send_slot_transfer(from, to, Some(count)).await
     }
 
-    /// Move equipped armor or the offhand item into an empty inventory slot.
-    pub async fn unequip_item(&mut self, target: EquipTarget, slot: u8) -> Result<i32> {
+    /// Move equipped armor or the offhand item into an empty inventory slot
+    /// (auto-selecting the first empty slot when `slot` is omitted).
+    pub async fn unequip_item(&mut self, target: EquipTarget, slot: Option<u8>) -> Result<i32> {
         let from = match target {
             EquipTarget::Head => TransferSlot::Armor(ArmorSlot::Head),
             EquipTarget::Torso => TransferSlot::Armor(ArmorSlot::Torso),
@@ -3640,7 +3688,14 @@ impl Session {
             EquipTarget::Offhand => TransferSlot::Offhand,
             EquipTarget::MainHand => bail!("select an empty hotbar slot to clear the main hand"),
         };
-        self.send_slot_transfer(from, TransferSlot::Inventory(usize::from(slot)), None).await
+        let dst = match slot {
+            Some(s) => usize::from(s),
+            None => self
+                .inventory
+                .first_empty_slot()
+                .context("no empty inventory slot available to unequip item")?,
+        };
+        self.send_slot_transfer(from, TransferSlot::Inventory(dst), None).await
     }
 
     async fn send_slot_transfer(&mut self, from: TransferSlot, to: TransferSlot, count: Option<u8>) -> Result<i32> {
@@ -4316,6 +4371,53 @@ impl Session {
                     return Err(e);
                 }
                 self.blocks.retain_4x4(x, y, z);
+                self.last_chunk_retry = Some(now);
+                self.chunk_retry_count = 0;
+            } else if self.chunk_retry_count < 6
+                && self
+                    .last_chunk_retry
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1200))
+            {
+                use bedrock::protocol::v662::types::SubChunkPosOffset;
+                use bedrock::protocol::v1001::packets::SubChunkRequestPacket;
+                let x_offsets = subchunk::chunk_offsets_4(x);
+                let z_offsets = subchunk::chunk_offsets_4(z);
+                let mut missing = Vec::new();
+                for &ox in &x_offsets {
+                    for &oz in &z_offsets {
+                        for oy in -1..=1i8 {
+                            if !self.blocks.has_sub_chunk(
+                                center.0 + i32::from(ox),
+                                center.1 + i32::from(oy),
+                                center.2 + i32::from(oz),
+                            ) {
+                                missing.push(SubChunkPosOffset {
+                                    offset_x: ox,
+                                    offset_y: oy,
+                                    offset_z: oz,
+                                });
+                            }
+                        }
+                    }
+                }
+                self.last_chunk_retry = Some(now);
+                if !missing.is_empty() {
+                    self.chunk_retry_count = self.chunk_retry_count.saturating_add(1);
+                    let retry = Protocol::SubChunkRequestPacket(Box::new(SubChunkRequestPacket {
+                        dimension_type: dim,
+                        center_pos: center,
+                        sub_chunk_pos_offsets: missing,
+                    }));
+                    if let Err(e) = self
+                        .connection
+                        .send(&[retry])
+                        .await
+                        .context("retrying missing sub-chunks")
+                    {
+                        self.lifecycle.fail();
+                        return Err(e);
+                    }
+                }
             }
         }
         if let Some(drive) = self.vertical_drive && self.medium_available(drive.medium, current.feet)
@@ -4337,10 +4439,12 @@ impl Session {
             return Ok(false);
         }
         let mut navigation_jump = false;
+        let mut navigation_waypoint: Option<[i32; 3]> = None;
         let navigating = if let Some(route) = self.navigation.as_mut().filter(|route| route.status == "moving") {
             let (axes, jump) = Self::step_navigation(route, &self.blocks, current, now);
             self.drive = axes.map(|axes| (axes, now));
             navigation_jump = jump;
+            navigation_waypoint = route.path.get(route.next).copied();
             true
         } else {
             false
@@ -4354,6 +4458,14 @@ impl Session {
             && let Some((pos, face)) = self.mining_target
         {
             self.face_block(pos, face);
+        } else if navigating
+            && let Some([wx, wy, wz]) = navigation_waypoint
+        {
+            let _ = self.look_at([
+                wx as f32 + 0.5,
+                wy as f32 + physics::STANDING_EYE_HEIGHT,
+                wz as f32 + 0.5,
+            ]);
         }
         let coord = if self.walk_x {
             current.feet.0
@@ -4820,6 +4932,8 @@ impl Session {
                 self.tracking_aim = None;
                 self.blocks.reset_chunks();
                 self.world_init.requested_center = None;
+                self.last_chunk_retry = None;
+                self.chunk_retry_count = 0;
                 self.teleport_ack = None;
                 if let Some(player) = &mut self.world_init.player {
                     player.position = change.position;
@@ -4864,21 +4978,22 @@ impl Session {
                 self.motion = None;
             }
             Protocol::RespawnPacket(respawn)
-                if !self.world_init.initialized
-                    && self
+                if respawn.player_runtime_id.0 == 0
+                    || self
                         .world_init
                         .player
                         .is_some_and(|p| p.runtime_id == respawn.player_runtime_id.0) =>
             {
-                self.motion = None;
-                self.walk_goal_z = None;
-                self.walk_distance_z = None;
-                self.walk_blocked = false;
-                self.jump_pending = 0;
-                self.mining_target = None;
-                self.block_actions.clear();
+                self.reset_transient_actions();
+                self.mounted_on = None;
+                self.controlling_mount = false;
+                if matches!(
+                    respawn.state,
+                    bedrock::protocol::v662::enums::PlayerRespawnState::ReadyToSpawn
+                ) {
+                    self.world_init.requested_center = None;
+                }
                 if let Some(player) = &mut self.world_init.player {
-                    self.teleport_ack = None;
                     player.position = respawn.position;
                     self.actors.clear_effects_for(player.runtime_id);
                 }
@@ -4973,13 +5088,44 @@ impl Session {
             Protocol::BiomeDefinitionListPacket(packet) => self.blocks.observe_biome_definitions(&packet),
             Protocol::DimensionDataPacket(packet) => self.blocks.observe_dimensions(&packet),
             Protocol::LevelChunkPacket(packet) if self.world_init.dimension == Some(packet.dimension_id) => {
-                if self.world_init.player.is_some_and(|player| {
-                    subchunk::is_chunk_in_4x4(
+                if let Some(player) = self.world_init.player
+                    && subchunk::is_chunk_in_4x4(
                         packet.chunk_position.x, packet.chunk_position.z,
                         player.position.0, player.position.2,
                     )
-                }) {
+                {
                     self.blocks.observe_chunk_biomes(&packet);
+                    if packet.sub_chunk_count == 0
+                        && packet.client_request_sub_chunk_limit.is_some()
+                        && self.world_init.requested_center.is_some()
+                        && player.position.1.is_finite()
+                    {
+                        use bedrock::protocol::v662::types::SubChunkPosOffset;
+                use bedrock::protocol::v1001::packets::SubChunkRequestPacket;
+                        let cy = (player.position.1 / 16.0).floor() as i32;
+                        let mut missing = Vec::new();
+                        for oy in -1..=1i8 {
+                            if !self.blocks.has_sub_chunk(
+                                packet.chunk_position.x,
+                                cy + i32::from(oy),
+                                packet.chunk_position.z,
+                            ) {
+                                missing.push(SubChunkPosOffset {
+                                    offset_x: 0,
+                                    offset_y: oy,
+                                    offset_z: 0,
+                                });
+                            }
+                        }
+                        if !missing.is_empty() {
+                            let req = Protocol::SubChunkRequestPacket(Box::new(SubChunkRequestPacket {
+                                dimension_type: packet.dimension_id,
+                                center_pos: (packet.chunk_position.x, cy, packet.chunk_position.z),
+                                sub_chunk_pos_offsets: missing,
+                            }));
+                            let _ = self.connection.send(&[req]).await;
+                        }
+                    }
                 }
             }
             Protocol::SubChunkPacket(response) if !response.cache_enabled

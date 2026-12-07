@@ -1550,7 +1550,19 @@ async fn operate(
                     return Ok(s.open_container_info());
                 }
                 Command::CloseContainer => {
-                    return Ok(json!({"closed": s.close_container().await?}));
+                    let prev_id = s
+                        .open_container_info()
+                        .get("id")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| i8::try_from(v).ok())
+                        .unwrap_or(-1);
+                    let closed = s.close_container().await?;
+                    if closed {
+                        let _ = events.send(SessionEventDto::ContainerClosed {
+                            container_id: prev_id,
+                        });
+                    }
+                    return Ok(json!({"closed": closed}));
                 }
                 Command::TransferContainer { inventory_slot, container_slot, to_container, count } => {
                     let id = s.transfer_container(inventory_slot, container_slot, to_container, count).await?;
@@ -1590,7 +1602,9 @@ async fn operate(
                     return Ok(json!({"accepted": true}));
                 }
                 Command::EquipBestWeapon => {
-                    return s.equip_best_weapon().await;
+                    let res = s.equip_best_weapon().await?;
+                    let _ = events.send(SessionEventDto::InventoryUpdated);
+                    return Ok(res);
                 }
                 Command::AttackNearest { category, cooldown_ms, auto_equip } => {
                     return s.attack_nearest(
@@ -1617,6 +1631,7 @@ async fn operate(
                 }
                 Command::UnequipItem { target, slot } => {
                     let id = s.unequip_item(target, slot).await?;
+                    let _ = events.send(SessionEventDto::InventoryUpdated);
                     return Ok(json!({"accepted": true, "request_id": id}));
                 }
                 Command::UseStation { action, destination_slot, option_id, name } => {
@@ -1770,7 +1785,9 @@ async fn operate(
                     return Ok(s.detailed_inventory());
                 }
                 Command::EquipArmor { slot, armor_slot } => {
-                    return s.equip_armor(slot, armor_slot).await;
+                    let res = s.equip_armor(slot, armor_slot).await?;
+                    let _ = events.send(SessionEventDto::InventoryUpdated);
+                    return Ok(res);
                 }
                 Command::Craft {
                     item,
@@ -1790,10 +1807,25 @@ async fn operate(
                             &mut forward,
                         )
                         .await;
+                    let mut saw_container_open = false;
+                    let mut saw_container_close = false;
                     for ev in forward {
                         if let Some(dto) = to_event_dto(&ev) {
+                            match dto {
+                                SessionEventDto::ContainerOpened { .. } => saw_container_open = true,
+                                SessionEventDto::ContainerClosed { .. } => saw_container_close = true,
+                                _ => {}
+                            }
                             let _ = events.send(dto);
                         }
+                    }
+                    let still_open = s
+                        .open_container_info()
+                        .get("open")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if saw_container_open && !saw_container_close && !still_open {
+                        let _ = events.send(SessionEventDto::ContainerClosed { container_id: -1 });
                     }
                     return res;
                 }
@@ -1876,7 +1908,9 @@ async fn operate(
                     target,
                     hotbar_slot,
                 } => {
-                    return s.equip_item(slot, item.as_deref(), target, hotbar_slot).await;
+                    let res = s.equip_item(slot, item.as_deref(), target, hotbar_slot).await?;
+                    let _ = events.send(SessionEventDto::InventoryUpdated);
+                    return Ok(res);
                 }
                 Command::TrackEntity {
                     runtime_id,
@@ -2386,10 +2420,12 @@ async fn operate(
                     s.submit_form(form_id, response_json)
                         .await
                         .context(Failure::Input)?;
+                    let _ = events.send(SessionEventDto::ModalFormsClosed);
                     return Ok(json!({"accepted": true, "form_id": form_id}));
                 }
                 Command::CancelForm { form_id } => {
                     s.cancel_form(form_id).await.context(Failure::Input)?;
+                    let _ = events.send(SessionEventDto::ModalFormsClosed);
                     return Ok(json!({"accepted": true, "form_id": form_id}));
                 }
                 Command::GetAvailableCommands { filter } => {

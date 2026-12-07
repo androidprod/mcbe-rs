@@ -580,3 +580,52 @@ export function raycast(
   }
   return null;
 }
+
+/**
+ * Bedrock-style downward bridge-placement helper: when looking downward past
+ * the edge of the block under the player's feet, target the side face of that
+ * supporting block facing the player's horizontal look direction so blocks can
+ * be bridged continuously without turning around.
+ */
+export function bridgePlaceTarget(
+  world: CollisionWorld,
+  body: Pick<PlayerBody, "pos" | "yaw" | "pitch" | "eyeHeight">,
+): Hit | null {
+  // Negative pitch looks downward in this renderer (`lookDirection.y = sin(pitch)`).
+  if (body.pitch > -0.22) return null;
+  const eyeHeight = body.eyeHeight ?? STANDING_EYE;
+  const feetY = body.pos.y - eyeHeight;
+  const by = Math.floor(feetY - 0.05);
+  const bx = Math.floor(body.pos.x);
+  const bz = Math.floor(body.pos.z);
+
+  const lx = -Math.sin(body.yaw);
+  const lz = -Math.cos(body.yaw);
+  const nx = Math.abs(lx) >= Math.abs(lz) ? (lx >= 0 ? 1 : -1) : 0;
+  const nz = nx === 0 ? (lz >= 0 ? 1 : -1) : 0;
+
+  // Prefer the block directly under feet; if already stepping slightly over the
+  // edge into air, check the block one step behind along the look axis.
+  const candidates: Array<[number, number]> = [
+    [bx, bz],
+    [bx - nx, bz - nz],
+  ];
+  for (const [sx, sz] of candidates) {
+    if (!world.isSolid(sx, by, sz)) continue;
+    const tx = sx + nx;
+    const tz = sz + nz;
+    if (world.isSolid(tx, by, tz)) continue;
+    const faceX = sx + 0.5 + nx * 0.5;
+    const faceY = by + 0.5;
+    const faceZ = sz + 0.5 + nz * 0.5;
+    const distance = Math.hypot(
+      faceX - body.pos.x,
+      faceY - body.pos.y,
+      faceZ - body.pos.z,
+    );
+    if (distance <= 4.5) {
+      return { x: sx, y: by, z: sz, nx, ny: 0, nz, distance };
+    }
+  }
+  return null;
+}

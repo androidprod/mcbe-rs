@@ -1726,8 +1726,16 @@ impl Inventory {
         self.slots.get(slot).and_then(Option::as_ref).map(|s| self.item_json(s))
     }
 
+    pub(crate) fn first_empty_slot(&self) -> Option<usize> {
+        self.slots.iter().position(Option::is_none)
+    }
+
     pub(crate) fn container_closed(&mut self, id: ContainerID) {
-        if self.open_container.as_ref().is_some_and(|container| container.id == id) {
+        if self
+            .open_container
+            .as_ref()
+            .is_some_and(|container| id == ContainerID::NONE || container.id == id)
+        {
             self.open_container = None;
             self.inventory_revision = self.inventory_revision.wrapping_add(1);
         }

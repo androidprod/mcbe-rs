@@ -1,5 +1,9 @@
 import * as THREE from "three";
 import { applySkinUV, type SkinPart } from "./skin";
+import { armorTextureInfo, type ArmorSlotName } from "./actorSkins";
+import { itemTexturePath } from "./blocks";
+
+const ARMOR_SLOT_NAMES: readonly ArmorSlotName[] = ["head", "torso", "legs", "feet"];
 
 export type PaperDollState = {
   isMoving: boolean;
@@ -7,6 +11,9 @@ export type PaperDollState = {
   isSneaking: boolean;
   isOnGround: boolean;
   isSwinging: boolean;
+  pitch?: number;
+  isSwimming?: boolean;
+  isGliding?: boolean;
 };
 
 export class PaperDollRenderer {
@@ -25,11 +32,28 @@ export class PaperDollRenderer {
 
   private walkPhase = 0;
   private swingPhase = 0;
+  private sneakBlend = 0;
   private opacity = 0;
   private targetOpacity = 0;
   private disposed = false;
   private skinTexture: THREE.Texture | null = null;
+  private skinMat!: THREE.MeshLambertMaterial;
+  private overlayMat!: THREE.MeshLambertMaterial;
+  private baseParts: readonly (readonly [THREE.Mesh<THREE.BoxGeometry>, SkinPart])[] = [];
+  private layer2Parts: readonly (readonly [THREE.Mesh<THREE.BoxGeometry>, SkinPart, boolean])[] = [];
+  private skinUrl = "";
   private readonly materials = new Set<THREE.Material>();
+  private readonly armorTextures = new Map<string, THREE.Texture>();
+  private readonly itemTextures = new Map<string, THREE.Texture>();
+  private armorSlotMats: Record<ArmorSlotName, THREE.MeshLambertMaterial>;
+  private armorSlotMeshes: Record<ArmorSlotName, THREE.Mesh[]>;
+  private elytraMeshes: THREE.Mesh[] = [];
+  private rightHandItem: THREE.Mesh;
+  private leftHandItem: THREE.Mesh;
+  private rightHandMat: THREE.MeshLambertMaterial;
+  private leftHandMat: THREE.MeshLambertMaterial;
+  private armorKey = "";
+  private heldKey = "";
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -60,13 +84,20 @@ export class PaperDollRenderer {
 
     // Render fallback colors until the skin atlas is ready.
     const skinMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5 });
+    const overlayMat = new THREE.MeshLambertMaterial({
+      alphaTest: 0.5,
+      transparent: true,
+      side: THREE.DoubleSide,
+    });
     const tealMat = new THREE.MeshLambertMaterial({ color: 0x00a8aa });
     const blueMat = new THREE.MeshLambertMaterial({ color: 0x2e357d });
     const skinColorMat = new THREE.MeshLambertMaterial({ color: 0xdb9a76 });
     const hairMat = new THREE.MeshLambertMaterial({ color: 0x4a3219 });
-    for (const material of [skinMat, tealMat, blueMat, skinColorMat, hairMat]) this.materials.add(material);
+    for (const material of [skinMat, overlayMat, tealMat, blueMat, skinColorMat, hairMat]) {
+      this.materials.add(material);
+    }
 
-    // Head (0.4 x 0.4 x 0.4)
+    // Head (0.38 x 0.38 x 0.38)
     this.head = new THREE.Group();
     const headMesh = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.38, 0.38), [
       skinColorMat, skinColorMat, hairMat, skinColorMat, skinColorMat, hairMat,
@@ -76,7 +107,7 @@ export class PaperDollRenderer {
     this.head.add(headMesh);
     this.modelRoot.add(this.head);
 
-    // Body (0.38 x 0.58 x 0.2)
+    // Body (0.38 x 0.56 x 0.2)
     this.body = new THREE.Group();
     const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.56, 0.2), tealMat);
     this.body.position.y = 0.3;
@@ -115,58 +146,316 @@ export class PaperDollRenderer {
     this.leftLeg.add(lLegMesh);
     this.modelRoot.add(this.leftLeg);
 
-    const hat = new THREE.Mesh(new THREE.BoxGeometry(0.41, 0.41, 0.41), skinMat);
+    // Skin Layer 2 overlays
+    const hat = new THREE.Mesh(new THREE.BoxGeometry(0.425, 0.425, 0.425), overlayMat);
     hat.position.copy(headMesh.position);
     hat.visible = false;
     this.head.add(hat);
 
     const overlay = (part: THREE.Mesh<THREE.BoxGeometry>, padding: number) => {
       const { width, height, depth } = part.geometry.parameters;
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(width + padding, height + padding, depth + padding), skinMat);
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(width + padding, height + padding, depth + padding), overlayMat);
       mesh.position.copy(part.position);
       mesh.visible = false;
       part.parent?.add(mesh);
       return mesh;
     };
-    const parts: readonly (readonly [THREE.Mesh<THREE.BoxGeometry>, SkinPart, boolean?])[] = [
+    const baseParts: readonly (readonly [THREE.Mesh<THREE.BoxGeometry>, SkinPart])[] = [
       [headMesh, { size: [8, 8, 8], base: [0, 0] }],
       [bodyMesh, { size: [8, 12, 4], base: [16, 16] }],
       [rArmMesh, { size: [4, 12, 4], base: [40, 16] }],
       [lArmMesh, { size: [4, 12, 4], base: [32, 48], legacyMirror: [40, 16] }],
       [rLegMesh, { size: [4, 12, 4], base: [0, 16] }],
       [lLegMesh, { size: [4, 12, 4], base: [16, 48], legacyMirror: [0, 16] }],
-      [hat, { size: [8, 8, 8], base: [32, 0] }],
-      [overlay(bodyMesh, 0.025), { size: [8, 12, 4], base: [16, 32] }, true],
-      [overlay(rArmMesh, 0.025), { size: [4, 12, 4], base: [40, 32] }, true],
-      [overlay(lArmMesh, 0.025), { size: [4, 12, 4], base: [48, 48] }, true],
-      [overlay(rLegMesh, 0.025), { size: [4, 12, 4], base: [0, 32] }, true],
-      [overlay(lLegMesh, 0.025), { size: [4, 12, 4], base: [0, 48] }, true],
+    ];
+    const layer2Parts: readonly (readonly [THREE.Mesh<THREE.BoxGeometry>, SkinPart, boolean])[] = [
+      [hat, { size: [8, 8, 8], base: [32, 0] }, false],
+      [overlay(bodyMesh, 0.026), { size: [8, 12, 4], base: [16, 32] }, true],
+      [overlay(rArmMesh, 0.026), { size: [4, 12, 4], base: [40, 32] }, true],
+      [overlay(lArmMesh, 0.026), { size: [4, 12, 4], base: [48, 48] }, true],
+      [overlay(rLegMesh, 0.026), { size: [4, 12, 4], base: [0, 32] }, true],
+      [overlay(lLegMesh, 0.026), { size: [4, 12, 4], base: [0, 48] }, true],
     ];
 
+    // 3D Armor meshes matching LocalAvatar & Bedrock 64x32 armor atlas
+    const makeArmorMat = () => {
+      const m = new THREE.MeshLambertMaterial({
+        alphaTest: 0.5,
+        transparent: true,
+        side: THREE.DoubleSide,
+      });
+      this.materials.add(m);
+      return m;
+    };
+    this.armorSlotMats = {
+      head: makeArmorMat(),
+      torso: makeArmorMat(),
+      legs: makeArmorMat(),
+      feet: makeArmorMat(),
+    };
+
+    const helmetMesh = new THREE.Mesh(new THREE.BoxGeometry(0.455, 0.455, 0.455), this.armorSlotMats.head);
+    helmetMesh.position.copy(headMesh.position);
+    applySkinUV(helmetMesh.geometry, { size: [8, 8, 8], base: [0, 0] }, true);
+    helmetMesh.visible = false;
+    this.head.add(helmetMesh);
+
+    const chestMesh = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.62, 0.265), this.armorSlotMats.torso);
+    chestMesh.position.copy(bodyMesh.position);
+    applySkinUV(chestMesh.geometry, { size: [8, 12, 4], base: [16, 16] }, true);
+    chestMesh.visible = false;
+    this.body.add(chestMesh);
+
+    const rShoulderMesh = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.62, 0.25), this.armorSlotMats.torso);
+    rShoulderMesh.position.copy(rArmMesh.position);
+    applySkinUV(rShoulderMesh.geometry, { size: [4, 12, 4], base: [40, 16] }, true);
+    rShoulderMesh.visible = false;
+    this.rightArm.add(rShoulderMesh);
+
+    const lShoulderMesh = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.62, 0.25), this.armorSlotMats.torso);
+    lShoulderMesh.position.copy(lArmMesh.position);
+    applySkinUV(lShoulderMesh.geometry, { size: [4, 12, 4], base: [40, 16], legacyMirror: [40, 16] }, true);
+    lShoulderMesh.visible = false;
+    this.leftArm.add(lShoulderMesh);
+
+    const elytraLeft = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.74, 0.07), this.armorSlotMats.torso);
+    elytraLeft.position.set(0.15, -0.06, -0.15);
+    elytraLeft.rotation.z = 0.18;
+    elytraLeft.rotation.x = -0.14;
+    applySkinUV(elytraLeft.geometry, { size: [10, 20, 2], base: [22, 0] }, true);
+    elytraLeft.visible = false;
+    const elytraRight = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.74, 0.07), this.armorSlotMats.torso);
+    elytraRight.position.set(-0.15, -0.06, -0.15);
+    elytraRight.rotation.z = -0.18;
+    elytraRight.rotation.x = -0.14;
+    applySkinUV(elytraRight.geometry, { size: [10, 20, 2], base: [22, 0], legacyMirror: [22, 0] }, true);
+    elytraRight.visible = false;
+    this.body.add(elytraLeft, elytraRight);
+    this.elytraMeshes = [elytraLeft, elytraRight];
+
+    const waistMesh = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.59, 0.24), this.armorSlotMats.legs);
+    waistMesh.position.copy(bodyMesh.position);
+    applySkinUV(waistMesh.geometry, { size: [8, 12, 4], base: [16, 16] }, true);
+    waistMesh.visible = false;
+    this.body.add(waistMesh);
+
+    const rLeggingMesh = new THREE.Mesh(new THREE.BoxGeometry(0.228, 0.60, 0.228), this.armorSlotMats.legs);
+    rLeggingMesh.position.copy(rLegMesh.position);
+    applySkinUV(rLeggingMesh.geometry, { size: [4, 12, 4], base: [0, 16] }, true);
+    rLeggingMesh.visible = false;
+    this.rightLeg.add(rLeggingMesh);
+
+    const lLeggingMesh = new THREE.Mesh(new THREE.BoxGeometry(0.228, 0.60, 0.228), this.armorSlotMats.legs);
+    lLeggingMesh.position.copy(lLegMesh.position);
+    applySkinUV(lLeggingMesh.geometry, { size: [4, 12, 4], base: [0, 16], legacyMirror: [0, 16] }, true);
+    lLeggingMesh.visible = false;
+    this.leftLeg.add(lLeggingMesh);
+
+    const rBootMesh = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.61, 0.25), this.armorSlotMats.feet);
+    rBootMesh.position.copy(rLegMesh.position);
+    applySkinUV(rBootMesh.geometry, { size: [4, 12, 4], base: [0, 16] }, true);
+    rBootMesh.visible = false;
+    this.rightLeg.add(rBootMesh);
+
+    const lBootMesh = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.61, 0.25), this.armorSlotMats.feet);
+    lBootMesh.position.copy(lLegMesh.position);
+    applySkinUV(lBootMesh.geometry, { size: [4, 12, 4], base: [0, 16], legacyMirror: [0, 16] }, true);
+    lBootMesh.visible = false;
+    this.leftLeg.add(lBootMesh);
+
+    this.armorSlotMeshes = {
+      head: [helmetMesh],
+      torso: [chestMesh, rShoulderMesh, lShoulderMesh],
+      legs: [waistMesh, rLeggingMesh, lLeggingMesh],
+      feet: [rBootMesh, lBootMesh],
+    };
+
+    // Held main-hand & offhand item planes
+    this.rightHandMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5, transparent: true, side: THREE.DoubleSide });
+    this.leftHandMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5, transparent: true, side: THREE.DoubleSide });
+    this.materials.add(this.rightHandMat);
+    this.materials.add(this.leftHandMat);
+
+    this.rightHandItem = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.36), this.rightHandMat);
+    this.rightHandItem.position.set(-0.02, -0.46, 0.16);
+    this.rightHandItem.rotation.set(-Math.PI / 4, Math.PI / 2, 0);
+    this.rightHandItem.visible = false;
+    this.rightArm.add(this.rightHandItem);
+
+    this.leftHandItem = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.34), this.leftHandMat);
+    this.leftHandItem.position.set(0.02, -0.46, 0.16);
+    this.leftHandItem.rotation.set(-Math.PI / 4, -Math.PI / 2, 0);
+    this.leftHandItem.visible = false;
+    this.leftArm.add(this.leftHandItem);
+
+    this.skinMat = skinMat;
+    this.overlayMat = overlayMat;
+    this.baseParts = baseParts;
+    this.layer2Parts = layer2Parts;
+    this.setSkinUrl("/mc-textures/entity/droidprod.png");
+  }
+
+  setSlimArms(slim: boolean): void {
+    const scaleX = slim ? 0.75 : 1.0;
+    this.leftArm.scale.x = scaleX;
+    this.rightArm.scale.x = scaleX;
+    this.leftArm.position.x = slim ? 0.266 : 0.29;
+    this.rightArm.position.x = slim ? -0.266 : -0.29;
+  }
+
+  setSkinUrl(url: string): void {
+    const nextUrl = url || "/mc-textures/entity/droidprod.png";
+    if (nextUrl === this.skinUrl) return;
+    this.skinUrl = nextUrl;
     const loader = new THREE.TextureLoader();
-    const texture = loader.load("/mc-textures/entity/droidprod.png", (tex) => {
-      if (this.disposed) return;
+    loader.load(nextUrl, (tex) => {
+      if (this.disposed || this.skinUrl !== nextUrl) {
+        tex.dispose();
+        return;
+      }
       const { width, height } = tex.image;
-      if (width !== height && width !== height * 2) return;
+      if (width !== height && width !== height * 2) {
+        tex.dispose();
+        return;
+      }
       const legacy = width === height * 2;
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.NearestFilter;
       tex.colorSpace = THREE.SRGBColorSpace;
-      skinMat.map = tex;
-      skinMat.needsUpdate = true;
-      for (const [mesh, part, modernOnly] of parts) {
-        if (legacy && modernOnly) continue;
+      this.skinTexture?.dispose();
+      this.skinTexture = tex;
+      this.skinMat.map = tex;
+      this.skinMat.needsUpdate = true;
+      this.overlayMat.map = tex;
+      this.overlayMat.needsUpdate = true;
+      for (const [mesh, part] of this.baseParts) {
         applySkinUV(mesh.geometry, part, legacy);
-        mesh.material = skinMat;
+        mesh.material = this.skinMat;
+        mesh.visible = true;
+      }
+      for (const [mesh, part, modernOnly] of this.layer2Parts) {
+        if (legacy && modernOnly) {
+          mesh.visible = false;
+          continue;
+        }
+        applySkinUV(mesh.geometry, part, legacy);
+        mesh.material = this.overlayMat;
         mesh.visible = true;
       }
     });
-    this.skinTexture = texture;
+  }
+
+  setArmor(armorItems?: (string | null | undefined)[]): void {
+    const key = ARMOR_SLOT_NAMES.map((_, i) => armorItems?.[i] ?? "").join("|");
+    if (key === this.armorKey) return;
+    this.armorKey = key;
+
+    for (let i = 0; i < ARMOR_SLOT_NAMES.length; i++) {
+      const slot = ARMOR_SLOT_NAMES[i];
+      const item = armorItems?.[i];
+      const info = item ? armorTextureInfo(item, slot) : undefined;
+      const mat = this.armorSlotMats[slot];
+      const meshes = this.armorSlotMeshes[slot];
+      if (!info) {
+        for (const m of meshes) m.visible = false;
+        if (slot === "torso") {
+          for (const w of this.elytraMeshes) w.visible = false;
+        }
+        continue;
+      }
+      mat.color.setHex(info.isLeather ? 0xa06540 : 0xffffff);
+      const showMeshes = () => {
+        if (slot === "torso" && info.isElytra) {
+          for (const m of meshes) m.visible = false;
+          for (const w of this.elytraMeshes) w.visible = true;
+        } else {
+          for (const m of meshes) m.visible = true;
+          if (slot === "torso") {
+            for (const w of this.elytraMeshes) w.visible = false;
+          }
+        }
+      };
+      const cached = this.armorTextures.get(info.texture);
+      if (cached) {
+        mat.map = cached;
+        mat.needsUpdate = true;
+        showMeshes();
+      } else {
+        new THREE.TextureLoader().load(info.texture, (tex) => {
+          if (this.disposed) {
+            tex.dispose();
+            return;
+          }
+          tex.magFilter = THREE.NearestFilter;
+          tex.minFilter = THREE.NearestFilter;
+          tex.colorSpace = THREE.SRGBColorSpace;
+          this.armorTextures.set(info.texture, tex);
+          if (this.armorKey === key) {
+            mat.map = tex;
+            mat.needsUpdate = true;
+            showMeshes();
+          }
+        });
+      }
+    }
+  }
+
+  setHeldItems(
+    mainHand?: { name?: string | null; block_name?: string | null } | null,
+    offhand?: { name?: string | null; block_name?: string | null } | null,
+  ): void {
+    const mainPath = mainHand ? itemTexturePath(mainHand.name, mainHand.block_name) : null;
+    const offPath = offhand ? itemTexturePath(offhand.name, offhand.block_name) : null;
+    const key = `${mainPath ?? ""}|${offPath ?? ""}`;
+    if (key === this.heldKey) return;
+    this.heldKey = key;
+
+    const applyHand = (
+      path: string | null,
+      mesh: THREE.Mesh,
+      mat: THREE.MeshLambertMaterial,
+    ) => {
+      if (!path) {
+        mesh.visible = false;
+        return;
+      }
+      const cached = this.itemTextures.get(path);
+      if (cached) {
+        mat.map = cached;
+        mat.needsUpdate = true;
+        mesh.visible = true;
+      } else {
+        new THREE.TextureLoader().load(path, (tex) => {
+          if (this.disposed) {
+            tex.dispose();
+            return;
+          }
+          tex.magFilter = THREE.NearestFilter;
+          tex.minFilter = THREE.NearestFilter;
+          tex.colorSpace = THREE.SRGBColorSpace;
+          this.itemTextures.set(path, tex);
+          if (this.heldKey === key) {
+            mat.map = tex;
+            mat.needsUpdate = true;
+            mesh.visible = true;
+          }
+        });
+      }
+    };
+    applyHand(mainPath, this.rightHandItem, this.rightHandMat);
+    applyHand(offPath, this.leftHandItem, this.leftHandMat);
   }
 
   update(dt: number, state: PaperDollState) {
-    const active = state.isMoving || state.isSprinting || state.isSneaking || !state.isOnGround || state.isSwinging;
-    this.targetOpacity = active ? 1 : 0.25;
+    const active =
+      state.isMoving ||
+      state.isSprinting ||
+      state.isSneaking ||
+      !state.isOnGround ||
+      state.isSwinging ||
+      Boolean(state.isSwimming) ||
+      Boolean(state.isGliding);
+    this.targetOpacity = active ? 1 : 0.45;
     this.opacity += (this.targetOpacity - this.opacity) * Math.min(1, dt * 7);
 
     // Animate walking
@@ -184,23 +473,75 @@ export class PaperDollRenderer {
     this.leftArm.rotation.x = -legAngle * 0.8;
     this.rightArm.rotation.x = legAngle * 0.8;
 
-    // Sneaking pose (crouch)
-    if (state.isSneaking) {
-      this.modelRoot.position.y = -0.28;
-      this.body.rotation.x = 0.35;
-      this.head.rotation.x = -0.35;
-      this.head.position.z = 0.1;
+    const headPitch = typeof state.pitch === "number" ? Math.max(-0.8, Math.min(0.8, -state.pitch * 0.6)) : 0;
+    const sneakTarget = state.isSneaking && !state.isSwimming && !state.isGliding ? 1 : 0;
+    this.sneakBlend += (sneakTarget - this.sneakBlend) * Math.min(1, dt * 16);
+    const sb = this.sneakBlend;
+
+    // Swimming / Gliding / Minecraft-style Sneaking / Sprinting pose
+    if (state.isSwimming || state.isGliding) {
+      this.modelRoot.position.y = -0.15;
+      this.modelRoot.rotation.x = 1.05;
+      this.body.rotation.x = 0;
+      this.body.position.set(0, 0.3, 0);
+      this.head.rotation.x = -0.65 + headPitch * 0.5;
+      this.head.position.set(0, 0.6, 0);
+      this.leftArm.position.y = 0.54;
+      this.leftArm.position.z = 0;
+      this.rightArm.position.y = 0.54;
+      this.rightArm.position.z = 0;
+      this.leftLeg.position.y = 0.02;
+      this.leftLeg.position.z = 0;
+      this.rightLeg.position.y = 0.02;
+      this.rightLeg.position.z = 0;
+    } else if (sb > 0.01) {
+      this.modelRoot.rotation.x = 0;
+      this.modelRoot.position.y = -0.15;
+      this.body.rotation.x = 0.52 * sb;
+      this.body.position.set(0, 0.3 - 0.06 * sb, -0.05 * sb);
+      this.head.rotation.x = headPitch;
+      this.head.position.set(0, 0.6 - 0.14 * sb, 0.11 * sb);
+      this.leftArm.position.y = 0.54 - 0.11 * sb;
+      this.leftArm.position.z = 0.08 * sb;
+      this.rightArm.position.y = 0.54 - 0.11 * sb;
+      this.rightArm.position.z = 0.08 * sb;
+      this.leftArm.rotation.x -= 0.36 * sb;
+      this.rightArm.rotation.x -= 0.36 * sb;
+      this.leftLeg.position.y = 0.02 - 0.03 * sb;
+      this.leftLeg.position.z = -0.08 * sb;
+      this.rightLeg.position.y = 0.02 - 0.03 * sb;
+      this.rightLeg.position.z = -0.08 * sb;
     } else if (state.isSprinting) {
       // Sprint lean forward
+      this.modelRoot.rotation.x = 0;
       this.modelRoot.position.y = -0.15;
       this.body.rotation.x = 0.2;
-      this.head.rotation.x = -0.15;
-      this.head.position.z = 0.05;
+      this.body.position.set(0, 0.3, 0);
+      this.head.rotation.x = -0.1 + headPitch;
+      this.head.position.set(0, 0.6, 0.05);
+      this.leftArm.position.y = 0.54;
+      this.leftArm.position.z = 0;
+      this.rightArm.position.y = 0.54;
+      this.rightArm.position.z = 0;
+      this.leftLeg.position.y = 0.02;
+      this.leftLeg.position.z = 0;
+      this.rightLeg.position.y = 0.02;
+      this.rightLeg.position.z = 0;
     } else {
+      this.modelRoot.rotation.x = 0;
       this.modelRoot.position.y = -0.15;
       this.body.rotation.x = 0;
-      this.head.rotation.x = 0;
-      this.head.position.z = 0;
+      this.body.position.set(0, 0.3, 0);
+      this.head.rotation.x = headPitch;
+      this.head.position.set(0, 0.6, 0);
+      this.leftArm.position.y = 0.54;
+      this.leftArm.position.z = 0;
+      this.rightArm.position.y = 0.54;
+      this.rightArm.position.z = 0;
+      this.leftLeg.position.y = 0.02;
+      this.leftLeg.position.z = 0;
+      this.rightLeg.position.y = 0.02;
+      this.rightLeg.position.z = 0;
     }
 
     // Punch swing
@@ -220,6 +561,10 @@ export class PaperDollRenderer {
     this.renderer.render(this.scene, this.camera);
   }
 
+  setPreviewYaw(yaw: number): void {
+    this.modelRoot.rotation.y = yaw;
+  }
+
   getOpacity() {
     return this.opacity;
   }
@@ -230,6 +575,10 @@ export class PaperDollRenderer {
       if (object instanceof THREE.Mesh) object.geometry.dispose();
     });
     for (const material of this.materials) material.dispose();
+    for (const tex of this.armorTextures.values()) tex.dispose();
+    this.armorTextures.clear();
+    for (const tex of this.itemTextures.values()) tex.dispose();
+    this.itemTextures.clear();
     this.skinTexture?.dispose();
     this.renderer.dispose();
   }

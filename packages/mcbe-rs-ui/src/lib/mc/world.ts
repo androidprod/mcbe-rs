@@ -334,7 +334,7 @@ export class VoxelWorld {
           let id = AIR;
           let primaryRuntime = NO_RUNTIME;
           let isWaterlogged = 0;
-          const cell = cells?.[(y * width + z) * width + x];
+          const cell = cells?.[(y * depth + z) * width + x];
           if (cell && palette) {
             for (let layerIdx = 0; layerIdx < cell.length; layerIdx++) {
               const runtimeId = cell[layerIdx];

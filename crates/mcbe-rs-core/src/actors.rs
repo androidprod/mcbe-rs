@@ -322,6 +322,11 @@ pub(crate) struct PlayerSkinRecord {
     pub width: u32,
     pub height: u32,
     pub slim_arms: bool,
+    pub cape_rgba_base64: Option<String>,
+    pub cape_width: Option<u32>,
+    pub cape_height: Option<u32>,
+    pub skin_geometry_json: Option<String>,
+    pub skin_resource_patch_json: Option<String>,
     pub revision: u32,
 }
 
@@ -410,12 +415,40 @@ impl Actors {
             && skin.skin_image_bytes.len() == expected
             && (self.player_skins.len() < 256 || self.player_skins.contains_key(&uuid))
         {
-            let slim = format!("{:?}", skin.arm_size).to_ascii_lowercase().contains("slim");
+            let cw = skin.cape_image_width;
+            let ch = skin.cape_image_height;
+            let cape_expected = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
+            let (cape_rgba_base64, cape_width, cape_height) =
+                if cw > 0 && ch > 0 && cw <= 128 && ch <= 128 && skin.cape_image_bytes.len() == cape_expected {
+                    (Some(STANDARD.encode(&skin.cape_image_bytes)), Some(cw), Some(ch))
+                } else {
+                    (None, None, None)
+                };
+            let skin_geometry_json = (!skin.geometry_data.trim().is_empty()
+                && skin.geometry_data.len() <= 256 * 1024)
+                .then(|| skin.geometry_data.clone());
+            let skin_resource_patch_json = (!skin.skin_resource_patch.trim().is_empty()
+                && skin.skin_resource_patch.len() <= 8 * 1024)
+                .then(|| skin.skin_resource_patch.clone());
+            let slim = format!("{:?}", skin.arm_size).to_ascii_lowercase().contains("slim")
+                || skin
+                    .skin_resource_patch
+                    .to_ascii_lowercase()
+                    .contains("customslim")
+                || skin
+                    .geometry_data
+                    .to_ascii_lowercase()
+                    .contains("customslim");
             let record = PlayerSkinRecord {
                 rgba_base64: STANDARD.encode(&skin.skin_image_bytes),
                 width: w,
                 height: h,
                 slim_arms: slim,
+                cape_rgba_base64,
+                cape_width,
+                cape_height,
+                skin_geometry_json,
+                skin_resource_patch_json,
                 revision: self.player_skins.get(&uuid).map_or(0, |skin| skin.revision),
             };
             if self.player_skins.get(&uuid) != Some(&record) {

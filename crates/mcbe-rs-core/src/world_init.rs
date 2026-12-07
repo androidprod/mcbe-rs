@@ -299,7 +299,7 @@ impl WorldInit {
                                 player_runtime_id: ActorRuntimeID(id),
                             })));
                         }
-                        (PlayerRespawnState::ReadyToSpawn, Life::Requested | Life::Dead) => {
+                        (PlayerRespawnState::ReadyToSpawn, Life::Requested | Life::Dead | Life::Alive) => {
                             self.life = Life::AwaitingSpawn;
                             self.requested_center = None;
                             self.player = Some(PlayerSnapshot {
@@ -356,8 +356,12 @@ impl WorldInit {
                     if matches!(
                         movement.position_mode,
                         bedrock::protocol::v2168::enums::PlayerPositionMode::Teleport
+                            | bedrock::protocol::v2168::enums::PlayerPositionMode::Respawn
                     ) {
                         self.requested_center = None;
+                        if self.life == Life::AwaitingSpawn {
+                            self.life = Life::Alive;
+                        }
                     }
                 }
             }
@@ -453,7 +457,7 @@ impl WorldInit {
     fn observe_health(&mut self, hp: f32) {
         if hp <= 0.0 && self.life == Life::Alive {
             self.life = Life::Dead;
-        } else if hp > 0.0 && self.life == Life::AwaitingSpawn {
+        } else if hp > 0.0 && self.life != Life::Alive {
             self.life = Life::Alive;
         }
     }

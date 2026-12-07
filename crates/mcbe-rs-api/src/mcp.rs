@@ -15,10 +15,12 @@ use axum::{
     },
 };
 use futures_util::{SinkExt, StreamExt, stream};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -38,6 +40,7 @@ const MAX_BATCH_REQUESTS: usize = 64;
 const MAX_METRIC_SAMPLES_PER_TOOL: usize = 1024;
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const MCP_TRACE_ENV: &str = "MCBE_MCP_TRACE";
+const MCP_PROMPTS_FILE_ENV: &str = "MCBE_MCP_PROMPTS_FILE";
 const LAST_EVENT_ID_HEADER: &str = "last-event-id";
 
 const COMMAND_CATALOG: &[(&str, &str)] = &[
@@ -444,9 +447,9 @@ fn controller_command_schemas() -> &'static Value {
                 "unequip_item" => (
                     json!({
                         "target":{"type":"string","enum":["offhand","head","torso","legs","feet"]},
-                        "slot":{"type":"integer","minimum":0,"maximum":35}
+                        "slot":{"type":"integer","minimum":0,"maximum":35,"description":"Optional destination empty main-inventory slot (0..35); auto-selects the first empty slot if omitted"}
                     }),
-                    json!(["target","slot"]),
+                    json!(["target"]),
                 ),
                 "use_station" => (
                     json!({
@@ -1000,11 +1003,58 @@ const MCP_TOOL_NAMES: &[&str] = &[
     "api_controller",
     "api_command_help",
     "api_disconnect",
+    "manage_custom_prompts",
 ];
 
+/// Operations deprecated and removed from MCP `api_controller` because they are
+/// unsuitable for AI agents (e.g. 20 Hz manual driving, huge raw terrain dumps,
+/// low-level protocol/debug ops, or fragile view-relative clicks).
+/// Returns an actionable migration hint pointing the AI to the recommended ops.
+fn deprecated_mcp_op_guidance(op: &str) -> Option<&'static str> {
+    match op {
+        "drive" | "drive_local" | "drive_flight" | "drive_swim" | "drive_climb"
+        | "drive_vehicle" | "steer_glide" | "set_input" | "look_delta" | "sprint"
+        | "sneak" | "jump" | "set_auto_jump" | "set_camera_mode" | "walk_x"
+        | "avoid_obstacle" => Some(
+            "use `navigate`, `navigate_3d`, `follow_entity`, `walk`, `look_at`, `look_at_actor`, or `stop` (camera auto-aims automatically)",
+        ),
+        "status" | "terrain" => Some(
+            "use `observation`, `get_player_status`, `get_world_snapshot`, or `get_nearby_blocks` for compact AI-friendly state",
+        ),
+        "block_state" | "entity_hitbox" | "level_block" | "load_packs" | "get_packs"
+        | "request_sub_chunk" | "get_chunks" | "get_chunk_publisher"
+        | "request_chunk_radius" | "get_packet_violations" | "get_resource_packs"
+        | "send_network_latency" | "send_block_actor_data" | "get_transfer" => Some(
+            "low-level protocol/debug op; use `get_world_snapshot`, `get_nearby_blocks`, `get_block`, or `get_world_state` instead",
+        ),
+        "get_camera_state" | "get_input_state" | "get_movement_state"
+        | "get_view_state" | "get_debug_state" | "subscribe_events"
+        | "get_action_result" | "get_action_history" | "get_available_commands"
+        | "api_info" => Some(
+            "use `observation`, `get_player_status`, `get_action_status`, or `api_command_help` instead",
+        ),
+        "attack_at_view" | "interact_at_view" | "interact_block_at_view"
+        | "break_block_at_view" | "place_block_at_view" | "get_target_at_view"
+        | "get_block_at_view" | "pick_block" | "jump_place_block" | "repeat_interact" => Some(
+            "view-relative/manual op; use coordinate or entity-ID ops (`attack`, `attack_nearest`, `interact_actor`, `mine`, `place_block`, `open_container`, `get_nearby_blocks`, `get_nearby_entities`) which auto-aim automatically",
+        ),
+        "move_inventory" | "transfer_inventory" | "swap_inventory_slots" | "give_item"
+        | "get_player_inventory" | "player_info" => Some(
+            "use `move_item`, `equip_item`, `equip_best_weapon`, `equip_armor`, `drop_item`, `get_inventory_summary`, `get_player_list`, or `get_entity_state` instead",
+        ),
+        _ => None,
+    }
+}
+
+fn is_mcp_ai_op(op: &str) -> bool {
+    op != "execute_sequence" && deprecated_mcp_op_guidance(op).is_none()
+}
+
 fn tool_list() -> Value {
-    let operations = mcbe_rs_types::command::OPERATIONS.iter()
-        .filter(|op| **op != "execute_sequence")
+    let operations = mcbe_rs_types::command::OPERATIONS
+        .iter()
+        .copied()
+        .filter(|op| is_mcp_ai_op(op))
         .map(|op| json!(op))
         .collect::<Vec<_>>();
     json!({
@@ -1017,11 +1067,11 @@ fn tool_list() -> Value {
             },
             {
                 "name":"api_controller",
-                "description":"Queue and execute 1..=64 Controller API commands in order. Each command is validated before execution; mutations are never parallelized. Nested execute_sequence is not accepted.",
+                "description":"Queue and execute 1..=64 AI-friendly Controller API commands in order. Camera automatically aims at targets for place_block, mine, navigate, navigate_3d, walk, attack, interact_actor, open_container, and use_item. Equipment ops (equip_item, equip_armor, unequip_item, equip_best_weapon, get_entity_equipment, get_inventory) are fully supported. Low-level human-input/debug ops (drive, status, terrain, *_at_view, etc.) are removed; use api_command_help to see supported AI ops.",
                 "inputSchema":{
                     "type":"object",
                     "properties":{
-                        "commands":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"op":{"type":"string","enum":operations}},"required":["op"],"additionalProperties":true},"description":"Ordered Controller API command objects. Use api_command_help to inspect operations and their arguments."},
+                        "commands":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"op":{"type":"string","enum":operations}},"required":["op"],"additionalProperties":true},"description":"Ordered AI-friendly Controller API command objects. Use api_command_help to inspect operations and their arguments."},
                         "stop_on_error":{"type":"boolean","default":true,"description":"Stop at the first failed command; false continues with the remaining queue."},
                         "step_delay_ms":{"type":"integer","minimum":0,"maximum":5000,"default":0,"description":"Optional delay between commands."},
                         "timeout_ms":{"type":"integer","minimum":100,"maximum":120000,"default":60000,"description":"Overall queue execution budget."}
@@ -1033,7 +1083,7 @@ fn tool_list() -> Value {
             },
             {
                 "name":"api_command_help",
-                "description":"List queueable Controller API commands and their argument schemas. Nested execute_sequence is omitted. Optionally filter by operation name or description.",
+                "description":"List AI-friendly queueable Controller API commands and their argument schemas (deprecated human-control/raw-protocol ops are excluded). Optionally filter by operation name or description.",
                 "inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Optional case-insensitive substring filter"}},"additionalProperties":false},
                 "annotations":{"readOnlyHint":true}
             },
@@ -1041,6 +1091,37 @@ fn tool_list() -> Value {
                 "name":"api_disconnect",
                 "description":"Disconnect the active Bedrock session owned by this Controller.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                "annotations":{"readOnlyHint":false}
+            },
+            {
+                "name":"manage_custom_prompts",
+                "description":"List, create/update (upsert), or delete custom MCP prompt commands (/mcbe-rs-api:<name>). Saved to MCBE_MCP_PROMPTS_FILE or ~/.config/mcbe-rs/mcp-prompts.json and immediately reflected in prompts/list and prompts/get.",
+                "inputSchema":{
+                    "type":"object",
+                    "properties":{
+                        "action":{"type":"string","enum":["list","upsert","delete"],"description":"Operation to perform on custom prompts"},
+                        "name":{"type":"string","description":"Prompt command name (1..=64 chars: ASCII alphanumeric, '_', or '-'). Required for upsert and delete."},
+                        "description":{"type":"string","description":"Short description shown in /mcbe-rs-api:<name> command list (for upsert)."},
+                        "prompt":{"type":"string","description":"Instruction text for the prompt. Supports {{arg_name}} placeholders (for upsert)."},
+                        "arguments":{
+                            "type":"array",
+                            "description":"Optional prompt arguments for {{arg_name}} substitution (for upsert).",
+                            "items":{
+                                "type":"object",
+                                "properties":{
+                                    "name":{"type":"string"},
+                                    "description":{"type":"string"},
+                                    "required":{"type":"boolean"},
+                                    "default":{"type":"string"}
+                                },
+                                "required":["name"],
+                                "additionalProperties":false
+                            }
+                        }
+                    },
+                    "required":["action"],
+                    "additionalProperties":false
+                },
                 "annotations":{"readOnlyHint":false}
             }
         ]
@@ -1052,8 +1133,10 @@ fn controller_command_help(query: Option<&str>) -> Value {
     let Some(entries) = catalog["tools"].as_array() else {
         return json!({"count":0,"commands":[]});
     };
-    let allowed: HashSet<&str> = mcbe_rs_types::command::OPERATIONS.iter().copied()
-        .filter(|op| *op != "execute_sequence")
+    let allowed: HashSet<&str> = mcbe_rs_types::command::OPERATIONS
+        .iter()
+        .copied()
+        .filter(|op| is_mcp_ai_op(op))
         .collect();
     let query = query.map(str::to_ascii_lowercase);
     let mut seen = HashSet::new();
@@ -1107,35 +1190,238 @@ fn resource_list() -> Value {
     })
 }
 
-fn prompt_list() -> Value {
-    json!({
-        "prompts": [
-            {
-                "name": "pvp_combat",
-                "description": "Bedrock PvP combat decision loop using inventory, equipment, tracking, effects, and healing tools.",
-                "arguments": [
-                    {
-                        "name": "target",
-                        "description": "Optional opponent player name or runtime_id to focus",
-                        "required": false
-                    }
-                ]
-            },
-            {
-                "name": "ender_dragon_fight",
-                "description": "End dimension Ender Dragon fight loop: crystal destruction, dragon tracking, slow-falling/healing, and defeat detection.",
-                "arguments": []
-            },
-            {
-                "name": "survival_preparation",
-                "description": "Prepare gear, food, and crafted supplies with verified inventory synchronization.",
-                "arguments": []
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomPromptArgument {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomPrompt {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(alias = "text", alias = "template")]
+    prompt: String,
+    #[serde(default)]
+    arguments: Vec<CustomPromptArgument>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CustomPromptFile {
+    prompts: Vec<CustomPrompt>,
+}
+
+fn is_valid_prompt_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn custom_prompts_file_path() -> PathBuf {
+    if let Ok(raw) = std::env::var(MCP_PROMPTS_FILE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        return PathBuf::from(appdata).join("mcbe-rs").join("mcp-prompts.json");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("mcbe-rs").join("mcp-prompts.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("mcbe-rs")
+            .join("mcp-prompts.json");
+    }
+    PathBuf::from("mcp-prompts.json")
+}
+
+fn parse_custom_prompts_json(raw: &str) -> Vec<CustomPrompt> {
+    let parsed: Vec<CustomPrompt> = if let Ok(file) = serde_json::from_str::<CustomPromptFile>(raw)
+    {
+        file.prompts
+    } else if let Ok(list) = serde_json::from_str::<Vec<CustomPrompt>>(raw) {
+        list
+    } else {
+        return Vec::new();
+    };
+    parsed
+        .into_iter()
+        .filter(|p| is_valid_prompt_name(&p.name) && !p.prompt.trim().is_empty())
+        .collect()
+}
+
+fn read_custom_prompts_from_path(path: &Path) -> Vec<CustomPrompt> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_custom_prompts_json(&raw)
+}
+
+fn load_custom_prompts() -> Vec<CustomPrompt> {
+    let primary = custom_prompts_file_path();
+    let mut merged: Vec<CustomPrompt> = read_custom_prompts_from_path(&primary);
+    // Also merge ./mcp-prompts.json when running from a project directory (unless it's the same path).
+    if std::env::var_os(MCP_PROMPTS_FILE_ENV).is_none() {
+        let local = PathBuf::from("mcp-prompts.json");
+        if local != primary && local.exists() {
+            for prompt in read_custom_prompts_from_path(&local) {
+                if let Some(existing) = merged.iter_mut().find(|p| p.name == prompt.name) {
+                    *existing = prompt;
+                } else {
+                    merged.push(prompt);
+                }
             }
-        ]
-    })
+        }
+    }
+    merged
+}
+
+fn save_custom_prompts_to_path(path: &Path, prompts: &[CustomPrompt]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = CustomPromptFile {
+        prompts: prompts.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, json)
+}
+
+fn render_custom_prompt_template(prompt: &CustomPrompt, args: &Value) -> String {
+    let mut rendered = prompt.prompt.clone();
+    for arg in &prompt.arguments {
+        let placeholder = format!("{{{{{}}}}}", arg.name);
+        let value = args
+            .get(&arg.name)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or(arg.default.as_deref())
+            .unwrap_or("");
+        rendered = rendered.replace(&placeholder, value);
+    }
+    if let Some(map) = args.as_object() {
+        for (key, val) in map {
+            if let Some(s) = val.as_str() {
+                rendered = rendered.replace(&format!("{{{{{key}}}}}"), s);
+            }
+        }
+    }
+    rendered
+}
+
+fn builtin_prompts() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "pvp_combat",
+            "description": "Bedrock PvP combat decision loop using inventory, equipment, tracking, effects, and healing tools.",
+            "arguments": [
+                {
+                    "name": "target",
+                    "description": "Optional opponent player name or runtime_id to focus",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "ender_dragon_fight",
+            "description": "End dimension Ender Dragon fight loop: crystal destruction, dragon tracking, slow-falling/healing, and defeat detection.",
+            "arguments": []
+        }),
+        json!({
+            "name": "survival_preparation",
+            "description": "Prepare gear, food, and crafted supplies with verified inventory synchronization.",
+            "arguments": []
+        }),
+        json!({
+            "name": "custom_instruction",
+            "description": "Execute any custom user instruction in Bedrock using mcbe-rs MCP tools (use manage_custom_prompts to save reusable /mcbe-rs-api:<name> commands).",
+            "arguments": [
+                {
+                    "name": "instruction",
+                    "description": "Custom instruction or task for the bot to execute",
+                    "required": true
+                },
+                {
+                    "name": "context",
+                    "description": "Optional extra constraints or target coordinates/items",
+                    "required": false
+                }
+            ]
+        }),
+    ]
+}
+
+fn prompt_list() -> Value {
+    let mut prompts = builtin_prompts();
+    for custom in load_custom_prompts() {
+        let entry = json!({
+            "name": custom.name,
+            "description": if custom.description.is_empty() {
+                "Custom mcbe-rs instruction"
+            } else {
+                custom.description.as_str()
+            },
+            "arguments": custom.arguments.iter().map(|arg| json!({
+                "name": arg.name,
+                "description": arg.description,
+                "required": arg.required
+            })).collect::<Vec<_>>()
+        });
+        if let Some(existing) = prompts
+            .iter_mut()
+            .find(|p| p["name"].as_str() == Some(custom.name.as_str()))
+        {
+            *existing = entry;
+        } else {
+            prompts.push(entry);
+        }
+    }
+    json!({ "prompts": prompts })
 }
 
 fn prompt_get(name: &str, args: &Value) -> Option<Value> {
+    if let Some(custom) = load_custom_prompts().into_iter().find(|p| p.name == name) {
+        let description = if custom.description.is_empty() {
+            "Custom mcbe-rs instruction".to_string()
+        } else {
+            custom.description.clone()
+        };
+        let text = render_custom_prompt_template(&custom, args);
+        return Some(json!({
+            "description": description,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": text
+                    }
+                }
+            ]
+        }));
+    }
     let target = args
         .get("target")
         .and_then(|v| v.as_str())
@@ -1170,6 +1456,33 @@ fn prompt_get(name: &str, args: &Value) -> Option<Value> {
              3. Equip & sustain: use `equip_item` for weapon, shield/totem, and armor, and use `consume_item` whenever hunger < 18 or before entering combat."
                 .to_string(),
         ),
+        "custom_instruction" => {
+            let instruction = args
+                .get("instruction")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Inspect the current surroundings and await further instructions.");
+            let extra = args
+                .get("context")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut body = format!(
+                "Execute the following custom instruction in Minecraft Bedrock Edition using mcbe-rs MCP tools (`api_controller` and `api_command_help`):\n\
+                 Instruction: {instruction}\n"
+            );
+            if let Some(ctx) = extra {
+                body.push_str(&format!("Context: {ctx}\n"));
+            }
+            body.push_str(
+                "Guidelines:\n\
+                 1. Check live state first (`observation`, `get_inventory`, `get_nearby_blocks`, `get_nearby_entities`).\n\
+                 2. Queue AI-friendly operations via `api_controller` (camera auto-aims automatically for movement, mining, placement, combat, and containers).\n\
+                 3. Verify completion and report concise progress.",
+            );
+            ("Custom mcbe-rs instruction", body)
+        }
         _ => return None,
     };
     Some(json!({
@@ -1184,6 +1497,109 @@ fn prompt_get(name: &str, args: &Value) -> Option<Value> {
             }
         ]
     }))
+}
+
+fn handle_manage_custom_prompts(args: &serde_json::Map<String, Value>) -> Result<Value, String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "action must be one of: list, upsert, delete".to_string())?;
+    let path = custom_prompts_file_path();
+    match action {
+        "list" => {
+            let custom = load_custom_prompts();
+            let builtin_names: Vec<String> = builtin_prompts()
+                .into_iter()
+                .filter_map(|p| p["name"].as_str().map(ToOwned::to_owned))
+                .collect();
+            Ok(json!({
+                "path": path.display().to_string(),
+                "builtin_prompts": builtin_names,
+                "custom_prompts": custom,
+                "total_prompts": prompt_list()["prompts"].as_array().map_or(0, Vec::len)
+            }))
+        }
+        "upsert" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| is_valid_prompt_name(s))
+                .ok_or_else(|| {
+                    "name must be 1..=64 ASCII alphanumeric, '_' or '-' characters".to_string()
+                })?;
+            let prompt_text = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "prompt must be a non-empty string".to_string())?;
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let arguments: Vec<CustomPromptArgument> = match args.get("arguments") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(val) => serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid arguments: {e}"))?,
+            };
+            for arg in &arguments {
+                if !is_valid_prompt_name(&arg.name) {
+                    return Err(format!("invalid argument name '{}'", arg.name));
+                }
+            }
+            let entry = CustomPrompt {
+                name: name.to_string(),
+                description,
+                prompt: prompt_text.to_string(),
+                arguments,
+            };
+            let mut stored = read_custom_prompts_from_path(&path);
+            let replaced = if let Some(existing) = stored.iter_mut().find(|p| p.name == name) {
+                *existing = entry.clone();
+                true
+            } else {
+                stored.push(entry.clone());
+                false
+            };
+            save_custom_prompts_to_path(&path, &stored)
+                .map_err(|e| format!("failed to save custom prompts to {}: {e}", path.display()))?;
+            Ok(json!({
+                "saved": true,
+                "replaced": replaced,
+                "command": format!("/mcbe-rs-api:{name}"),
+                "path": path.display().to_string(),
+                "prompt": entry
+            }))
+        }
+        "delete" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| is_valid_prompt_name(s))
+                .ok_or_else(|| {
+                    "name must be 1..=64 ASCII alphanumeric, '_' or '-' characters".to_string()
+                })?;
+            let mut stored = read_custom_prompts_from_path(&path);
+            let before = stored.len();
+            stored.retain(|p| p.name != name);
+            let deleted = stored.len() != before;
+            if deleted {
+                save_custom_prompts_to_path(&path, &stored).map_err(|e| {
+                    format!("failed to save custom prompts to {}: {e}", path.display())
+                })?;
+            }
+            Ok(json!({
+                "deleted": deleted,
+                "name": name,
+                "path": path.display().to_string()
+            }))
+        }
+        _ => Err("action must be one of: list, upsert, delete".to_string()),
+    }
 }
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
@@ -1763,6 +2179,61 @@ fn strip_optional_nulls(value: &mut Value) {
     }
 }
 
+fn extract_vec3_f32(value: Option<&Value>) -> Option<[f32; 3]> {
+    let arr = value?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
+}
+
+/// Build an automatic camera-aim step (`look_at`, `look_at_actor`, or `look`)
+/// to execute immediately before an MCP world-interaction or movement command.
+fn mcp_auto_aim_step(cmd: &serde_json::Map<String, Value>) -> Option<Value> {
+    let op = cmd.get("op").and_then(Value::as_str)?;
+    match op {
+        "place_block" => {
+            let pos = extract_vec3_f32(cmd.get("position"))?;
+            let click = extract_vec3_f32(cmd.get("click")).unwrap_or([0.5, 0.5, 0.5]);
+            Some(json!({
+                "op": "look_at",
+                "target": [pos[0] + click[0], pos[1] + click[1], pos[2] + click[2]]
+            }))
+        }
+        "mine" | "open_container" | "use_item" => {
+            let pos = extract_vec3_f32(cmd.get("position"))?;
+            Some(json!({
+                "op": "look_at",
+                "target": [pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5]
+            }))
+        }
+        "navigate" | "navigate_3d" => {
+            let pos = extract_vec3_f32(cmd.get("target"))?;
+            Some(json!({
+                "op": "look_at",
+                "target": [pos[0] + 0.5, pos[1] + 1.62, pos[2] + 0.5]
+            }))
+        }
+        "walk" => {
+            let distance = cmd.get("distance").and_then(Value::as_f64)? as f32;
+            let yaw = if distance >= 0.0 { 0.0 } else { 180.0 };
+            Some(json!({ "op": "look", "pitch": 0.0, "yaw": yaw }))
+        }
+        "attack" | "interact_actor" | "ride_actor" => {
+            let runtime_id = cmd.get("runtime_id").and_then(Value::as_str)?;
+            Some(json!({
+                "op": "look_at_actor",
+                "runtime_id": runtime_id
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<Command, String> {
     let raw = args.get("commands").and_then(Value::as_array).ok_or("commands must be an array")?;
     if !(1..=64).contains(&raw.len()) {
@@ -1794,6 +2265,11 @@ fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<C
         strip_optional_nulls(&mut raw_command);
         let op = raw_command.get("op").and_then(Value::as_str)
             .ok_or_else(|| format!("command {index} requires an op"))?;
+        if let Some(guidance) = deprecated_mcp_op_guidance(op) {
+            return Err(format!(
+                "command {index} uses deprecated/removed MCP op `{op}` (unsuitable for AI): {guidance}"
+            ));
+        }
         if !allowed.contains(op) {
             return Err(format!("command {index} uses an unknown Controller API op `{op}`"));
         }
@@ -1805,8 +2281,15 @@ fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<C
             return Err(format!("command {index} must be an object"));
         };
         enforce_mcp_reach_and_aim(map);
+        let aim_step = mcp_auto_aim_step(map);
         serde_json::from_value::<Command>(command.clone())
             .map_err(|error| format!("invalid command {index}: {error}"))?;
+        let remaining_after = raw.len() - index;
+        if commands.len() + 1 + remaining_after <= 64
+            && let Some(aim_step) = aim_step
+        {
+            commands.push(aim_step);
+        }
         commands.push(command);
     }
     Ok(Command::ExecuteSequence {
@@ -1939,7 +2422,7 @@ async fn handle_rpc(
                 "capabilities": {
                     "tools": { "listChanged": false },
                     "resources": { "subscribe": false, "listChanged": false },
-                    "prompts": { "listChanged": false }
+                    "prompts": { "listChanged": true }
                 },
                 "serverInfo": {"name":"mcbe-rs-api","version":env!("CARGO_PKG_VERSION")}
             })
@@ -2049,6 +2532,14 @@ async fn handle_rpc(
                 };
                 let help = controller_command_help(query);
                 json!({"isError":false,"content":[{"type":"text","text":help.to_string()}]})
+            } else if name == "manage_custom_prompts" {
+                match handle_manage_custom_prompts(&args) {
+                    Ok(value) => json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]}),
+                    Err(message) => {
+                        backend.metrics().record(name, call_started.elapsed(), true);
+                        return Some(error(id, -32602, &message));
+                    }
+                }
             } else if name == "api_controller" {
                 if args.keys().any(|key| !matches!(key.as_str(), "commands" | "stop_on_error" | "step_delay_ms" | "timeout_ms")) {
                     backend.metrics().record(name, call_started.elapsed(), true);
@@ -2625,19 +3116,32 @@ mod tests {
         let listed = tool_list();
         let tools = listed["tools"].as_array().unwrap();
         let names = tools.iter().filter_map(|tool| tool["name"].as_str()).collect::<HashSet<_>>();
-        let expected = ["api_ping", "api_controller", "api_command_help", "api_disconnect"].into_iter().collect::<HashSet<_>>();
+        let expected = MCP_TOOL_NAMES.iter().copied().collect::<HashSet<_>>();
         assert_eq!(names, expected);
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), MCP_TOOL_NAMES.len());
 
         let help = controller_command_help(None);
         let commands = help["commands"].as_array().unwrap();
         let ops = commands.iter().filter_map(|command| command["op"].as_str()).collect::<HashSet<_>>();
-        for operation in mcbe_rs_types::command::OPERATIONS.iter().filter(|op| **op != "execute_sequence") {
-            assert!(ops.contains(operation), "CommandHelp is missing queueable Controller op `{operation}`");
+        for operation in mcbe_rs_types::command::OPERATIONS.iter().copied().filter(|op| is_mcp_ai_op(op)) {
+            assert!(ops.contains(operation), "CommandHelp is missing AI-friendly Controller op `{operation}`");
         }
         assert!(!ops.contains("execute_sequence"));
-        assert_eq!(commands.len(), mcbe_rs_types::command::OPERATIONS.iter().copied().filter(|op| *op != "execute_sequence").collect::<HashSet<_>>().len());
-        assert_eq!(controller_command_help(Some("get_debug_state"))["count"], 1);
+        assert!(!ops.contains("drive"));
+        assert!(!ops.contains("status"));
+        assert!(!ops.contains("terrain"));
+        assert!(!ops.contains("get_debug_state"));
+        assert!(!ops.contains("break_block_at_view"));
+        assert_eq!(
+            commands.len(),
+            mcbe_rs_types::command::OPERATIONS
+                .iter()
+                .copied()
+                .filter(|op| is_mcp_ai_op(op))
+                .collect::<HashSet<_>>()
+                .len()
+        );
+        assert_eq!(controller_command_help(Some("get_world_snapshot"))["count"], 1);
     }
 
     #[test]
@@ -2653,15 +3157,46 @@ mod tests {
         let nested = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"commands":[{"op":"execute_sequence","steps":[{"op":"ping"}]}]})).unwrap();
         assert!(build_api_controller_queue(&nested).unwrap_err().contains("cannot nest"));
 
-        let movement = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+        // Deprecated AI-unfriendly ops are rejected with clear guidance
+        for (bad_cmd, expected_hint) in [
+            (json!({"op":"drive","x":1,"z":0,"pitch":0,"yaw":0}), "navigate"),
+            (json!({"op":"status"}), "observation"),
+            (json!({"op":"terrain"}), "get_world_snapshot"),
+            (json!({"op":"break_block_at_view"}), "mine"),
+            (json!({"op":"get_debug_state"}), "observation"),
+            (json!({"op":"move_inventory","from":0,"to":1}), "move_item"),
+        ] {
+            let req = serde_json::from_value::<serde_json::Map<String, Value>>(json!({"commands":[bad_cmd]})).unwrap();
+            let err = build_api_controller_queue(&req).unwrap_err();
+            assert!(err.contains("deprecated/removed"), "unexpected error: {err}");
+            assert!(err.contains(expected_hint), "missing guidance `{expected_hint}` in: {err}");
+        }
+
+        // Auto-aim steps are automatically prepended for place_block, mine, navigate_3d, walk, attack
+        let auto_aim = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
             "commands": [
-                {"op":"jump_place_block"},
-                {"op":"plan_path_3d","target":[-2,65,8]},
+                {"op":"place_block","position":[1,64,2],"face":1,"click":[0.5,1.0,0.5],"slot":0},
+                {"op":"mine","position":[3,64,4]},
                 {"op":"navigate_3d","target":[-2,65,8]},
-                {"op":"navigate_3d"}
+                {"op":"walk","distance":3.0},
+                {"op":"attack","runtime_id":"42"}
             ]
         })).unwrap();
-        assert!(matches!(build_api_controller_queue(&movement), Ok(Command::ExecuteSequence { steps, .. }) if steps.len() == 4));
+        let Ok(Command::ExecuteSequence { steps, .. }) = build_api_controller_queue(&auto_aim) else {
+            panic!("expected ExecuteSequence");
+        };
+        assert_eq!(steps.len(), 10);
+        assert_eq!(steps[0]["op"], "look_at");
+        assert_eq!(steps[1]["op"], "place_block");
+        assert_eq!(steps[2]["op"], "look_at");
+        assert_eq!(steps[3]["op"], "mine");
+        assert_eq!(steps[3]["aim"], true);
+        assert_eq!(steps[4]["op"], "look_at");
+        assert_eq!(steps[5]["op"], "navigate_3d");
+        assert_eq!(steps[6]["op"], "look");
+        assert_eq!(steps[7]["op"], "walk");
+        assert_eq!(steps[8]["op"], "look_at_actor");
+        assert_eq!(steps[9]["op"], "attack");
     }
 
     #[test]
@@ -2750,10 +3285,10 @@ mod tests {
 
         let help = handle_rpc(&backend, &mut initialized, true, json!({
             "jsonrpc":"2.0","id":4,"method":"tools/call",
-            "params":{"name":"api_command_help","arguments":{"query":"api_info"}}
+            "params":{"name":"api_command_help","arguments":{"query":"get_world_snapshot"}}
         })).await.unwrap();
         let help_json: Value = serde_json::from_str(help["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(help_json["commands"][0]["op"], "api_info");
+        assert_eq!(help_json["commands"][0]["op"], "get_world_snapshot");
     }
 
     #[tokio::test]
@@ -2852,7 +3387,32 @@ mod tests {
             .handle(json!({"jsonrpc": "2.0", "id": 21, "method": "prompts/list"}))
             .await
             .unwrap();
-        assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 3);
+        let prompt_names: Vec<&str> = prompts["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(prompt_names.contains(&"pvp_combat"));
+        assert!(prompt_names.contains(&"ender_dragon_fight"));
+        assert!(prompt_names.contains(&"survival_preparation"));
+        assert!(prompt_names.contains(&"custom_instruction"));
+
+        let custom_inst = bridge
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 210,
+                "method": "prompts/get",
+                "params": {"name": "custom_instruction", "arguments": {"instruction": "Build a wooden house"}}
+            }))
+            .await
+            .unwrap();
+        assert!(
+            custom_inst["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Build a wooden house")
+        );
 
         let dragon_prompt = bridge
             .handle(json!({
@@ -2880,7 +3440,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 4);
+        assert_eq!(tool_names.len(), MCP_TOOL_NAMES.len());
         for expected in MCP_TOOL_NAMES {
             assert!(tool_names.contains(expected), "missing MCP tool {expected}");
         }
@@ -2890,14 +3450,14 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "api_command_help", "arguments": {"query": "get_debug_state"}}
+                "params": {"name": "api_command_help", "arguments": {"query": "get_world_snapshot"}}
             }))
             .await
             .unwrap();
         let help_text = help["result"]["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(help_text).unwrap();
         assert_eq!(parsed["count"], 1);
-        assert_eq!(parsed["commands"][0]["op"], "get_debug_state");
+        assert_eq!(parsed["commands"][0]["op"], "get_world_snapshot");
     }
 
     #[tokio::test]
@@ -3017,7 +3577,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "api_controller",
-                    "arguments": {"commands": [{"op":"ping"},{"op":"get_debug_state"}]}
+                    "arguments": {"commands": [{"op":"ping"},{"op":"observation"}]}
                 }
             }))
             .await
@@ -3134,9 +3694,9 @@ mod tests {
             .await
             .unwrap();
         let tools = tools_res["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), MCP_TOOL_NAMES.len());
         let names = tools.iter().filter_map(|tool| tool["name"].as_str()).collect::<HashSet<_>>();
-        let expected = ["api_ping", "api_controller", "api_command_help", "api_disconnect"].into_iter().collect::<HashSet<_>>();
+        let expected = MCP_TOOL_NAMES.iter().copied().collect::<HashSet<_>>();
         assert_eq!(names, expected);
 
         let obs_call: Value = client
@@ -3282,12 +3842,12 @@ mod tests {
             .post(&url)
             .json(&json!({
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
-                "params":{"name":"api_command_help","arguments":{"query":"get_debug_state"}}
+                "params":{"name":"api_command_help","arguments":{"query":"get_world_snapshot"}}
             }))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(help["result"]["isError"], false);
         let help_json: Value = serde_json::from_str(help["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(help_json["commands"][0]["op"], "get_debug_state");
+        assert_eq!(help_json["commands"][0]["op"], "get_world_snapshot");
 
         let ping: Value = client
             .post(&url)
@@ -3304,7 +3864,7 @@ mod tests {
             .post(&url)
             .json(&json!({
                 "jsonrpc":"2.0","id":3,"method":"tools/call",
-                "params":{"name":"api_controller","arguments":{"commands":[{"op":"ping"},{"op":"get_debug_state"}]}}
+                "params":{"name":"api_controller","arguments":{"commands":[{"op":"ping"},{"op":"observation"}]}}
             }))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(queue["result"]["isError"], false);
@@ -3323,5 +3883,75 @@ mod tests {
         assert_eq!(disconnect["result"]["isError"], false);
 
         server.abort();
+    }
+
+    #[test]
+    fn custom_prompts_parse_render_and_roundtrip() {
+        let array_json = r#"[
+            {
+                "name": "build_house",
+                "description": "Build a small shelter",
+                "prompt": "Build a {{size}} house with {{material}}.",
+                "arguments": [
+                    { "name": "size", "description": "House size", "required": false, "default": "small" },
+                    { "name": "material", "description": "Block type", "required": true }
+                ]
+            },
+            {
+                "name": "bad name!",
+                "prompt": "Should be ignored"
+            }
+        ]"#;
+        let parsed = parse_custom_prompts_json(array_json);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "build_house");
+
+        let rendered = render_custom_prompt_template(
+            &parsed[0],
+            &json!({"material": "oak_planks"}),
+        );
+        assert_eq!(rendered, "Build a small house with oak_planks.");
+
+        let rendered_override = render_custom_prompt_template(
+            &parsed[0],
+            &json!({"size": "large", "material": "stone_bricks"}),
+        );
+        assert_eq!(rendered_override, "Build a large house with stone_bricks.");
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "mcbe-rs-custom-prompts-test-{}.json",
+            Uuid::new_v4()
+        ));
+        save_custom_prompts_to_path(&temp_path, &parsed).unwrap();
+        let reloaded = read_custom_prompts_from_path(&temp_path);
+        let _ = std::fs::remove_file(&temp_path);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].name, "build_house");
+        assert_eq!(reloaded[0].prompt, "Build a {{size}} house with {{material}}.");
+    }
+
+    #[test]
+    fn api_controller_supports_equipment_operations() {
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "commands".into(),
+            json!([
+                {"op": "get_entity_equipment"},
+                {"op": "equip_armor", "slot": 0, "armor_slot": "head"},
+                {"op": "equip_item", "item": "diamond_chestplate", "target": "torso"},
+                {"op": "equip_item", "item": "shield", "target": "offhand"},
+                {"op": "equip_best_weapon"},
+                {"op": "unequip_item", "target": "head"},
+                {"op": "unequip_item", "target": "offhand", "slot": 12}
+            ]),
+        );
+        let cmd = build_api_controller_queue(&args).expect("equipment ops should queue cleanly");
+        let serialized = serde_json::to_value(cmd).unwrap();
+        let steps = serialized["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 7);
+        assert_eq!(steps[5]["op"], "unequip_item");
+        assert_eq!(steps[5]["target"], "head");
+        assert!(steps[5].get("slot").is_none() || steps[5]["slot"].is_null());
+        assert_eq!(steps[6]["slot"], 12);
     }
 }

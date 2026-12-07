@@ -1047,6 +1047,7 @@ export function blockByName(name: string | undefined): BlockId {
 }
 
 const ITEM_STEM_OVERRIDES: Record<string, string> = {
+  // Food & fish
   cooked_beef: "beef_cooked",
   beef: "beef_raw",
   cooked_porkchop: "porkchop_cooked",
@@ -1059,11 +1060,20 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   rabbit: "rabbit_raw",
   cooked_cod: "fish_cooked",
   cod: "fish_raw",
-  cooked_salmon: "salmon_cooked",
-  salmon: "salmon_raw",
+  cooked_salmon: "fish_salmon_cooked",
+  salmon: "fish_salmon_raw",
+  pufferfish: "fish_pufferfish_raw",
+  tropical_fish: "fish_clownfish_raw",
   golden_apple: "apple_golden",
   enchanted_golden_apple: "apple_golden",
   golden_carrot: "carrot_golden",
+  melon_slice: "melon",
+  glistering_melon_slice: "melon_speckled",
+  baked_potato: "potato_baked",
+  poisonous_potato: "potato_poisonous",
+  popped_chorus_fruit: "chorus_fruit_popped",
+  fermented_spider_eye: "spider_eye_fermented",
+  // Tools & armor
   wooden_sword: "wood_sword",
   wooden_pickaxe: "wood_pickaxe",
   wooden_axe: "wood_axe",
@@ -1078,27 +1088,85 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   golden_chestplate: "gold_chestplate",
   golden_leggings: "gold_leggings",
   golden_boots: "gold_boots",
+  golden_horse_armor: "gold_horse_armor",
+  turtle_helmet: "turtle_helmet",
+  elytra: "elytra",
+  broken_elytra: "broken_elytra",
+  shield: "empty_armor_slot_shield",
+  trident: "trident",
+  bow: "bow_standby",
+  crossbow: "crossbow_standby",
+  fishing_rod: "fishing_rod_uncast",
+  // Buckets
   bucket: "bucket_empty",
   water_bucket: "bucket_water",
   lava_bucket: "bucket_lava",
   milk_bucket: "bucket_milk",
-  bow: "bow_standby",
-  crossbow: "crossbow_standby",
+  powder_snow_bucket: "bucket_powder_snow",
+  cod_bucket: "bucket_cod",
+  salmon_bucket: "bucket_salmon",
+  pufferfish_bucket: "bucket_pufferfish",
+  tropical_fish_bucket: "bucket_tropical",
+  axolotl_bucket: "bucket_axolotl",
+  tadpole_bucket: "bucket_tadpole",
+  // Books & maps
   book: "book_normal",
   writable_book: "book_writable",
   written_book: "book_written",
   enchanted_book: "book_enchanted",
-  oak_door: "door_wood",
-  iron_door: "door_iron",
-  red_bed: "bed_red",
-  white_bed: "bed_white",
-  wheat_seeds: "seeds_wheat",
-  melon_slice: "melon",
-  baked_potato: "potato_baked",
-  poisonous_potato: "potato_poisonous",
-  ender_pearl: "ender_pearl",
-  slime_ball: "slimeball",
+  filled_map: "map_filled",
+  empty_map: "map_empty",
+  // Potions & brewing
+  potion: "potion_bottle_drinkable",
+  splash_potion: "potion_bottle_splash",
+  lingering_potion: "potion_bottle_lingering",
+  glass_bottle: "potion_bottle_empty",
+  // Redstone, rails, minecarts, utility
   redstone: "redstone_dust",
+  clock: "clock_item",
+  compass: "compass_item",
+  recovery_compass: "recovery_compass_item",
+  minecart: "minecart_normal",
+  chest_minecart: "minecart_chest",
+  hopper_minecart: "minecart_hopper",
+  tnt_minecart: "minecart_tnt",
+  furnace_minecart: "minecart_furnace",
+  command_block_minecart: "minecart_command_block",
+  // Dyes & pigments
+  ink_sac: "dye_powder_black",
+  glow_ink_sac: "dye_powder_glow",
+  bone_meal: "dye_powder_white",
+  cocoa_beans: "dye_powder_brown",
+  lapis_lazuli: "dye_powder_blue",
+  // Doors, signs, seeds, misc
+  oak_door: "door_wood",
+  wooden_door: "door_wood",
+  iron_door: "door_iron",
+  spruce_door: "door_spruce",
+  birch_door: "door_birch",
+  jungle_door: "door_jungle",
+  acacia_door: "door_acacia",
+  dark_oak_door: "door_dark_oak",
+  oak_sign: "sign",
+  dark_oak_sign: "sign_darkoak",
+  wheat_seeds: "seeds_wheat",
+  pumpkin_seeds: "seeds_pumpkin",
+  melon_seeds: "seeds_melon",
+  beetroot_seeds: "seeds_beetroot",
+  sugar_cane: "reeds",
+  nether_brick: "netherbrick",
+  netherbrick: "netherbrick",
+  slime_ball: "slimeball",
+  totem_of_undying: "totem",
+  fire_charge: "fireball",
+  firework_rocket: "fireworks",
+  firework_star: "fireworks_charge",
+  heart_of_the_sea: "heartofthesea_closed",
+  nautilus_shell: "nautilus",
+  scute: "turtle_shell_piece",
+  turtle_scute: "turtle_shell_piece",
+  bell: "villagebell",
+  ender_pearl: "ender_pearl",
   gunpowder: "gunpowder",
   string: "string",
   bone: "bone",
@@ -1107,11 +1175,59 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   shears: "shears",
 };
 
+function resolveItemTextureStem(stem: string): string {
+  const direct = ITEM_STEM_OVERRIDES[stem];
+  if (direct) return direct;
+
+  // *_dye -> dye_powder_<color>
+  if (stem.endsWith("_dye")) {
+    const color = stem.slice(0, -4);
+    return `dye_powder_${color === "light_gray" ? "silver" : color}`;
+  }
+  // *_bed -> bed_<color>
+  if (stem.endsWith("_bed")) {
+    const color = stem.slice(0, -4);
+    return `bed_${color === "light_gray" ? "silver" : color}`;
+  }
+  // *_boat (non-chest) -> boat_<wood>
+  if (stem.endsWith("_boat") && !stem.endsWith("_chest_boat")) {
+    const wood = stem.slice(0, -5);
+    return `boat_${wood}`;
+  }
+  // *_sign -> sign_<wood>
+  if (stem.endsWith("_sign") && !stem.endsWith("_hanging_sign")) {
+    const wood = stem.slice(0, -5);
+    if (wood === "oak") return "sign";
+    if (wood === "dark_oak") return "sign_darkoak";
+    return `sign_${wood}`;
+  }
+  // music_disc_* -> record_<name>
+  if (stem.startsWith("music_disc_")) {
+    return `record_${stem.slice("music_disc_".length)}`;
+  }
+  // *_spawn_egg -> egg_<mob>
+  if (stem.endsWith("_spawn_egg")) {
+    const mob = stem.slice(0, -"_spawn_egg".length);
+    return `egg_${mob}`;
+  }
+  return stem;
+}
+
 /** Resolve an inventory item or block name to its texture URL under `/mc-textures/`. */
 export function itemTexturePath(
   itemName: string | null | undefined,
   blockName?: string | null | undefined,
 ): string | null {
+  const stem = itemName?.match(/^(?:minecraft:)?([a-z0-9_]+)$/)?.[1];
+  // Prefer item-specific icon when an explicit override or item-icon pattern exists (e.g. doors, beds, signs, armor, tools, sugar_cane, cake).
+  if (
+    stem &&
+    (stem in ITEM_STEM_OVERRIDES ||
+      /(?:_dye|_bed|_boat|_sign|_spawn_egg|_door|_helmet|_chestplate|_leggings|_boots|_horse_armor|_sword|_pickaxe|_axe|_shovel|_hoe)$/.test(stem) ||
+      stem.startsWith("music_disc_"))
+  ) {
+    return `/mc-textures/items/${encodeURIComponent(resolveItemTextureStem(stem))}.png`;
+  }
   const block = blockByName(blockName ?? itemName ?? undefined);
   if (block !== AIR && BLOCKS[block]) {
     const tex = BLOCKS[block].textures[1];
@@ -1119,8 +1235,7 @@ export function itemTexturePath(
       return `/mc-textures/blocks/${tex.split("/").map(encodeURIComponent).join("/")}.png`;
     }
   }
-  const stem = itemName?.match(/^minecraft:([a-z0-9_]+)$/)?.[1];
   if (!stem) return null;
-  const resolved = ITEM_STEM_OVERRIDES[stem] ?? stem;
+  const resolved = resolveItemTextureStem(stem);
   return `/mc-textures/items/${encodeURIComponent(resolved)}.png`;
 }

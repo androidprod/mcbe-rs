@@ -5,7 +5,7 @@ import type {
   OpenContainerInfo,
   PlayerInventory,
 } from "@mcbe-rs/api-types";
-import { ItemIcon, formatItemLabel } from "./ServerHotbar";
+import { ItemDurabilityBar, ItemIcon, formatDurabilitySuffix, formatItemLabel } from "./ServerHotbar";
 import { OreButton, OreDialog } from "./ore/OrePrimitives";
 
 type Recipe = {
@@ -416,7 +416,7 @@ export function ContainerDialog({
         disabled={disabled || actionBusy || Boolean(container?.transfer_pending)}
         aria-pressed={selected}
         aria-label={`${label}、スロット ${slot + 1}: ${name}${item ? ` ×${item.count}` : ""}`}
-        title={`${label} (Shift+クリックで即時移動 / 右クリックで1個移動): ${item ? `${name} ×${item.count}` : "空"}`}
+        title={`${label} (Shift+クリックで即時移動 / 右クリックで1個移動): ${item ? `${name} ×${item.count}${formatDurabilitySuffix(item)}` : "空"}`}
         onClick={(e) => void handleSlot(area, slot, item, e)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -426,6 +426,7 @@ export function ContainerDialog({
         {item && <>
           <ItemIcon key={`${item.runtime_id}:${item.name}:${item.block_name}`} item={item} name={name} />
           {item.count > 1 && <span className="ore-hotbar-count">{item.count}</span>}
+          <ItemDurabilityBar item={item} />
         </>}
       </button>
     );

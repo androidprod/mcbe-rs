@@ -29,7 +29,7 @@ mod navigation;
 mod scoreboard;
 /// Correlation guard for future inventory transactions.
 pub mod inventory_requests;
-mod skin;
+pub mod skin;
 pub use actors::RemoteActor;
 
 /// Bedrock protocol supported by this initial implementation.

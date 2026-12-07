@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxGeometry } from "three";
-import { blockClick, blockFace, movementDirection, playerAabb, raycast, stepPlayer } from "../src/lib/mc/physics.ts";
+import { blockClick, blockFace, bridgePlaceTarget, movementDirection, playerAabb, raycast, stepPlayer } from "../src/lib/mc/physics.ts";
 import { applyBoxUV, applySkinUV } from "../src/lib/mc/skin.ts";
 import { AIR, blockByName, itemTexturePath } from "../src/lib/mc/blocks.ts";
 import { BLOCK_CATALOG } from "../src/lib/mc/blockCatalog.ts";
+import {
+  DEFAULT_UI_SETTINGS,
+  loadUiSettings,
+  resetUiSettings,
+  saveUiSettings,
+} from "../src/lib/mc/settings.ts";
 import {
   DEFAULT_KEYBINDINGS,
   findConflicts,
@@ -309,4 +315,94 @@ test("Bedrock keybindings support all actions, conflict swapping, and readable f
   assert.equal(formatBindCode("Mouse0"), "左クリック");
   assert.equal(formatBindCode("ShiftLeft"), "左 Shift");
   assert.equal(formatBindCode("Slash"), "/");
+});
+
+test("WebUI settings persist, clamp out-of-range values, and reset via localStorage", () => {
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+
+  assert.deepEqual(loadUiSettings(mockStorage), DEFAULT_UI_SETTINGS);
+
+  saveUiSettings(
+    {
+      ...DEFAULT_UI_SETTINGS,
+      fov: 105,
+      sensitivity: 1.8,
+      soundVolume: 0.35,
+      soundEnabled: false,
+      autoJump: false,
+      cameraMode: "third_back",
+      touchMode: "on",
+      touchScale: 1.25,
+      toggleSneakMode: true,
+    },
+    mockStorage,
+  );
+
+  const loaded = loadUiSettings(mockStorage);
+  assert.equal(loaded.fov, 105);
+  assert.equal(loaded.sensitivity, 1.8);
+  assert.equal(loaded.soundVolume, 0.35);
+  assert.equal(loaded.soundEnabled, false);
+  assert.equal(loaded.autoJump, false);
+  assert.equal(loaded.cameraMode, "third_back");
+  assert.equal(loaded.touchMode, "on");
+  assert.equal(loaded.touchScale, 1.25);
+  assert.equal(loaded.toggleSneakMode, true);
+
+  // Corrupted or out-of-range values fall back / clamp safely
+  mockStorage.setItem("mcbe-rs.ui-settings.v1", JSON.stringify({ fov: 999, sensitivity: -5, cameraMode: "bogus" }));
+  const clamped = loadUiSettings(mockStorage);
+  assert.equal(clamped.fov, 110);
+  assert.equal(clamped.sensitivity, 0.3);
+  assert.equal(clamped.cameraMode, "first");
+
+  const reset = resetUiSettings(mockStorage);
+  assert.deepEqual(reset, DEFAULT_UI_SETTINGS);
+  assert.equal(store.size, 0);
+});
+
+test("bridgePlaceTarget targets the side face of the supporting block while looking down", () => {
+  const solid = new Set(["0,63,0"]);
+  const world = {
+    isSolid: (x, y, z) => solid.has(`${x},${y},${z}`),
+  };
+  // Looking down (-0.8 rad) and facing -Z (yaw = 0)
+  const hit = bridgePlaceTarget(world, {
+    pos: { x: 0.5, y: 65.62, z: 0.2 },
+    yaw: 0,
+    pitch: -0.8,
+  });
+  assert.ok(hit);
+  assert.equal(hit.x, 0);
+  assert.equal(hit.y, 63);
+  assert.equal(hit.z, 0);
+  assert.equal(hit.nx, 0);
+  assert.equal(hit.ny, 0);
+  assert.equal(hit.nz, -1);
+
+  // Not triggered when looking horizontally
+  assert.equal(
+    bridgePlaceTarget(world, { pos: { x: 0.5, y: 65.62, z: 0.2 }, yaw: 0, pitch: 0 }),
+    null,
+  );
+});
+
+test("itemTexturePath resolves Bedrock item overrides and patterns", () => {
+  assert.equal(itemTexturePath("minecraft:clock"), "/mc-textures/items/clock_item.png");
+  assert.equal(itemTexturePath("minecraft:compass"), "/mc-textures/items/compass_item.png");
+  assert.equal(itemTexturePath("minecraft:potion"), "/mc-textures/items/potion_bottle_drinkable.png");
+  assert.equal(itemTexturePath("minecraft:splash_potion"), "/mc-textures/items/potion_bottle_splash.png");
+  assert.equal(itemTexturePath("minecraft:totem_of_undying"), "/mc-textures/items/totem.png");
+  assert.equal(itemTexturePath("minecraft:light_gray_dye"), "/mc-textures/items/dye_powder_silver.png");
+  assert.equal(itemTexturePath("minecraft:blue_bed"), "/mc-textures/items/bed_blue.png");
+  assert.equal(itemTexturePath("minecraft:oak_boat"), "/mc-textures/items/boat_oak.png");
+  assert.equal(itemTexturePath("minecraft:music_disc_pigstep"), "/mc-textures/items/record_pigstep.png");
+  assert.equal(itemTexturePath("minecraft:zombie_spawn_egg"), "/mc-textures/items/egg_zombie.png");
+  assert.equal(itemTexturePath("minecraft:chest_minecart"), "/mc-textures/items/minecart_chest.png");
+  assert.equal(itemTexturePath("minecraft:sugar_cane"), "/mc-textures/items/reeds.png");
 });
