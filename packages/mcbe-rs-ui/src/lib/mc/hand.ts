@@ -6,6 +6,7 @@ import {
   resolveBlockVisual,
   type ResolvedBlockVisual,
 } from "./blockVisuals";
+import { applySkinUV } from "./skin";
 
 export class FirstPersonHand {
   readonly scene = new THREE.Scene();
@@ -49,20 +50,14 @@ export class FirstPersonHand {
 
   private createSteveArm() {
     const geo = new THREE.BoxGeometry(0.13, 0.42, 0.13);
-    const pos = geo.attributes.position;
-    const colors: number[] = [];
-    for (let i = 0; i < pos.count; i++) {
-      const y = pos.getY(i);
-      if (y > 0.05) {
-        colors.push(0x00 / 255, 0xaa / 255, 0xaa / 255);
-      } else {
-        colors.push(0xdb / 255, 0x9a / 255, 0x76 / 255);
-      }
-    }
-    geo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
-
-    const mat = new THREE.MeshLambertMaterial({
-      vertexColors: true,
+    applySkinUV(geo, { size: [4, 12, 4], base: [40, 16] }, false);
+    const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    new THREE.TextureLoader().load("/mc-textures/entity/droidprod.png", (tex) => {
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      mat.map = tex;
+      mat.needsUpdate = true;
     });
     this.armMesh = new THREE.Mesh(geo, mat);
     this.armMesh.position.set(0.08, -0.06, 0.05);

@@ -49,6 +49,7 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .route("/observation", get(observation))
         .route("/api-info", get(api_info))
         .route("/terrain", get(terrain))
+        .route("/terrain.bin", get(terrain_binary))
         .route("/block-states/{id}", get(block_state))
         .route("/entity-hitboxes/{kind}", get(entity_hitbox))
         .route("/packs", get(packs_summary))
@@ -423,12 +424,43 @@ async fn terrain(bot: State<Controller>) -> (StatusCode, Json<Value>) {
     command(bot, Json(Command::Terrain)).await
 }
 
+async fn terrain_binary(State(bot): State<Controller>) -> Response {
+    match bot.call(Command::Status).await {
+        Ok(value) => match value
+            .get("terrain")
+            .and_then(crate::binary::encode_terrain_binary)
+        {
+            Some(bytes) => (
+                StatusCode::OK,
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+        Err(error) => {
+            let status = match error.downcast_ref::<Failure>() {
+                Some(Failure::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::CONFLICT,
+            };
+            status.into_response()
+        }
+    }
+}
+
 async fn upgrade(
     ws: WebSocketUpgrade,
     State(bot): State<Controller>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     auth: Option<Extension<WsAuthProtocol>>,
 ) -> Response {
+    let binary_mode = uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|part| part == "binary=1"));
     let selected = if protocols(&headers).any(|p| p == WS_PROTOCOL) {
         Some(WS_PROTOCOL.to_owned())
     } else {
@@ -436,7 +468,7 @@ async fn upgrade(
     };
     ws.protocols(selected)
         .max_message_size(REQUEST_LIMIT)
-        .on_upgrade(move |socket| socket_loop(socket, bot))
+        .on_upgrade(move |socket| socket_loop(socket, bot, binary_mode))
 }
 
 fn ws_error(code: &str, error: impl std::fmt::Display, id: Option<Value>) -> Value {
@@ -467,13 +499,23 @@ async fn send_ws(socket: &mut WebSocket, payload: Value) -> bool {
     )
 }
 
-async fn socket_loop(mut socket: WebSocket, bot: Controller) {
+async fn send_ws_binary(socket: &mut WebSocket, bytes: Vec<u8>) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Binary(bytes.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn socket_loop(mut socket: WebSocket, bot: Controller, binary_mode: bool) {
     let mut events = bot.subscribe();
-    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<(Option<Value>, Command)>(32);
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<(Option<Value>, Command, bool)>(64);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Value>(32);
     let worker = tokio::spawn(async move {
-        while let Some((id, cmd)) = cmd_rx.recv().await {
+        while let Some((id, cmd, silent)) = cmd_rx.recv().await {
             let mut response = command(State(bot.clone()), Json(cmd)).await.1.0;
+            if silent {
+                continue;
+            }
             if let Some(id) = id {
                 response["id"] = id;
             }
@@ -489,7 +531,7 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller) {
                 match msg {
                     Message::Text(text) => match parse_ws_command(&text) {
                         Ok((id, cmd)) => {
-                            if cmd_tx.try_send((id.clone(), cmd)).is_err() {
+                            if cmd_tx.try_send((id.clone(), cmd, false)).is_err() {
                                 let err = ws_error("unavailable", "command queue full", id);
                                 if !send_ws(&mut socket, err).await { break; }
                             }
@@ -498,9 +540,16 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller) {
                             if !send_ws(&mut socket, error).await { break; }
                         }
                     },
-                    Message::Binary(_) => {
-                        let err = ws_error("invalid_request", "expected a JSON text frame", None);
-                        if !send_ws(&mut socket, err).await { break; }
+                    Message::Binary(bytes) => {
+                        if binary_mode {
+                            if let Ok(cmd) = crate::binary::decode_c2s_binary(&bytes) {
+                                // Fire-and-forget for high-frequency binary input frames (e.g. 20 Hz Drive).
+                                let _ = cmd_tx.try_send((None, cmd, true));
+                            }
+                        } else {
+                            let err = ws_error("invalid_request", "expected a JSON text frame", None);
+                            if !send_ws(&mut socket, err).await { break; }
+                        }
                     }
                     Message::Close(_) => break,
                     _ => continue,
@@ -511,13 +560,23 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller) {
                 if !send_ws(&mut socket, response).await { break; }
             }
             ev = events.recv() => {
-                let payload = match ev {
-                    Ok(event) => json!({"event": event}),
-                    Err(RecvError::Lagged(skipped)) =>
-                        json!({"event": {"type": "events_lagged", "skipped": skipped}}),
+                match ev {
+                    Ok(event) => {
+                        if binary_mode
+                            && let Some(bytes) = crate::binary::encode_event_binary(&event)
+                        {
+                            if !send_ws_binary(&mut socket, bytes).await { break; }
+                        } else {
+                            let payload = json!({"event": event});
+                            if !send_ws(&mut socket, payload).await { break; }
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        let payload = json!({"event": {"type": "events_lagged", "skipped": skipped}});
+                        if !send_ws(&mut socket, payload).await { break; }
+                    }
                     Err(RecvError::Closed) => break,
-                };
-                if !send_ws(&mut socket, payload).await { break; }
+                }
             }
         }
     }

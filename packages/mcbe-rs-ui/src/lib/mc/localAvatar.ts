@@ -73,7 +73,7 @@ export class LocalAvatar {
       [lLegMesh, { size: [4, 12, 4], base: [16, 48], legacyMirror: [0, 16] }],
     ];
 
-    new THREE.TextureLoader().load("/mc-textures/entity/steve.png", (tex) => {
+    new THREE.TextureLoader().load("/mc-textures/entity/droidprod.png", (tex) => {
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.NearestFilter;
       tex.colorSpace = THREE.SRGBColorSpace;

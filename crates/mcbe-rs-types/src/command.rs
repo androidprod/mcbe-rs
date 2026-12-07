@@ -459,6 +459,28 @@ pub enum Command {
     GetAvailableCommands {
         filter: Option<String>,
     },
+    GetServerCommands {
+        filter: Option<String>,
+        limit: Option<u16>,
+    },
+    GetActorIdentifiers {
+        filter: Option<String>,
+        limit: Option<u16>,
+    },
+    GetChunkPublisher,
+    RequestChunkRadius {
+        radius: i32,
+    },
+    GetPacketViolations,
+    GetResourcePacks,
+    SendBlockActorData {
+        position: [i32; 3],
+        nbt: serde_json::Value,
+    },
+    GetTransfer,
+    SendNetworkLatency {
+        timestamp: Option<u64>,
+    },
 }
 
 // Internally tagged unit variants in serde ignore `deny_unknown_fields`, so we
@@ -969,6 +991,33 @@ enum StrictCommand {
         #[serde(default)]
         filter: Option<String>,
     },
+    GetServerCommands {
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default)]
+        limit: Option<u16>,
+    },
+    GetActorIdentifiers {
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default)]
+        limit: Option<u16>,
+    },
+    GetChunkPublisher {},
+    RequestChunkRadius {
+        radius: i32,
+    },
+    GetPacketViolations {},
+    GetResourcePacks {},
+    SendBlockActorData {
+        position: [i32; 3],
+        nbt: serde_json::Value,
+    },
+    GetTransfer {},
+    SendNetworkLatency {
+        #[serde(default)]
+        timestamp: Option<u64>,
+    },
 }
 
 impl<'de> Deserialize<'de> for Command {
@@ -1237,6 +1286,23 @@ impl<'de> Deserialize<'de> for Command {
             StrictCommand::GetAvailableCommands { filter } => {
                 Self::GetAvailableCommands { filter }
             }
+            StrictCommand::GetServerCommands { filter, limit } => {
+                Self::GetServerCommands { filter, limit }
+            }
+            StrictCommand::GetActorIdentifiers { filter, limit } => {
+                Self::GetActorIdentifiers { filter, limit }
+            }
+            StrictCommand::GetChunkPublisher {} => Self::GetChunkPublisher,
+            StrictCommand::RequestChunkRadius { radius } => Self::RequestChunkRadius { radius },
+            StrictCommand::GetPacketViolations {} => Self::GetPacketViolations,
+            StrictCommand::GetResourcePacks {} => Self::GetResourcePacks,
+            StrictCommand::SendBlockActorData { position, nbt } => {
+                Self::SendBlockActorData { position, nbt }
+            }
+            StrictCommand::GetTransfer {} => Self::GetTransfer,
+            StrictCommand::SendNetworkLatency { timestamp } => {
+                Self::SendNetworkLatency { timestamp }
+            }
         })
     }
 }
@@ -1279,6 +1345,9 @@ pub const OPERATIONS: &[&str] = &[
     "list_recipes", "search_recipes",
     "respawn", "submit_form", "cancel_form",
     "get_creative_items", "take_creative_item", "pick_block", "get_available_commands",
+    "get_server_commands", "get_actor_identifiers", "get_chunk_publisher",
+    "request_chunk_radius", "get_packet_violations", "get_resource_packs",
+    "send_block_actor_data", "get_transfer", "send_network_latency",
 ];
 
 #[cfg(test)]
@@ -1363,12 +1432,21 @@ mod tests {
             r#"{"op":"mine","phase":"abort"}"#,
             r#"{"op":"mine","phase":"finish"}"#,
             r#"{"op":"mine"}"#,
+            r#"{"op":"get_server_commands","filter":"tp","limit":20}"#,
+            r#"{"op":"get_actor_identifiers","filter":"zombie","limit":10}"#,
+            r#"{"op":"get_chunk_publisher"}"#,
+            r#"{"op":"request_chunk_radius","radius":12}"#,
+            r#"{"op":"get_packet_violations"}"#,
+            r#"{"op":"get_resource_packs"}"#,
+            r#"{"op":"send_block_actor_data","position":[1,64,2],"nbt":{"id":"Sign","Text":"hello"}}"#,
+            r#"{"op":"get_transfer"}"#,
+            r#"{"op":"send_network_latency","timestamp":12345}"#,
         ] {
             let parsed: Command = serde_json::from_str(raw)
                 .unwrap_or_else(|e| panic!("failed {raw}: {e}"));
             let round = serde_json::to_string(&parsed).unwrap();
             assert!(!round.is_empty());
         }
-        assert_eq!(OPERATIONS.len(), 145);
+        assert_eq!(OPERATIONS.len(), 154);
     }
 }

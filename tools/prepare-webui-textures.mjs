@@ -202,6 +202,17 @@ async function main() {
     convertedCount++;
   }
 
+  const defaultSkinSrc = path.join(root, "assets/droidprod.png");
+  try {
+    const skinBytes = await readFile(defaultSkinSrc);
+    await mkdir(path.join(webuiDest, "entity"), { recursive: true });
+    await mkdir(path.join(desktopDest, "entity"), { recursive: true });
+    await writeFile(path.join(webuiDest, "entity/droidprod.png"), skinBytes);
+    await writeFile(path.join(desktopDest, "entity/droidprod.png"), skinBytes);
+  } catch {
+    // assets/droidprod.png is optional
+  }
+
   try {
     await readdir(webuiVanillaPacks);
     await mkdir(desktopVanillaPacks, { recursive: true });

@@ -4465,6 +4465,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "flate2",
  "futures-util",
  "mcbe-rs-core",
  "mcbe-rs-runtime",

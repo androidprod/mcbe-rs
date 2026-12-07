@@ -74,9 +74,19 @@ impl Controller {
                 "events": [
                     "text_received", "status_changed", "disconnected", "phase_changed",
                     "player_changed", "world_reset", "inventory_content_received",
-                    "inventory_updated", "vitals_changed", "respawning_changed",
-                    "motion_updated", "local_swing", "time_updated",
-                    "sub_chunks_received", "block_updated", "events_lagged"
+                    "inventory_updated", "inventory_request_result", "player_roster_changed",
+                    "entity_spawned", "entity_removed", "item_spawned", "item_picked_up",
+                    "entity_died", "entity_hurt", "entity_animated", "command_output",
+                    "vitals_changed", "respawning_changed", "motion_updated", "actors_updated", "local_swing",
+                    "time_updated", "sub_chunks_received", "block_updated", "weather_changed",
+                    "title_received", "toast_received", "sound_played", "particle_spawned",
+                    "boss_bar_updated", "modal_form_requested", "modal_forms_closed",
+                    "container_opened", "container_closed", "container_data_updated",
+                    "item_cooldown_started", "packet_violation_warning",
+                    "network_stack_latency", "chunk_publisher_updated",
+                    "available_commands_received", "available_actor_identifiers_received",
+                    "transfer_requested", "resource_pack_download_completed",
+                    "block_actor_data_updated", "events_lagged"
                 ],
                 "ai_guide": {
                     "coordinates": "Right-handed Bedrock world coordinates. Eye height is 1.62 above feet.",
@@ -533,6 +543,150 @@ fn to_event_dto(event: &SessionEvent) -> Option<SessionEventDto> {
                 layer: *layer,
             })
         }
+        SessionEvent::WeatherChanged {
+            raining,
+            thundering,
+            rain_level,
+            lightning_level,
+        } => Some(SessionEventDto::WeatherChanged {
+            raining: *raining,
+            thundering: *thundering,
+            rain_level: *rain_level,
+            lightning_level: *lightning_level,
+        }),
+        SessionEvent::TitleReceived {
+            kind,
+            text,
+            fade_in_ticks,
+            stay_ticks,
+            fade_out_ticks,
+        } => Some(SessionEventDto::TitleReceived {
+            kind: kind.clone(),
+            text: text.clone(),
+            fade_in_ticks: *fade_in_ticks,
+            stay_ticks: *stay_ticks,
+            fade_out_ticks: *fade_out_ticks,
+        }),
+        SessionEvent::ToastReceived { title, content } => Some(SessionEventDto::ToastReceived {
+            title: title.clone(),
+            content: content.clone(),
+        }),
+        SessionEvent::SoundPlayed {
+            name,
+            position,
+            volume,
+            pitch,
+        } => Some(SessionEventDto::SoundPlayed {
+            name: name.clone(),
+            position: *position,
+            volume: *volume,
+            pitch: *pitch,
+        }),
+        SessionEvent::ParticleSpawned { name, position } => Some(SessionEventDto::ParticleSpawned {
+            name: name.clone(),
+            position: *position,
+        }),
+        SessionEvent::BossBarUpdated {
+            boss_unique_id,
+            name,
+            health_percent,
+            removed,
+        } => Some(SessionEventDto::BossBarUpdated {
+            boss_unique_id: boss_unique_id.to_string(),
+            name: name.clone(),
+            health_percent: *health_percent,
+            removed: *removed,
+        }),
+        SessionEvent::ModalFormRequested { form_id, form_json } => {
+            Some(SessionEventDto::ModalFormRequested {
+                form_id: *form_id,
+                form_json: form_json.clone(),
+            })
+        }
+        SessionEvent::ModalFormsClosed => Some(SessionEventDto::ModalFormsClosed),
+        SessionEvent::ContainerOpened {
+            container_id,
+            container_type,
+            position,
+        } => Some(SessionEventDto::ContainerOpened {
+            container_id: *container_id,
+            container_type: container_type.clone(),
+            position: *position,
+        }),
+        SessionEvent::ContainerClosed { container_id } => Some(SessionEventDto::ContainerClosed {
+            container_id: *container_id,
+        }),
+        SessionEvent::ContainerDataUpdated {
+            container_id,
+            property_id,
+            value,
+        } => Some(SessionEventDto::ContainerDataUpdated {
+            container_id: *container_id,
+            property_id: *property_id,
+            value: *value,
+        }),
+        SessionEvent::ItemCooldownStarted {
+            category,
+            duration_ticks,
+        } => Some(SessionEventDto::ItemCooldownStarted {
+            category: category.clone(),
+            duration_ticks: *duration_ticks,
+        }),
+        SessionEvent::PacketViolationWarning {
+            violation_type,
+            violation_severity,
+            violating_packet_id,
+            violation_context,
+        } => Some(SessionEventDto::PacketViolationWarning {
+            violation_type: violation_type.clone(),
+            violation_severity: violation_severity.clone(),
+            violating_packet_id: violating_packet_id.clone(),
+            violation_context: violation_context.clone(),
+        }),
+        SessionEvent::NetworkStackLatency {
+            creation_time,
+            is_from_server,
+        } => Some(SessionEventDto::NetworkStackLatency {
+            creation_time: *creation_time,
+            is_from_server: *is_from_server,
+        }),
+        SessionEvent::ChunkPublisherUpdated {
+            position,
+            radius,
+            saved_chunks,
+        } => Some(SessionEventDto::ChunkPublisherUpdated {
+            position: *position,
+            radius: *radius,
+            saved_chunks: *saved_chunks,
+        }),
+        SessionEvent::AvailableCommandsReceived { count } => {
+            Some(SessionEventDto::AvailableCommandsReceived { count: *count })
+        }
+        SessionEvent::AvailableActorIdentifiersReceived { count } => {
+            Some(SessionEventDto::AvailableActorIdentifiersReceived { count: *count })
+        }
+        SessionEvent::TransferRequested {
+            server_address,
+            server_port,
+            reload_world,
+        } => Some(SessionEventDto::TransferRequested {
+            server_address: server_address.clone(),
+            server_port: *server_port,
+            reload_world: *reload_world,
+        }),
+        SessionEvent::ResourcePackDownloadCompleted {
+            resource_name,
+            total_bytes,
+        } => Some(SessionEventDto::ResourcePackDownloadCompleted {
+            resource_name: resource_name.clone(),
+            total_bytes: *total_bytes,
+        }),
+        SessionEvent::BlockActorDataUpdated { position, id } => {
+            Some(SessionEventDto::BlockActorDataUpdated {
+                position: *position,
+                id: id.clone(),
+            })
+        }
         _ => None,
     }
 }
@@ -594,6 +748,91 @@ mod event_conversion_tests {
             serde_json::to_value(dto).unwrap(),
             json!({ "type": "time_updated", "time": -1 })
         );
+    }
+
+    #[test]
+    fn extended_protocol_events_convert_to_dtos() {
+        let cases = [
+            (
+                SessionEvent::ModalFormRequested {
+                    form_id: 7,
+                    form_json: r#"{"type":"form"}"#.into(),
+                },
+                "modal_form_requested",
+            ),
+            (SessionEvent::ModalFormsClosed, "modal_forms_closed"),
+            (
+                SessionEvent::ContainerOpened {
+                    container_id: 1,
+                    container_type: "Container".into(),
+                    position: Some([1, 64, 2]),
+                },
+                "container_opened",
+            ),
+            (
+                SessionEvent::ContainerClosed { container_id: 1 },
+                "container_closed",
+            ),
+            (
+                SessionEvent::PacketViolationWarning {
+                    violation_type: "Malformed".into(),
+                    violation_severity: "Warning".into(),
+                    violating_packet_id: "PlayerAuthInput".into(),
+                    violation_context: "ctx".into(),
+                },
+                "packet_violation_warning",
+            ),
+            (
+                SessionEvent::NetworkStackLatency {
+                    creation_time: 1000,
+                    is_from_server: true,
+                },
+                "network_stack_latency",
+            ),
+            (
+                SessionEvent::ChunkPublisherUpdated {
+                    position: [0, 64, 0],
+                    radius: 128,
+                    saved_chunks: 4,
+                },
+                "chunk_publisher_updated",
+            ),
+            (
+                SessionEvent::AvailableCommandsReceived { count: 15 },
+                "available_commands_received",
+            ),
+            (
+                SessionEvent::AvailableActorIdentifiersReceived { count: 90 },
+                "available_actor_identifiers_received",
+            ),
+            (
+                SessionEvent::TransferRequested {
+                    server_address: "hub.example.com".into(),
+                    server_port: 19132,
+                    reload_world: false,
+                },
+                "transfer_requested",
+            ),
+            (
+                SessionEvent::ResourcePackDownloadCompleted {
+                    resource_name: "pack_1.0".into(),
+                    total_bytes: 1024,
+                },
+                "resource_pack_download_completed",
+            ),
+            (
+                SessionEvent::BlockActorDataUpdated {
+                    position: [2, 65, -3],
+                    id: Some("Sign".into()),
+                },
+                "block_actor_data_updated",
+            ),
+        ];
+        for (event, expected_type) in cases {
+            let dto = to_event_dto(&event).expect("event must convert to DTO");
+            let json = serde_json::to_value(dto).unwrap();
+            assert_eq!(json["type"], expected_type);
+        }
     }
 }
 
@@ -838,6 +1077,7 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
         "last_server_time": s.last_server_time(),
         "inventory": s.inventory(),
         "inventory_revision": s.inventory_revision(),
+        "open_container": s.open_container_info(),
         "actors": actors,
         "rotation": s.view_rotation()
     });
@@ -2167,6 +2407,65 @@ async fn operate(
                     available.retain(|cmd| cmd.to_lowercase().contains(filter_lc.as_str()));
                     return Ok(json!({"commands": available, "filter": filter}));
                 }
+                Command::GetServerCommands { filter, limit } => {
+                    let limit = usize::from(limit.unwrap_or(200).clamp(1, 2000));
+                    return Ok(s.server_commands(filter.as_deref(), limit));
+                }
+                Command::GetActorIdentifiers { filter, limit } => {
+                    let limit = usize::from(limit.unwrap_or(200).clamp(1, 2000));
+                    return Ok(s.actor_identifiers(filter.as_deref(), limit));
+                }
+                Command::GetChunkPublisher => {
+                    return Ok(json!({
+                        "chunk_radius": s.chunk_radius(),
+                        "publisher": s.chunk_publisher_info(),
+                    }));
+                }
+                Command::RequestChunkRadius { radius } => {
+                    s.request_chunk_radius(radius)
+                        .await
+                        .context(Failure::Input)?;
+                    return Ok(json!({
+                        "requested": radius,
+                        "current": s.chunk_radius(),
+                    }));
+                }
+                Command::GetPacketViolations => {
+                    return Ok(s.packet_violations());
+                }
+                Command::GetResourcePacks => {
+                    return Ok(s.resource_packs_info());
+                }
+                Command::SendBlockActorData { position, nbt } => {
+                    s.send_block_actor_data(position, &nbt)
+                        .await
+                        .context(Failure::Input)?;
+                    return Ok(json!({
+                        "sent": true,
+                        "position": position,
+                    }));
+                }
+                Command::GetTransfer => {
+                    return Ok(json!({
+                        "transfer": s.last_transfer(),
+                    }));
+                }
+                Command::SendNetworkLatency { timestamp } => {
+                    let ts = timestamp.unwrap_or_else(|| {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0)
+                    });
+                    s.send_network_stack_latency(ts)
+                        .await
+                        .context(Failure::Input)?;
+                    return Ok(json!({
+                        "sent": true,
+                        "timestamp": ts,
+                        "last_server_timestamp": s.last_server_latency_ts(),
+                    }));
+                }
                 Command::MoveItem { from, to, count } => {
                     let req = if let Some(c) = count {
                         s.transfer_inventory(usize::from(from), usize::from(to), Some(c)).await?
@@ -2841,6 +3140,19 @@ struct MotionSnapshot {
     sneaking: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ActorPoseSnapshot {
+    feet: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    head_yaw: f32,
+    sneaking: bool,
+    swimming: bool,
+    gliding: bool,
+    on_fire: bool,
+    health: Option<f32>,
+}
+
 struct ObservedState {
     vitals: Option<PlayerVitalsDto>,
     respawning: bool,
@@ -2848,6 +3160,8 @@ struct ObservedState {
     inventory_selected: u8,
     motion: Option<MotionSnapshot>,
     last_motion_sent: Instant,
+    actor_poses: std::collections::HashMap<u64, ActorPoseSnapshot>,
+    last_actors_sent: Instant,
 }
 
 impl Default for ObservedState {
@@ -2859,6 +3173,8 @@ impl Default for ObservedState {
             inventory_selected: 0,
             motion: None,
             last_motion_sent: Instant::now() - Duration::from_secs(1),
+            actor_poses: std::collections::HashMap::new(),
+            last_actors_sent: Instant::now() - Duration::from_secs(1),
         }
     }
 }
@@ -2929,6 +3245,56 @@ fn emit_state_deltas(s: &Session, obs: &mut ObservedState, events: &broadcast::S
                 on_ground,
                 sprinting,
                 sneaking,
+            });
+        }
+    }
+    if let Some(center) = feet
+        && obs.last_actors_sent.elapsed() >= Duration::from_millis(45)
+    {
+        let current = s.remote_actor_poses((center[0], center[1], center[2]));
+        let mut changed_actors = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(current.len());
+        for (id, dto) in current {
+            seen.insert(id);
+            let snap = ActorPoseSnapshot {
+                feet: dto.feet,
+                yaw: dto.yaw,
+                pitch: dto.pitch,
+                head_yaw: dto.head_yaw,
+                sneaking: dto.sneaking,
+                swimming: dto.swimming,
+                gliding: dto.gliding,
+                on_fire: dto.on_fire,
+                health: dto.health,
+            };
+            let is_changed = match obs.actor_poses.get(&id) {
+                None => true,
+                Some(prev) => {
+                    let dpos = (prev.feet[0] - snap.feet[0]).abs()
+                        + (prev.feet[1] - snap.feet[1]).abs()
+                        + (prev.feet[2] - snap.feet[2]).abs();
+                    let drot = (prev.yaw - snap.yaw).abs()
+                        + (prev.pitch - snap.pitch).abs()
+                        + (prev.head_yaw - snap.head_yaw).abs();
+                    dpos > 0.005
+                        || drot > 0.2
+                        || prev.sneaking != snap.sneaking
+                        || prev.swimming != snap.swimming
+                        || prev.gliding != snap.gliding
+                        || prev.on_fire != snap.on_fire
+                        || prev.health != snap.health
+                }
+            };
+            if is_changed {
+                obs.actor_poses.insert(id, snap);
+                changed_actors.push(dto);
+            }
+        }
+        obs.actor_poses.retain(|id, _| seen.contains(id));
+        if !changed_actors.is_empty() {
+            obs.last_actors_sent = Instant::now();
+            let _ = events.send(SessionEventDto::ActorsUpdated {
+                actors: changed_actors,
             });
         }
     }

@@ -191,7 +191,16 @@ const COMMAND_CATALOG: &[(&str, &str)] = &[
     ("get_creative_items", "List items replicated in the server's CreativeContentPacket."),
     ("take_creative_item", "Take an item from Creative inventory by creative_net_id into slot 0..35."),
     ("pick_block", "Request middle-click block pick at [x,y,z] via BlockPickRequestPacket."),
-    ("get_available_commands", "Read server slash command definitions and autocomplete metadata."),
+    ("get_available_commands", "Read client controller API operations matching an optional filter."),
+    ("get_server_commands", "Read server slash command definitions and overloads from AvailableCommandsPacket."),
+    ("get_actor_identifiers", "Read entity identifier definitions from AvailableActorIdentifiersPacket."),
+    ("get_chunk_publisher", "Read the server-granted chunk radius and latest NetworkChunkPublisherUpdate center/radius."),
+    ("request_chunk_radius", "Send RequestChunkRadiusPacket (1..=96) to change the chunk view radius."),
+    ("get_packet_violations", "Read recent PacketViolationWarning records received after login."),
+    ("get_resource_packs", "Read server resource-pack info, stack, policy, and downloaded archives."),
+    ("send_block_actor_data", "Send a BlockActorDataPacket with a JSON-encoded NBT compound to the server."),
+    ("get_transfer", "Read the latest TransferPlayerPacket destination if the server requested a transfer."),
+    ("send_network_latency", "Send a client-initiated NetworkStackLatencyPacket ping probe."),
     ("poll_events", "Read queued live session events (vitals, motion, block updates, chat, etc.)."),
     ("wait_for_event", "Wait up to timeout_ms for a live session event matching optional type filter."),
 ];
@@ -268,6 +277,12 @@ fn is_read_only_tool(name: &str) -> bool {
             | "search_recipes"
             | "get_creative_items"
             | "get_available_commands"
+            | "get_server_commands"
+            | "get_actor_identifiers"
+            | "get_chunk_publisher"
+            | "get_packet_violations"
+            | "get_resource_packs"
+            | "get_transfer"
             | "poll_events"
             | "wait_for_event"
     )
@@ -923,6 +938,39 @@ fn controller_command_schemas() -> &'static Value {
                 "get_available_commands" => (
                     json!({
                         "filter":{"type":"string","description":"Optional command prefix/substring filter"}
+                    }),
+                    json!([]),
+                ),
+                "get_server_commands" => (
+                    json!({
+                        "filter":{"type":"string","description":"Optional command name/description/alias substring filter"},
+                        "limit":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum commands to return (default 200)"}
+                    }),
+                    json!([]),
+                ),
+                "get_actor_identifiers" => (
+                    json!({
+                        "filter":{"type":"string","description":"Optional entity identifier substring filter"},
+                        "limit":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum identifiers to return (default 200)"}
+                    }),
+                    json!([]),
+                ),
+                "request_chunk_radius" => (
+                    json!({
+                        "radius":{"type":"integer","minimum":1,"maximum":96,"description":"Requested chunk view radius"}
+                    }),
+                    json!(["radius"]),
+                ),
+                "send_block_actor_data" => (
+                    json!({
+                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Target block [x,y,z]"},
+                        "nbt":{"type":"object","description":"JSON object encoded as BlockActorData NBT compound"}
+                    }),
+                    json!(["position","nbt"]),
+                ),
+                "send_network_latency" => (
+                    json!({
+                        "timestamp":{"type":"integer","minimum":0,"description":"Optional timestamp value (defaults to current unix epoch ms)"}
                     }),
                     json!([]),
                 ),

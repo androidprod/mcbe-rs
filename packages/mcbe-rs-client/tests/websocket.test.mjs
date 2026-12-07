@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createWebSocketClient } from "../src/index.ts";
+import {
+  createWebSocketClient,
+  decodeBinaryEvent,
+  decodeTerrainBinary,
+  encodeBinaryDrive,
+} from "../src/index.ts";
+import { deflateSync } from "node:zlib";
 
 function mockSocket(t) {
   const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
@@ -125,4 +131,108 @@ test("getObservation uses /observation HTTP fallback and WebSocket when open", a
   assert.deepEqual(socket.lastCommand, { id: 1, op: "observation" });
   socket.onmessage({ data: JSON.stringify({ id: 1, result: { connected: true, sprinting: true } }) });
   assert.deepEqual(await obsPromise, { connected: true, sprinting: true });
+});
+
+test("binary WebSocket codec decodes motion, actors, block updates, and zlib terrain", async () => {
+  // 0x01 MotionUpdated (22 bytes)
+  const motionBuf = new ArrayBuffer(22);
+  const mv = new DataView(motionBuf);
+  mv.setUint8(0, 0x01);
+  mv.setUint8(1, 0b101); // on_ground + sneaking
+  mv.setFloat32(2, 1.5, true);
+  mv.setFloat32(6, 64.0, true);
+  mv.setFloat32(10, -2.5, true);
+  mv.setFloat32(14, 10.0, true);
+  mv.setFloat32(18, 90.0, true);
+  const motion = decodeBinaryEvent(motionBuf);
+  assert.equal(motion.type, "motion_updated");
+  assert.deepEqual(motion.feet, [1.5, 64.0, -2.5]);
+  assert.equal(motion.on_ground, true);
+  assert.equal(motion.sprinting, false);
+  assert.equal(motion.sneaking, true);
+
+  // 0x02 ActorsUpdated (3 + 37 bytes)
+  const actorBuf = new ArrayBuffer(40);
+  const av = new DataView(actorBuf);
+  av.setUint8(0, 0x02);
+  av.setUint16(1, 1, true);
+  av.setBigUint64(3, 9007199254740993n, true);
+  av.setFloat32(11, 5.0, true);
+  av.setFloat32(15, 70.0, true);
+  av.setFloat32(19, -3.0, true);
+  av.setFloat32(23, 180.0, true);
+  av.setFloat32(27, -20.0, true);
+  av.setFloat32(31, 185.0, true);
+  av.setUint8(35, 0b11000); // on_fire + has_health
+  av.setFloat32(36, 15.0, true);
+  const actors = decodeBinaryEvent(actorBuf);
+  assert.equal(actors.type, "actors_updated");
+  assert.equal(actors.actors.length, 1);
+  assert.equal(actors.actors[0].runtime_id, "9007199254740993");
+  assert.equal(actors.actors[0].on_fire, true);
+  assert.equal(actors.actors[0].health, 15.0);
+
+  // 0x03 BlockUpdated (21 bytes)
+  const blockBuf = new ArrayBuffer(21);
+  const bv = new DataView(blockBuf);
+  bv.setUint8(0, 0x03);
+  bv.setInt32(1, -12, true);
+  bv.setInt32(5, 65, true);
+  bv.setInt32(9, 44, true);
+  bv.setUint32(13, 12345, true);
+  bv.setUint32(17, 1, true);
+  assert.deepEqual(decodeBinaryEvent(blockBuf), {
+    type: "block_updated",
+    x: -12,
+    y: 65,
+    z: 44,
+    runtime_id: 12345,
+    layer: 1,
+  });
+
+  // 0x10 C2S Drive (18 bytes)
+  const drive = encodeBinaryDrive(0.5, -0.5, 15.0, 270.0, true, false);
+  assert.equal(drive.byteLength, 18);
+  assert.equal(drive[0], 0x10);
+  assert.equal(drive[1], 1);
+
+  // 0x04 Zlib terrain round-trip
+  const palJson = new TextEncoder().encode(JSON.stringify({ name: "minecraft:stone", is_solid: true }));
+  const layersJson = new TextEncoder().encode(JSON.stringify([["#"]]));
+  const raw = new ArrayBuffer(4 + 4 + 12 + 4 + 2 + (4 + 2 + palJson.length) + 2 + 4 + 4 + layersJson.length);
+  const rv = new DataView(raw);
+  const rb = new Uint8Array(raw);
+  let o = 0;
+  rv.setInt32(o, 64, true); o += 4;
+  rv.setInt32(o, 48, true); o += 4;
+  rv.setFloat32(o, 0.5, true); o += 4;
+  rv.setFloat32(o, 16.0, true); o += 4;
+  rv.setFloat32(o, 0.5, true); o += 4;
+  rv.setUint32(o, 500, true); o += 4;
+  rv.setUint16(o, 1, true); o += 2;
+  rv.setUint32(o, 777, true); o += 4;
+  rv.setUint16(o, palJson.length, true); o += 2;
+  rb.set(palJson, o); o += palJson.length;
+  rv.setUint16(o, 0, true); o += 2; // primary cell[0] -> palette[0] (777)
+  rv.setUint32(o, 0, true); o += 4; // extras = 0
+  rv.setUint32(o, layersJson.length, true); o += 4;
+  rb.set(layersJson, o);
+
+  const compressed = deflateSync(rb);
+  const full = new Uint8Array(20 + compressed.length);
+  const hv = new DataView(full.buffer);
+  hv.setUint8(0, 0x04);
+  hv.setUint8(1, 1);
+  hv.setInt32(2, -16, true);
+  hv.setInt32(6, 48, true);
+  hv.setInt32(10, -16, true);
+  hv.setUint16(14, 1, true);
+  hv.setUint16(16, 1, true);
+  hv.setUint16(18, 1, true);
+  full.set(compressed, 20);
+
+  const terrain = await decodeTerrainBinary(full.buffer);
+  assert.deepEqual(terrain.origin, [-16, 48, -16]);
+  assert.deepEqual(terrain.cells, [[777]]);
+  assert.equal(terrain.palette["777"].name, "minecraft:stone");
 });

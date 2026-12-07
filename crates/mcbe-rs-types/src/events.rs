@@ -4,6 +4,23 @@ use crate::chat::TextMessageDto;
 use crate::state::{DisconnectInfo, PlayerSnapshot, PlayerVitalsDto, SessionPhase, SessionStatus};
 use serde::{Deserialize, Serialize};
 
+/// Compact real-time pose update for a remote actor pushed at up to 20 Hz.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActorPoseDto {
+    pub runtime_id: String,
+    pub feet: [f32; 3],
+    pub velocity: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub head_yaw: f32,
+    pub sneaking: bool,
+    pub swimming: bool,
+    pub gliding: bool,
+    pub on_fire: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEventDto {
@@ -31,6 +48,9 @@ pub enum SessionEventDto {
         on_ground: bool,
         sprinting: bool,
         sneaking: bool,
+    },
+    ActorsUpdated {
+        actors: Vec<ActorPoseDto>,
     },
     LocalSwing,
     TimeUpdated { time: i32 },
@@ -97,5 +117,39 @@ pub enum SessionEventDto {
     ItemCooldownStarted {
         category: String,
         duration_ticks: i32,
+    },
+    PacketViolationWarning {
+        violation_type: String,
+        violation_severity: String,
+        violating_packet_id: String,
+        violation_context: String,
+    },
+    NetworkStackLatency {
+        creation_time: u64,
+        is_from_server: bool,
+    },
+    ChunkPublisherUpdated {
+        position: [i32; 3],
+        radius: u32,
+        saved_chunks: usize,
+    },
+    AvailableCommandsReceived {
+        count: usize,
+    },
+    AvailableActorIdentifiersReceived {
+        count: usize,
+    },
+    TransferRequested {
+        server_address: String,
+        server_port: u16,
+        reload_world: bool,
+    },
+    ResourcePackDownloadCompleted {
+        resource_name: String,
+        total_bytes: u64,
+    },
+    BlockActorDataUpdated {
+        position: [i32; 3],
+        id: Option<String>,
     },
 }

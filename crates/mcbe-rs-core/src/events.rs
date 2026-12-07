@@ -142,6 +142,48 @@ pub enum SessionEvent {
         category: String,
         duration_ticks: i32,
     },
+    /// Server reported a packet format or protocol violation after login.
+    PacketViolationWarning {
+        violation_type: String,
+        violation_severity: String,
+        violating_packet_id: String,
+        violation_context: String,
+    },
+    /// Server sent a `NetworkStackLatency` ping/echo packet.
+    NetworkStackLatency {
+        creation_time: u64,
+        is_from_server: bool,
+    },
+    /// Server updated the chunk publishing center and radius.
+    ChunkPublisherUpdated {
+        position: [i32; 3],
+        radius: u32,
+        saved_chunks: usize,
+    },
+    /// Server sent the list of available slash commands.
+    AvailableCommandsReceived {
+        count: usize,
+    },
+    /// Server sent the list of available entity/actor identifiers.
+    AvailableActorIdentifiersReceived {
+        count: usize,
+    },
+    /// Server requested transferring the client to another server address.
+    TransferRequested {
+        server_address: String,
+        server_port: u16,
+        reload_world: bool,
+    },
+    /// A server resource pack finished downloading.
+    ResourcePackDownloadCompleted {
+        resource_name: String,
+        total_bytes: u64,
+    },
+    /// Server updated a block entity's NBT tags via `BlockActorData`.
+    BlockActorDataUpdated {
+        position: [i32; 3],
+        id: Option<String>,
+    },
 }
 
 /// One received packet and its frontend-facing effects.
@@ -387,6 +429,64 @@ impl EventCursor {
                 events.push(SessionEvent::ItemCooldownStarted {
                     category: cd.item_category.clone(),
                     duration_ticks: cd.duration_ticks,
+                });
+            }
+            Protocol::PacketViolationWarningPacket(warning) => {
+                events.push(SessionEvent::PacketViolationWarning {
+                    violation_type: format!("{:?}", warning.violation_type),
+                    violation_severity: format!("{:?}", warning.violation_severity),
+                    violating_packet_id: format!("{:?}", warning.violating_packet_id),
+                    violation_context: warning.violation_context.clone(),
+                });
+            }
+            Protocol::NetworkStackLatencyPacket(latency) => {
+                events.push(SessionEvent::NetworkStackLatency {
+                    creation_time: latency.creation_time,
+                    is_from_server: latency.is_from_server,
+                });
+            }
+            Protocol::NetworkChunkPublisherUpdatePacket(publisher) => {
+                events.push(SessionEvent::ChunkPublisherUpdated {
+                    position: [
+                        publisher.new_view_position.x,
+                        publisher.new_view_position.y,
+                        publisher.new_view_position.z,
+                    ],
+                    radius: publisher.new_view_radius,
+                    saved_chunks: publisher.server_built_chunks.len(),
+                });
+            }
+            Protocol::AvailableCommandsPacket(commands) => {
+                events.push(SessionEvent::AvailableCommandsReceived {
+                    count: commands.commands.len(),
+                });
+            }
+            Protocol::AvailableActorIdentifiersPacket(ids) => {
+                let count = match ids.actor_info_list.get("idlist") {
+                    Some(nbtx::Value::List(list)) => list.len(),
+                    _ => ids.actor_info_list.len(),
+                };
+                events.push(SessionEvent::AvailableActorIdentifiersReceived { count });
+            }
+            Protocol::TransferPlayerPacket(transfer) => {
+                events.push(SessionEvent::TransferRequested {
+                    server_address: transfer.server_address.clone(),
+                    server_port: transfer.server_port,
+                    reload_world: transfer.reload_world,
+                });
+            }
+            Protocol::BlockActorDataPacket(block_actor) => {
+                let id = match block_actor.actor_data_tags.get("id") {
+                    Some(nbtx::Value::String(s)) => Some(String::from_utf8_lossy(s.as_slice()).into_owned()),
+                    _ => None,
+                };
+                events.push(SessionEvent::BlockActorDataUpdated {
+                    position: [
+                        block_actor.block_position.x,
+                        block_actor.block_position.y,
+                        block_actor.block_position.z,
+                    ],
+                    id,
                 });
             }
             _ => {}
@@ -677,5 +777,96 @@ mod tests {
                 if text.text == "filtered message" && text.source.as_deref() == Some("Alex")
         ));
         assert!(matches!(update.packet, Protocol::TextPacket(_)));
+    }
+
+    #[test]
+    fn protocol_events_emit_for_latency_violation_publisher_transfer_and_block_actor() {
+        use bedrock::protocol::v662::enums::{
+            MinecraftPacketIds, PacketViolationSeverity, PacketViolationType,
+        };
+        use bedrock::protocol::v662::packets::{
+            BlockActorDataPacket, NetworkChunkPublisherUpdatePacket, NetworkStackLatencyPacket,
+            PacketViolationWarningPacket,
+        };
+        use bedrock::protocol::v662::types::{BlockPos, ChunkPos};
+        use bedrock::protocol::v944::types::NetworkBlockPosition;
+        use bedrock::protocol::v2168::packets::TransferPlayerPacket;
+
+        let mut cursor = EventCursor::new(initial());
+
+        let latency = Protocol::NetworkStackLatencyPacket(Box::new(NetworkStackLatencyPacket {
+            creation_time: 42_000,
+            is_from_server: true,
+        }));
+        assert_eq!(
+            cursor.update(initial(), latency).events,
+            [SessionEvent::NetworkStackLatency {
+                creation_time: 42_000,
+                is_from_server: true,
+            }]
+        );
+
+        let violation = Protocol::PacketViolationWarningPacket(Box::new(
+            PacketViolationWarningPacket {
+                violation_type: PacketViolationType::PacketMalformed,
+                violation_severity: PacketViolationSeverity::Warning,
+                violating_packet_id: MinecraftPacketIds::PlayerInput,
+                violation_context: "bad field".into(),
+            },
+        ));
+        assert_eq!(
+            cursor.update(initial(), violation).events,
+            [SessionEvent::PacketViolationWarning {
+                violation_type: "PacketMalformed".into(),
+                violation_severity: "Warning".into(),
+                violating_packet_id: "PlayerInput".into(),
+                violation_context: "bad field".into(),
+            }]
+        );
+
+        let publisher = Protocol::NetworkChunkPublisherUpdatePacket(Box::new(
+            NetworkChunkPublisherUpdatePacket {
+                new_view_position: BlockPos { x: 0, y: 64, z: 0 },
+                new_view_radius: 128,
+                server_built_chunks: vec![ChunkPos { x: 0, z: 0 }],
+            },
+        ));
+        assert_eq!(
+            cursor.update(initial(), publisher).events,
+            [SessionEvent::ChunkPublisherUpdated {
+                position: [0, 64, 0],
+                radius: 128,
+                saved_chunks: 1,
+            }]
+        );
+
+        let transfer = Protocol::TransferPlayerPacket(Box::new(TransferPlayerPacket {
+            server_address: "play.example.com".into(),
+            server_port: 19132,
+            reload_world: true,
+            gatherings_config: None,
+        }));
+        assert_eq!(
+            cursor.update(initial(), transfer).events,
+            [SessionEvent::TransferRequested {
+                server_address: "play.example.com".into(),
+                server_port: 19132,
+                reload_world: true,
+            }]
+        );
+
+        let mut tags = std::collections::HashMap::new();
+        tags.insert("id".into(), nbtx::Value::String("Chest".into()));
+        let block_actor = Protocol::BlockActorDataPacket(Box::new(BlockActorDataPacket {
+            block_position: NetworkBlockPosition { x: 1, y: 65, z: -2 },
+            actor_data_tags: tags,
+        }));
+        assert_eq!(
+            cursor.update(initial(), block_actor).events,
+            [SessionEvent::BlockActorDataUpdated {
+                position: [1, 65, -2],
+                id: Some("Chest".into()),
+            }]
+        );
     }
 }

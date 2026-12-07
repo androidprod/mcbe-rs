@@ -1,5 +1,6 @@
 //! One session owner shared by HTTP, WebSocket and MCP frontends.
 
+pub mod binary;
 pub mod mcp;
 pub mod web;
 

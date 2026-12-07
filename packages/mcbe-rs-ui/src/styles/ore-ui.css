@@ -1280,3 +1280,194 @@ body,
   background: rgba(74, 158, 51, 0.72);
   border-color: #a3e635;
 }
+
+/* ─── Workstation Layouts (Workbench, Furnace, Brewing Stand, Stations) ─── */
+
+.ore-workbench-layout,
+.ore-station-flow,
+.ore-furnace-layout {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+}
+
+.ore-station-arrow {
+  font-size: 22px;
+  color: rgba(255, 255, 255, 0.72);
+  user-select: none;
+}
+
+.ore-furnace-left {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.ore-furnace-flame,
+.ore-furnace-arrow {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 72px;
+}
+
+.ore-progress-track {
+  width: 72px;
+  height: 8px;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.ore-progress-fill {
+  height: 100%;
+  transition: width 120ms linear;
+}
+
+.ore-progress-flame .ore-progress-fill {
+  background: linear-gradient(90deg, #f97316, #facc15);
+}
+
+.ore-progress-cook .ore-progress-fill {
+  background: linear-gradient(90deg, #4ade80, #a3e635);
+}
+
+.ore-brewing-layout {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.ore-brewing-top,
+.ore-brewing-bottles {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.ore-brewing-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ore-container-storage-grid {
+  display: grid;
+  gap: 4px;
+  justify-content: center;
+}
+
+.ore-recipe-controls {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ore-recipe-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.86);
+  cursor: pointer;
+}
+
+.ore-recipe-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* ─── Bedrock Modal Form Dialog (SimpleForm, ModalForm, CustomForm) ─── */
+
+.ore-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 280px;
+  max-width: 460px;
+}
+
+.ore-modal-form-content,
+.ore-modal-form-label {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.ore-modal-form-buttons,
+.ore-modal-form-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ore-modal-form-btn-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.ore-modal-form-btn-icon {
+  image-rendering: pixelated;
+  object-fit: contain;
+}
+
+.ore-modal-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.ore-modal-form-field input[type="text"],
+.ore-modal-form-field select {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(16, 18, 22, 0.85);
+  color: #fff;
+  font-size: 13px;
+}
+
+.ore-modal-form-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.9);
+  cursor: pointer;
+}
+
+.ore-modal-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.ore-modal-form-unknown pre {
+  margin: 0 0 8px;
+  padding: 8px;
+  background: rgba(0, 0, 0, 0.45);
+  border-radius: 4px;
+  font-size: 11px;
+  overflow-x: auto;
+  color: #e5e7eb;
+}

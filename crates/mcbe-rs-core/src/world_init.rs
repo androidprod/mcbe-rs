@@ -78,6 +78,14 @@ fn observe_vital(vitals: &mut PlayerVitals, name: &str, value: f32, max: f32) {
     }
 }
 
+/// Server chunk-publishing center and radius from `NetworkChunkPublisherUpdatePacket`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChunkPublisherState {
+    pub position: [i32; 3],
+    pub radius: u32,
+    pub saved_chunks: Vec<[i32; 2]>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct WorldInit {
     pub(super) player: Option<PlayerSnapshot>,
@@ -90,6 +98,8 @@ pub(super) struct WorldInit {
     pub(super) requested_offsets: Option<([i8; 4], [i8; 4])>,
     pub(super) radius_requested: bool,
     pub(super) radius_accepted: bool,
+    pub(super) chunk_radius: Option<i32>,
+    pub(super) chunk_publisher: Option<ChunkPublisherState>,
     pub(super) spawn_announced: bool,
     pub(super) initialized: bool,
     pub(super) life: Life,
@@ -187,6 +197,7 @@ impl WorldInit {
                 }
                 self.player_unique_id = Some(start.target_actor_id.0);
                 self.abilities = None;
+                self.chunk_publisher = None;
             }
             Protocol::GameRulesChangedPacket(p) => {
                 for rule in &p.rules_data.rules_list {
@@ -325,6 +336,7 @@ impl WorldInit {
             Protocol::ChangeDimensionPacket(change) => {
                 self.dimension = Some(change.dimension_id);
                 self.requested_center = None;
+                self.chunk_publisher = None;
                 use bedrock::protocol::v712::packets::{
                     ServerBoundLoadingScreenPacket, ServerBoundLoadingScreenPacketType,
                 };
@@ -399,6 +411,22 @@ impl WorldInit {
             }
             Protocol::ChunkRadiusUpdatedPacket(radius) if radius.chunk_radius > 0 => {
                 self.radius_accepted = true;
+                self.chunk_radius = Some(radius.chunk_radius);
+            }
+            Protocol::NetworkChunkPublisherUpdatePacket(publisher) => {
+                self.chunk_publisher = Some(ChunkPublisherState {
+                    position: [
+                        publisher.new_view_position.x,
+                        publisher.new_view_position.y,
+                        publisher.new_view_position.z,
+                    ],
+                    radius: publisher.new_view_radius,
+                    saved_chunks: publisher
+                        .server_built_chunks
+                        .iter()
+                        .map(|c| [c.x, c.z])
+                        .collect(),
+                });
             }
             Protocol::PlayStatusPacket(status)
                 if matches!(status.status, PlayStatus::PlayerSpawn) =>
@@ -855,5 +883,33 @@ mod tests {
         assert!(!world.thundering);
         assert_eq!(world.rain_level, 0.0);
         assert_eq!(world.lightning_level, 0.0);
+    }
+
+    #[test]
+    fn chunk_radius_and_publisher_updates_are_retained() {
+        use bedrock::protocol::v662::packets::{
+            ChunkRadiusUpdatedPacket, NetworkChunkPublisherUpdatePacket,
+        };
+        use bedrock::protocol::v662::types::{BlockPos, ChunkPos};
+
+        let mut world = WorldInit::default();
+        let radius = Protocol::ChunkRadiusUpdatedPacket(Box::new(ChunkRadiusUpdatedPacket {
+            chunk_radius: 12,
+        }));
+        assert!(world.response(&radius).is_none());
+        assert_eq!(world.chunk_radius, Some(12));
+
+        let publisher = Protocol::NetworkChunkPublisherUpdatePacket(Box::new(
+            NetworkChunkPublisherUpdatePacket {
+                new_view_position: BlockPos { x: 16, y: 64, z: -32 },
+                new_view_radius: 192,
+                server_built_chunks: vec![ChunkPos { x: 1, z: -2 }, ChunkPos { x: 2, z: -2 }],
+            },
+        ));
+        assert!(world.response(&publisher).is_none());
+        let state = world.chunk_publisher.as_ref().expect("publisher stored");
+        assert_eq!(state.position, [16, 64, -32]);
+        assert_eq!(state.radius, 192);
+        assert_eq!(state.saved_chunks, vec![[1, -2], [2, -2]]);
     }
 }

@@ -37,6 +37,20 @@ export interface TextMessageDto {
   parameters?: string[];
 }
 
+export interface ActorPoseDto {
+  runtime_id: string;
+  feet: [number, number, number];
+  velocity: [number, number, number];
+  yaw: number;
+  pitch: number;
+  head_yaw: number;
+  sneaking: boolean;
+  swimming: boolean;
+  gliding: boolean;
+  on_fire: boolean;
+  health?: number | null;
+}
+
 export type SessionEventDto =
   | ({ type: "text_received" } & TextMessageDto)
   | { type: "status_changed"; status: SessionStatus }
@@ -64,6 +78,7 @@ export type SessionEventDto =
       sprinting: boolean;
       sneaking: boolean;
     }
+  | { type: "actors_updated"; actors: ActorPoseDto[] }
   | { type: "local_swing" }
   | { type: "time_updated"; time: number }
   | { type: "events_lagged"; skipped: number }

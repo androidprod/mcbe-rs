@@ -335,7 +335,21 @@ OPERATIONS
   {"op":"pick_block","position":[0,64,0],"with_data":false}
                                            Send BlockPickRequestPacket for middle-click block pick
   {"op":"get_available_commands","filter":"tp"}
-                                           List server slash commands & autocomplete signatures
+                                           List client controller API operations matching filter
+  {"op":"get_server_commands","filter":"tp","limit":200}
+                                           List server slash commands & signatures from AvailableCommandsPacket
+  {"op":"get_actor_identifiers","filter":"zombie","limit":200}
+                                           List server entity identifiers from AvailableActorIdentifiersPacket
+  {"op":"get_chunk_publisher"}             Read granted chunk radius and latest NetworkChunkPublisherUpdate state
+  {"op":"request_chunk_radius","radius":12}
+                                           Send RequestChunkRadiusPacket (1..=96) to change chunk view radius
+  {"op":"get_packet_violations"}           Read recent PacketViolationWarning records received after login
+  {"op":"get_resource_packs"}              Read server resource-pack info, stack, policy, and downloaded archives
+  {"op":"send_block_actor_data","position":[0,64,0],"nbt":{"id":"Sign","Text":"hi"}}
+                                           Send BlockActorDataPacket with JSON-encoded NBT compound to the server
+  {"op":"get_transfer"}                    Read latest TransferPlayerPacket destination if server requested transfer
+  {"op":"send_network_latency","timestamp":12345}
+                                           Send client-initiated NetworkStackLatencyPacket ping probe
 
   accepted:true acknowledges a request, not a confirmed game-world change.
   Inventory requests with a request_id emit inventory_request_result.

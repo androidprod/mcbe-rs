@@ -144,7 +144,7 @@ export class PaperDollRenderer {
     ];
 
     const loader = new THREE.TextureLoader();
-    const texture = loader.load("/mc-textures/entity/steve.png", (tex) => {
+    const texture = loader.load("/mc-textures/entity/droidprod.png", (tex) => {
       if (this.disposed) return;
       const { width, height } = tex.image;
       if (width !== height && width !== height * 2) return;

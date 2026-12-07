@@ -66,6 +66,7 @@ import { HotbarSlot, ServerHotbar, formatItemLabel } from "./ServerHotbar";
 import { useMenuGamepad } from "./useMenuGamepad";
 import { OnlineInventoryDialog } from "./OnlineInventoryDialog";
 import { ContainerDialog } from "./ContainerDialog";
+import { ModalFormDialog, type PendingModalForm } from "./ModalFormDialog";
 import { TitlePanorama } from "./TitlePanorama";
 import { TouchControls } from "./TouchControls";
 import {
@@ -265,6 +266,7 @@ export function MinecraftGame({
   const [practice, setPractice] = useState(false);
   const [pauseOpen, setPauseOpen] = useState(false);
   const [invOpen, setInvOpen] = useState(false);
+  const [pendingForm, setPendingForm] = useState<PendingModalForm | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
 
@@ -314,7 +316,13 @@ export function MinecraftGame({
   const [soundVolume, setSoundVolume] = useState(() => sound.getVolume());
   const [fov, setFov] = useState(75);
   const [sensitivity, setSensitivity] = useState(1.0);
-  const inputBlocked = pauseOpen || invOpen || settingsOpen || chatOpen || Boolean(status?.open_container?.open);
+  const inputBlocked =
+    pauseOpen ||
+    invOpen ||
+    settingsOpen ||
+    chatOpen ||
+    Boolean(status?.open_container?.open) ||
+    Boolean(pendingForm);
   useMenuGamepad(shellRef, () => {
     if (playing && !inputBlocked) setPauseOpen(true);
   });
@@ -510,7 +518,48 @@ export function MinecraftGame({
     let active = true;
     const blockStates = new Map<number, OnlinePaletteEntry>();
     const pendingCells = new Map<string, object>();
+    const terrainCache = new Map<string, NonNullable<StatusPayload["terrain"]>>();
+    let lastTerrainKey = "";
+    let terrainFetchInFlight = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const terrainAnchor = (coord: number) => Math.floor((Math.floor(coord) + 4) / 8) * 8;
+    const terrainKeyFor = (obs: StatusPayload) => {
+      const feet = obs.predicted_feet ?? (obs.server_eye ? [obs.server_eye[0], obs.server_eye[1] - 1.62, obs.server_eye[2]] : null);
+      if (!feet || !feet.every(Number.isFinite)) return "";
+      return `${terrainAnchor(feet[0])},${terrainAnchor(feet[1])},${terrainAnchor(feet[2])}:${obs.loaded_sub_chunks ?? 0}`;
+    };
+    const maybeFetchBinaryTerrain = (obs: StatusPayload, force = false) => {
+      if (!obs.connected || terrainFetchInFlight) return;
+      const key = terrainKeyFor(obs);
+      if (!key) return;
+      const hasTerrain = Boolean(statusFacet.get()?.terrain);
+      if (!force && hasTerrain && key === lastTerrainKey) return;
+      const cached = terrainCache.get(key);
+      if (!force && cached) {
+        lastTerrainKey = key;
+        statusFacet.set((prev) => prev ? { ...prev, terrain: cached } : prev);
+        return;
+      }
+      terrainFetchInFlight = true;
+      const fetchTerrain = client.getTerrainBinary
+        ? client.getTerrainBinary()
+        : client.getTerrain();
+      void fetchTerrain
+        .then((terrain) => {
+          if (!active || !terrain) return;
+          lastTerrainKey = key;
+          if (terrainCache.size >= 64) {
+            const oldest = terrainCache.keys().next().value;
+            if (oldest !== undefined) terrainCache.delete(oldest);
+          }
+          terrainCache.set(key, terrain);
+          statusFacet.set((prev) => prev ? { ...prev, terrain } : prev);
+        })
+        .catch(() => {})
+        .finally(() => {
+          terrainFetchInFlight = false;
+        });
+    };
     const language = new AbortController();
     void fetch("/vanilla-packs/ja_JP.json", { signal: language.signal }).then(async (response) => {
       if (!response.ok || !response.headers.get("content-type")?.includes("json")) return;
@@ -518,12 +567,20 @@ export function MinecraftGame({
       if (active && data && typeof data === "object") translations.current = data;
     }).catch(() => { /* Built-in translations still cover common messages. */ });
 
+    let obsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     const refreshObservation = () => {
       const fetchObs = client.getObservation ? client.getObservation() : client.getStatus();
       void fetchObs.then((obs) => {
         if (!active) return;
         statusFacet.set((prev) => prev ? { ...prev, ...obs, terrain: obs.terrain ?? prev.terrain } : obs);
       }).catch(() => {});
+    };
+    const scheduleObservationRefresh = () => {
+      if (obsRefreshTimer) return;
+      obsRefreshTimer = setTimeout(() => {
+        obsRefreshTimer = null;
+        if (active) refreshObservation();
+      }, 50);
     };
     const refreshContainer = () => {
       void client.sendCommand({ op: "get_container" }).then((container) => {
@@ -547,6 +604,9 @@ export function MinecraftGame({
         case "disconnected":
           pendingCells.clear();
           blockStates.clear();
+          terrainCache.clear();
+          lastTerrainKey = "";
+          setPendingForm(null);
           appendLog(`Disconnected (code ${event.reason_code}): ${event.message ?? ""}`);
           statusFacet.set((prev) => prev ? { ...prev, connected: false, terrain: null } : prev);
           externalMotionRef.current = null;
@@ -555,6 +615,9 @@ export function MinecraftGame({
           if (event.status !== "active") {
             pendingCells.clear();
             blockStates.clear();
+            terrainCache.clear();
+            lastTerrainKey = "";
+            setPendingForm(null);
             statusFacet.set((prev) =>
               prev ? { ...prev, connected: false, terrain: null } : prev,
             );
@@ -565,13 +628,18 @@ export function MinecraftGame({
           statusFacet.set((prev) => (prev ? { ...prev, phase: event.phase } : prev));
           break;
         case "sub_chunks_received":
-          statusFacet.set((prev) =>
-            prev ? { ...prev, loaded_sub_chunks: event.loaded_sub_chunks } : prev,
-          );
+          statusFacet.set((prev) => {
+            if (!prev) return prev;
+            const next = { ...prev, loaded_sub_chunks: event.loaded_sub_chunks };
+            maybeFetchBinaryTerrain(next, true);
+            return next;
+          });
           break;
         case "world_reset":
           pendingCells.clear();
           blockStates.clear();
+          terrainCache.clear();
+          lastTerrainKey = "";
           statusFacet.set((prev) =>
             prev ? { ...prev, terrain: null, loaded_sub_chunks: 0 } : prev,
           );
@@ -601,7 +669,35 @@ export function MinecraftGame({
           statusFacet.set((prev) => prev ? { ...prev, open_container: { open: false } } : prev);
           break;
         case "container_data_updated":
-          refreshContainer();
+          statusFacet.set((prev) => {
+            if (!prev?.open_container?.open) return prev;
+            return {
+              ...prev,
+              open_container: {
+                ...prev.open_container,
+                properties: {
+                  ...(prev.open_container.properties ?? {}),
+                  [String(event.property_id)]: event.value,
+                },
+              },
+            };
+          });
+          break;
+        case "modal_form_requested":
+          setInvOpen(false);
+          setPendingForm({ form_id: event.form_id, form_json: event.form_json });
+          break;
+        case "modal_forms_closed":
+          setPendingForm(null);
+          break;
+        case "actors_updated":
+          remoteActorsRef.current?.applyLivePoses(event.actors);
+          break;
+        case "entity_spawned":
+        case "entity_removed":
+        case "item_spawned":
+        case "item_picked_up":
+          scheduleObservationRefresh();
           break;
         case "motion_updated":
           externalMotionRef.current = {
@@ -697,9 +793,18 @@ export function MinecraftGame({
 
     async function poll() {
       try {
-        const next = await client.getStatus();
+        const next = client.getObservation
+          ? await client.getObservation()
+          : await client.getStatus();
         if (!active) return;
-        statusFacet.set(next);
+        statusFacet.set((prev) =>
+          prev
+            ? { ...prev, ...next, terrain: next.terrain ?? prev.terrain }
+            : next,
+        );
+        if (!next.terrain && next.connected) {
+          maybeFetchBinaryTerrain(next);
+        }
         if (typeof next.last_server_time === "number" && !worldTimeRef.current) {
           worldTimeRef.current = { baseTicks: next.last_server_time, receivedAt: performance.now() };
         }
@@ -711,7 +816,7 @@ export function MinecraftGame({
         );
       } finally {
         if (active) {
-          timer = setTimeout(poll, document.hidden ? 2500 : 600);
+          timer = setTimeout(poll, document.hidden ? 2500 : 800);
         }
       }
     }
@@ -722,6 +827,7 @@ export function MinecraftGame({
       active = false;
       language.abort();
       unsub();
+      if (obsRefreshTimer) clearTimeout(obsRefreshTimer);
       if (timer) clearTimeout(timer);
     };
   }, [appendLog, client, networkErrFacet, statusFacet, world]);
@@ -1194,31 +1300,44 @@ export function MinecraftGame({
 
       const moveKeys = `${forward}:${strafe}:${sprinting ? 1 : 0}:${sneaking ? 1 : 0}`;
       const shouldSendStop = !userControlling && wasUserActive;
-      if (driveReady && !driving && (userControlling ? (moveKeys !== lastKeys || now - lastDriveAt >= 100) : shouldSendStop)) {
+      const driveIntervalMs = client.sendDriveBinary ? 50 : 100;
+      if (driveReady && !driving && (userControlling ? (moveKeys !== lastKeys || now - lastDriveAt >= driveIntervalMs) : shouldSendStop)) {
         const { x, z } = movementDirection(forward, strafe, body.yaw);
+        const { pitch: mcPitch, yaw: mcYaw } = mcYawPitch(body.yaw, body.pitch);
         lastKeys = moveKeys;
         lastDriveAt = now;
         wasUserActive = userControlling;
-        driving = true;
         if (lastAiBadge) {
           lastAiBadge = false;
           setAiSyncing(false);
         }
-        void client.sendCommand({
-          op: "drive",
-          x: userMoving ? x : 0,
-          z: userMoving ? z : 0,
-          ...mcYawPitch(body.yaw, body.pitch),
-          sprint: sprinting,
-          sneak: sneaking,
-        })
-          .then((sample) => {
-            if (running && userControlling) driveSample = sample as DrivePayload;
+        const sentBin = client.sendDriveBinary?.(
+          userMoving ? x : 0,
+          userMoving ? z : 0,
+          mcPitch,
+          mcYaw,
+          sprinting,
+          sneaking,
+        );
+        if (!sentBin) {
+          driving = true;
+          void client.sendCommand({
+            op: "drive",
+            x: userMoving ? x : 0,
+            z: userMoving ? z : 0,
+            pitch: mcPitch,
+            yaw: mcYaw,
+            sprint: sprinting,
+            sneak: sneaking,
           })
-          .catch((err: unknown) => {
-            if (running) networkErrFacet.set(err instanceof Error ? err.message : "Movement sync failed");
-          })
-          .finally(() => { driving = false; });
+            .then((sample) => {
+              if (running && userControlling) driveSample = sample as DrivePayload;
+            })
+            .catch((err: unknown) => {
+              if (running) networkErrFacet.set(err instanceof Error ? err.message : "Movement sync failed");
+            })
+            .finally(() => { driving = false; });
+        }
       }
       if (driveReady && jumpRequest && sentJump !== jumpRequest) {
         sentJump = jumpRequest;
@@ -1226,8 +1345,26 @@ export function MinecraftGame({
       }
 
       const origin = onlineTerrain.current?.origin;
-      if (driveReady && origin && driveSample?.eye) {
-        const { eye, grounded, blocked: serverBlocked } = driveSample;
+      const extMotion = externalMotionRef.current;
+      const reconcileTarget = driveSample?.eye
+        ? {
+            eye: driveSample.eye,
+            grounded: driveSample.grounded === true,
+            blocked: Boolean(driveSample.blocked),
+          }
+        : extMotion && now - extMotion.at < 350
+          ? {
+              eye: [
+                extMotion.feet[0],
+                extMotion.feet[1] + (body.eyeHeight ?? STANDING_EYE),
+                extMotion.feet[2],
+              ] as [number, number, number],
+              grounded: extMotion.on_ground,
+              blocked: Boolean(liveStatus?.walking_blocked),
+            }
+          : null;
+      if (driveReady && origin && reconcileTarget) {
+        const { eye, grounded, blocked: serverBlocked } = reconcileTarget;
         driveSample = null;
         const [ox, oy, oz] = world.botOrigin;
         const dx = eye[0] - origin[0] + ox - body.pos.x;
@@ -1235,17 +1372,19 @@ export function MinecraftGame({
         const dz = eye[2] - origin[2] + oz - body.pos.z;
         const idle = !forward && !strafe;
         const horizontal = Math.hypot(dx, dz);
-        if (Math.hypot(horizontal, dy) > 3) {
+        if (Math.hypot(horizontal, dy) > 3.5) {
           body.pos = { x: body.pos.x + dx, y: body.pos.y + dy, z: body.pos.z + dz };
           body.vel = { x: 0, y: 0, z: 0 };
-          body.onGround = grounded === true;
+          body.onGround = grounded;
         } else {
-          if (horizontal > (idle || serverBlocked ? 0.04 : 0.5)) {
-            body.pos.x += dx * 0.25;
-            body.pos.z += dz * 0.25;
+          // Frame-rate-independent smooth Lerp reconciliation for jittery proxies
+          const alpha = 1 - Math.exp(-(idle ? 14 : 8) * dt);
+          if (horizontal > (idle || serverBlocked ? 0.04 : 0.45)) {
+            body.pos.x += dx * alpha;
+            body.pos.z += dz * alpha;
           }
           if (Math.abs(dy) > 0.1 && ((grounded && body.onGround) || Math.abs(dy) > 1.5)) {
-            body.pos.y += dy * 0.25;
+            body.pos.y += dy * alpha;
           }
         }
       } else if (!driveReady) {
@@ -2346,6 +2485,23 @@ export function MinecraftGame({
           onCraft={(command) => sendCommand(command)}
           onStation={(command) => sendCommand(command)}
           onListRecipes={listContainerRecipes}
+        />
+      )}
+
+      {!practice && (
+        <ModalFormDialog
+          form={pendingForm}
+          disabled={Boolean(status?.respawning)}
+          onSubmit={async (formId, responseJson) => {
+            const ok = await sendCommand({ op: "submit_form", form_id: formId, response_json: responseJson });
+            if (ok) setPendingForm(null);
+            return ok;
+          }}
+          onCancel={async (formId) => {
+            const ok = await sendCommand({ op: "cancel_form", form_id: formId });
+            setPendingForm(null);
+            return ok;
+          }}
         />
       )}
 

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { RemoteActorPayload } from "@mcbe-rs/api-types";
+import type { ActorPoseDto, RemoteActorPayload } from "@mcbe-rs/api-types";
 import { actorArmor, ActorSkins } from "./actorSkins";
 import { actorKind } from "./actorAppearance";
 import { itemTexturePath } from "./blocks";
@@ -17,6 +17,11 @@ type Model = {
   bounds: THREE.Box3;
   target: THREE.Vector3;
   yaw: number;
+  currentYaw: number;
+  targetPitch: number;
+  currentPitch: number;
+  targetHeadYaw: number;
+  currentHeadYaw: number;
   gait: Joint[];
   heads: Joint[];
   flaps: Joint[];
@@ -38,6 +43,28 @@ type Model = {
   fire?: THREE.Mesh;
 };
 const NO_ACTORS: RemoteActorPayload[] = [];
+
+/**
+ * Convert Bedrock actor head angles (degrees) into Three.js local head joint
+ * rotations (radians). Models in `vanillaActors` / `actorSkins` face `-Z` in
+ * local space (then rotated `Math.PI` around Y), so positive Bedrock pitch
+ * (looking down) maps to negative X rotation.
+ */
+export function computeRemoteHeadRotation(
+  pitchDeg: number,
+  headYawDeg: number,
+  bodyYawDeg: number,
+): { pitchRad: number; headYawRad: number } {
+  const pitchRad = -THREE.MathUtils.degToRad(pitchDeg);
+  const relHeadYaw = THREE.MathUtils.degToRad(headYawDeg - bodyYawDeg);
+  const headYawRad = -Math.atan2(Math.sin(relHeadYaw), Math.cos(relHeadYaw));
+  return { pitchRad, headYawRad };
+}
+
+function lerpAngle(current: number, target: number, alpha: number): number {
+  const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+  return current + diff * alpha;
+}
 const DYE_COLORS = [
   0xffffff, 0xf9801d, 0xc74ebd, 0x3ab3da, 0xfed83d, 0x80c71f, 0xf38baa, 0x474f52,
   0x9d9d97, 0x169c9c, 0x8932b8, 0x3c44aa, 0x835432, 0x5e7c16, 0xb02e26, 0x1d1d21,
@@ -153,7 +180,8 @@ export class RemoteActors {
     this.group.add(mesh);
     return {
       kind, template, mesh, visual, items, size, bounds: new THREE.Box3(), target: new THREE.Vector3(),
-      yaw: 0, gait, heads, flaps, gaitPhase: 0, gaitAmount: 0, hurtUntil: 0, materials: instanceMaterials, dyed, armor, armorJoints: [],
+      yaw: 0, currentYaw: 0, targetPitch: 0, currentPitch: 0, targetHeadYaw: 0, currentHeadYaw: 0,
+      gait, heads, flaps, gaitPhase: 0, gaitAmount: 0, hurtUntil: 0, materials: instanceMaterials, dyed, armor, armorJoints: [],
     };
   }
 
@@ -311,6 +339,49 @@ export class RemoteActors {
     this.group.remove(model.mesh);
   }
 
+  /** Apply high-frequency (20 Hz) pose deltas pushed over WebSocket without waiting for full status polling. */
+  applyLivePoses(poses: ActorPoseDto[]) {
+    const now = performance.now();
+    for (const pose of poses) {
+      const model = this.models.get(pose.runtime_id);
+      if (!model) continue;
+      const prevHealth = model.actor?.health;
+      if (pose.health != null && prevHealth != null && pose.health < prevHealth) {
+        model.hurtUntil = now + 220;
+      }
+      if (pose.health === 0) model.deathAt ??= now;
+      if (pose.health != null && pose.health > 0 && prevHealth === 0) model.deathAt = undefined;
+
+      model.target.set(pose.feet[0], pose.feet[1], pose.feet[2]);
+      if (model.mesh.position.distanceToSquared(model.target) > 36) {
+        model.mesh.position.copy(model.target);
+      }
+      model.yaw = THREE.MathUtils.degToRad(-pose.yaw);
+      const { pitchRad, headYawRad } = computeRemoteHeadRotation(
+        pose.pitch,
+        pose.head_yaw,
+        pose.yaw,
+      );
+      model.targetPitch = pitchRad;
+      model.targetHeadYaw = headYawRad;
+      if (model.actor) {
+        model.actor = {
+          ...model.actor,
+          feet: pose.feet,
+          velocity: pose.velocity,
+          yaw: pose.yaw,
+          pitch: pose.pitch,
+          head_yaw: pose.head_yaw,
+          sneaking: pose.sneaking,
+          swimming: pose.swimming,
+          gliding: pose.gliding,
+          on_fire: pose.on_fire,
+          health: pose.health ?? model.actor.health,
+        };
+      }
+    }
+  }
+
   /** Flash the actor white when it takes damage. `now` is performance.now(). */
   hurt(id: string, now: number) {
     const model = this.models.get(id);
@@ -410,7 +481,19 @@ export class RemoteActors {
         if (model.label) model.label.position.y = model.bounds.max.y + 0.26;
         model.target.set(...actor.feet);
         model.yaw = THREE.MathUtils.degToRad(-actor.yaw);
-        if (!existing || model.mesh.position.distanceToSquared(model.target) > 36) model.mesh.position.copy(model.target);
+        const { pitchRad, headYawRad } = computeRemoteHeadRotation(
+          actor.pitch ?? 0,
+          actor.head_yaw ?? actor.yaw,
+          actor.yaw,
+        );
+        model.targetPitch = pitchRad;
+        model.targetHeadYaw = headYawRad;
+        if (!existing || model.mesh.position.distanceToSquared(model.target) > 36) {
+          model.mesh.position.copy(model.target);
+          model.currentYaw = model.yaw;
+          model.currentPitch = model.targetPitch;
+          model.currentHeadYaw = model.targetHeadYaw;
+        }
         this.models.set(id, model);
       }
       for (const [id, model] of this.models) {
@@ -420,11 +503,16 @@ export class RemoteActors {
       }
     }
     const now = performance.now();
+    const posAlpha = 1 - Math.exp(-20 * dt);
+    const rotAlpha = 1 - Math.exp(-22 * dt);
     for (const model of this.models.values()) {
       const { x, z } = model.mesh.position;
-      model.mesh.position.lerp(model.target, 1 - Math.exp(-14 * dt));
+      model.mesh.position.lerp(model.target, posAlpha);
       const actor = model.actor;
-      model.mesh.rotation.y = model.yaw;
+      model.currentYaw = lerpAngle(model.currentYaw, model.yaw, rotAlpha);
+      model.currentPitch += (model.targetPitch - model.currentPitch) * rotAlpha;
+      model.currentHeadYaw = lerpAngle(model.currentHeadYaw, model.targetHeadYaw, rotAlpha);
+      model.mesh.rotation.y = model.currentYaw;
       model.visual.rotation.z = model.deathAt === undefined ? 0 : Math.min(1, (now - model.deathAt) / 420) * Math.PI / 2;
       model.visual.position.y = actor?.sneaking ? -0.12 : 0;
       model.visual.rotation.x = actor?.swimming || actor?.gliding ? Math.PI / 2 : 0;
@@ -435,11 +523,9 @@ export class RemoteActors {
         model.visual.rotation.y = now * 0.002;
         model.visual.position.y = Math.sin(now * 0.004) * 0.07;
       }
-      const pitch = THREE.MathUtils.degToRad(actor?.pitch ?? 0);
-      const headYaw = THREE.MathUtils.degToRad((actor?.head_yaw ?? actor?.yaw ?? 0) - (actor?.yaw ?? 0));
       for (const { joint, base } of model.heads) {
-        joint.rotation.x = base.x + pitch;
-        joint.rotation.y = base.y - Math.atan2(Math.sin(headYaw), Math.cos(headYaw));
+        joint.rotation.x = base.x + model.currentPitch;
+        joint.rotation.y = base.y + model.currentHeadYaw;
       }
       const flap = Math.sin(now * 0.011) * 0.23;
       for (const { joint, base, sign } of model.flaps) joint.rotation.z = base.z + flap * sign;

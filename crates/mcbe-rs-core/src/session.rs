@@ -20,7 +20,11 @@ use bedrock::protocol::v827::enums::PredictionType;
 use bedrock::protocol::v2168::enums::PlayerPositionMode;
 use bedrock::protocol::v2168::enums::{NewInteractionModel, PlayerAuthInputData};
 use bedrock::protocol::v2168::packets::MovePlayerPacket;
-use bedrock::protocol::v2168::packets::ResourcePackClientResponsePacket;
+use bedrock::protocol::v662::packets::{
+    AvailableActorIdentifiersPacket, BlockActorDataPacket, NetworkStackLatencyPacket,
+    RequestChunkRadiusPacket,
+};
+use bedrock::protocol::v898::packets::AvailableCommandsPacket;
 use bedrock::protocol::v2168::types::{NetworkItemStackDescriptorV2, PlayerBlockActionData};
 use bedrock::protocol::v944::types::NetworkBlockPosition;
 use bedrock::protocol::v662::enums::ContainerID;
@@ -224,11 +228,51 @@ impl GameModes {
     }
 }
 
+const MAX_PACKET_VIOLATIONS: usize = 64;
+
+/// Recorded `PacketViolationWarning` received after login.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PacketViolationRecord {
+    pub violation_type: String,
+    pub violation_severity: String,
+    pub violating_packet_id: String,
+    pub violation_context: String,
+}
+
+/// Summary of a server command parsed from `AvailableCommandsPacket`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ServerCommandInfo {
+    pub name: String,
+    pub description: String,
+    pub flags: u16,
+    pub permission_level: String,
+    pub aliases: Vec<String>,
+    pub overloads: Vec<Vec<String>>,
+}
+
+/// Summary of an entity identifier parsed from `AvailableActorIdentifiersPacket`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ActorIdentifierInfo {
+    pub id: String,
+    pub runtime_id: Option<i32>,
+    pub base_id: Option<String>,
+    pub has_spawn_egg: bool,
+    pub summonable: bool,
+}
+
+/// Server transfer destination received from `TransferPlayerPacket`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TransferTarget {
+    pub server_address: String,
+    pub server_port: u16,
+    pub reload_world: bool,
+}
+
 /// A logged-in session. Packets received alongside login success are retained.
 pub struct Session {
     connection: Connection<Protocol>,
     pending: VecDeque<Protocol>,
-    pack_phase: PackPhase,
+    resource_packs: crate::resource_packs::ResourcePackNegotiation,
     world_init: WorldInit,
     blocks: subchunk::BlockWorld,
     motion: Option<physics::VerticalMotion>,
@@ -273,6 +317,11 @@ pub struct Session {
     last_attack: Option<Instant>,
     repeat_interaction: Option<RepeatInteraction>,
     dragon_egg_seen: bool,
+    packet_violations: VecDeque<PacketViolationRecord>,
+    server_commands: Vec<ServerCommandInfo>,
+    actor_identifiers: Vec<ActorIdentifierInfo>,
+    last_transfer: Option<TransferTarget>,
+    last_server_latency_ts: Option<u64>,
     events: EventCursor,
     lifecycle: Lifecycle,
     chat_identity: ChatIdentity,
@@ -280,25 +329,34 @@ pub struct Session {
 
 pub use mcbe_rs_types::control::MovementProtocol;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PackPhase {
-    AwaitingInfo,
-    AwaitingStack,
-    Finished,
-}
-
 impl Session {
     /// Take ownership after login, retaining packets received in the same batch.
+    #[allow(dead_code)]
     pub(crate) fn new(
+        connection: Connection<Protocol>,
+        pending: VecDeque<Protocol>,
+        chat_identity: ChatIdentity,
+    ) -> Self {
+        Self::new_with_policy(
+            connection,
+            pending,
+            chat_identity,
+            crate::resource_packs::ResourcePackPolicy::default(),
+        )
+    }
+
+    /// Take ownership after login with an explicit resource-pack policy.
+    pub(crate) fn new_with_policy(
         mut connection: Connection<Protocol>,
         pending: VecDeque<Protocol>,
         chat_identity: ChatIdentity,
+        resource_pack_policy: crate::resource_packs::ResourcePackPolicy,
     ) -> Self {
         connection.bad_packets = bedrock::network::tokio::BadPacketPolicy::Skip;
         Self {
             connection,
             pending,
-            pack_phase: PackPhase::AwaitingInfo,
+            resource_packs: crate::resource_packs::ResourcePackNegotiation::new(resource_pack_policy),
             world_init: WorldInit::default(),
             blocks: subchunk::BlockWorld::default(),
             motion: None,
@@ -341,6 +399,11 @@ impl Session {
             last_attack: None,
             repeat_interaction: None,
             dragon_egg_seen: false,
+            packet_violations: VecDeque::new(),
+            server_commands: Vec::new(),
+            actor_identifiers: Vec::new(),
+            last_transfer: None,
+            last_server_latency_ts: None,
             events: EventCursor::new(SessionSnapshot {
                 status: SessionStatus::Active,
                 phase: SessionPhase::ResourcePacks,
@@ -355,7 +418,7 @@ impl Session {
     /// Current post-login initialization phase.
     pub fn phase(&self) -> SessionPhase {
         SessionPhase::from_progress(
-            self.pack_phase == PackPhase::Finished,
+            self.resource_packs.is_finished(),
             self.world_init.initialized,
         )
     }
@@ -862,6 +925,46 @@ impl Session {
     /// Iterate over tracked server entities without including the local player.
     pub fn remote_actors(&self) -> impl Iterator<Item = &RemoteActor> {
         self.actors.iter()
+    }
+
+    /// Lightweight real-time pose snapshots for nearby remote actors (used for 20 Hz delta push).
+    pub fn remote_actor_poses(
+        &self,
+        center: (f32, f32, f32),
+    ) -> Vec<(u64, mcbe_rs_types::events::ActorPoseDto)> {
+        use bedrock::protocol::v975::enums::ActorFlags;
+        let max_dist_sq = 96.0f32.powi(2);
+        let mut out = Vec::new();
+        for actor in self.actors.iter() {
+            let priority = matches!(
+                actor.category(),
+                ActorCategory::Boss | ActorCategory::Crystal | ActorCategory::Player
+            );
+            if !priority && distance_squared(center, actor.feet) > max_dist_sq {
+                continue;
+            }
+            let id = actor.runtime_id;
+            let extra = self.actors.extra(id);
+            let flags = self.actors.flags(id).unwrap_or_default();
+            let has = |flag: ActorFlags| flags & (1i64 << flag as u32) != 0;
+            out.push((
+                id,
+                mcbe_rs_types::events::ActorPoseDto {
+                    runtime_id: id.to_string(),
+                    feet: [actor.feet.0, actor.feet.1, actor.feet.2],
+                    velocity: [actor.velocity.0, actor.velocity.1, actor.velocity.2],
+                    yaw: actor.yaw,
+                    pitch: extra.map_or(0.0, |m| m.pitch),
+                    head_yaw: extra.map_or(actor.yaw, |m| m.head_yaw),
+                    sneaking: has(ActorFlags::Sneaking),
+                    swimming: has(ActorFlags::Swimming),
+                    gliding: has(ActorFlags::Gliding),
+                    on_fire: has(ActorFlags::OnFire),
+                    health: actor.health,
+                },
+            ));
+        }
+        out
     }
 
     /// Compact entity snapshots for the game view. Skin bytes are fetched separately.
@@ -2939,6 +3042,8 @@ impl Session {
             })),
             "seed": self.world_init.world_seed.map(|seed| (seed as i64).to_string()),
             "limited_world_size": self.world_init.limited_world_size,
+            "chunk_radius": self.world_init.chunk_radius,
+            "chunk_publisher": self.chunk_publisher_info(),
             "time": self.world_time_info(),
             "weather": {
                 "raining": self.world_init.raining,
@@ -2948,6 +3053,179 @@ impl Session {
             },
             "game_rules": self.world_init.game_rules,
         })
+    }
+
+    /// Server-granted chunk radius from `ChunkRadiusUpdatedPacket`.
+    pub fn chunk_radius(&self) -> Option<i32> {
+        self.world_init.chunk_radius
+    }
+
+    /// Latest `NetworkChunkPublisherUpdatePacket` view center and radius.
+    pub fn chunk_publisher_info(&self) -> Option<Value> {
+        self.world_init.chunk_publisher.as_ref().map(|pub_state| {
+            json!({
+                "position": pub_state.position,
+                "radius": pub_state.radius,
+                "saved_chunks_count": pub_state.saved_chunks.len(),
+                "saved_chunks": pub_state.saved_chunks,
+            })
+        })
+    }
+
+    /// Send a `RequestChunkRadiusPacket` to update the client's view distance.
+    pub async fn request_chunk_radius(&mut self, radius: i32) -> Result<()> {
+        self.lifecycle.ensure_active()?;
+        ensure!(
+            (1..=96).contains(&radius),
+            "chunk radius must be between 1 and 96"
+        );
+        let packet = Protocol::RequestChunkRadiusPacket(Box::new(RequestChunkRadiusPacket {
+            chunk_radius: radius,
+            max_chunk_radius: i8::try_from(radius).unwrap_or(i8::MAX),
+        }));
+        if let Err(error) = self
+            .connection
+            .send(&[packet])
+            .await
+            .context("sending RequestChunkRadius")
+        {
+            self.lifecycle.fail();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Recent `PacketViolationWarning` records received after login.
+    pub fn packet_violations(&self) -> Value {
+        json!({
+            "count": self.packet_violations.len(),
+            "violations": self.packet_violations,
+        })
+    }
+
+    /// Summary of server resource-pack negotiation, stack, and downloaded archives.
+    pub fn resource_packs_info(&self) -> Value {
+        self.resource_packs.summary_json()
+    }
+
+    /// Completed resource packs downloaded from the server (when `ResourcePackPolicy::DownloadAll` is active).
+    pub fn downloaded_resource_packs(
+        &self,
+    ) -> &std::collections::BTreeMap<String, crate::resource_packs::DownloadedPack> {
+        self.resource_packs.completed_packs()
+    }
+
+    /// Server slash commands advertised by `AvailableCommandsPacket`.
+    pub fn server_commands(&self, filter: Option<&str>, limit: usize) -> Value {
+        let needle = filter.map(|s| s.trim().to_ascii_lowercase());
+        let mut matched: Vec<&ServerCommandInfo> = self
+            .server_commands
+            .iter()
+            .filter(|cmd| {
+                needle.as_deref().is_none_or(|q| {
+                    q.is_empty()
+                        || cmd.name.to_ascii_lowercase().contains(q)
+                        || cmd.description.to_ascii_lowercase().contains(q)
+                        || cmd
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.to_ascii_lowercase().contains(q))
+                })
+            })
+            .collect();
+        let total = matched.len();
+        let truncated = total > limit;
+        matched.truncate(limit);
+        json!({
+            "count": matched.len(),
+            "total": total,
+            "truncated": truncated,
+            "commands": matched,
+        })
+    }
+
+    /// Entity identifiers advertised by `AvailableActorIdentifiersPacket`.
+    pub fn actor_identifiers(&self, filter: Option<&str>, limit: usize) -> Value {
+        let needle = filter.map(|s| s.trim().to_ascii_lowercase());
+        let mut matched: Vec<&ActorIdentifierInfo> = self
+            .actor_identifiers
+            .iter()
+            .filter(|entry| {
+                needle.as_deref().is_none_or(|q| {
+                    q.is_empty() || entry.id.to_ascii_lowercase().contains(q)
+                })
+            })
+            .collect();
+        let total = matched.len();
+        let truncated = total > limit;
+        matched.truncate(limit);
+        json!({
+            "count": matched.len(),
+            "total": total,
+            "truncated": truncated,
+            "identifiers": matched,
+        })
+    }
+
+    /// Latest `TransferPlayerPacket` destination, if the server requested a transfer.
+    pub fn last_transfer(&self) -> Option<&TransferTarget> {
+        self.last_transfer.as_ref()
+    }
+
+    /// Most recent timestamp received from a server `NetworkStackLatencyPacket`.
+    pub fn last_server_latency_ts(&self) -> Option<u64> {
+        self.last_server_latency_ts
+    }
+
+    /// Send a client-initiated `NetworkStackLatencyPacket` (ping probe).
+    pub async fn send_network_stack_latency(&mut self, timestamp: u64) -> Result<()> {
+        self.lifecycle.ensure_active()?;
+        let packet = Protocol::NetworkStackLatencyPacket(Box::new(NetworkStackLatencyPacket {
+            creation_time: timestamp,
+            is_from_server: false,
+        }));
+        if let Err(error) = self
+            .connection
+            .send(&[packet])
+            .await
+            .context("sending NetworkStackLatency")
+        {
+            self.lifecycle.fail();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Send a `BlockActorDataPacket` (e.g., sign text or block-entity NBT update) to the server.
+    pub async fn send_block_actor_data(
+        &mut self,
+        position: [i32; 3],
+        nbt: &Value,
+    ) -> Result<()> {
+        self.lifecycle.ensure_active()?;
+        ensure!(
+            self.world_init.initialized,
+            "sending BlockActorData requires world initialization"
+        );
+        let tags = json_to_nbt_map(nbt)?;
+        let packet = Protocol::BlockActorDataPacket(Box::new(BlockActorDataPacket {
+            block_position: NetworkBlockPosition {
+                x: position[0],
+                y: position[1],
+                z: position[2],
+            },
+            actor_data_tags: tags,
+        }));
+        if let Err(error) = self
+            .connection
+            .send(&[packet])
+            .await
+            .context("sending BlockActorData")
+        {
+            self.lifecycle.fail();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Return scoreboard displays and scores replicated to this client.
@@ -4403,14 +4681,21 @@ impl Session {
                 .disconnected(crate::lifecycle::disconnect_info_from_packet(disconnect));
             return Ok((self.pending.pop_front().expect("disconnect stays queued"), Vec::new()));
         }
-        let mut pack_phase = self.pack_phase;
-        if let Some(response) = pack_response(&mut pack_phase, &packet)? {
+        if let Some(reply) = network_stack_latency_reply(&packet) {
             self.connection
-                .send(&[response])
+                .send(&[reply])
+                .await
+                .context("sending NetworkStackLatency reply")?;
+        }
+        let mut resource_packs = self.resource_packs.clone();
+        let pack_outcome = resource_packs.handle(&packet)?;
+        if !pack_outcome.responses.is_empty() {
+            self.connection
+                .send(&pack_outcome.responses)
                 .await
                 .context("sending resource-pack response")?;
         }
-        self.pack_phase = pack_phase;
+        self.resource_packs = resource_packs;
         let mut world_init = self.world_init.clone();
         if let Some(responses) = world_init.response_batch(&packet) {
             self.connection
@@ -4445,6 +4730,14 @@ impl Session {
         self.inventory.observe(&packet, self.world_init.player.map(|player| player.runtime_id));
         self.scoreboard.observe(&packet);
         let mut events = if notify { self.actor_events(&packet) } else { Vec::new() };
+        if notify
+            && let Some((resource_name, total_bytes)) = pack_outcome.completed_download
+        {
+            events.push(SessionEvent::ResourcePackDownloadCompleted {
+                resource_name,
+                total_bytes,
+            });
+        }
         if notify && let Some((request_id, success)) = self.inventory.last_response()
             && Some((request_id, success)) != previous_inventory_response
         {
@@ -4489,6 +4782,7 @@ impl Session {
                 self.tracked_entity = None;
                 self.tracking_aim = None;
                 self.dragon_egg_seen = false;
+                self.last_transfer = None;
                 if start.block_properties.is_empty() {
                     crate::registry::clear_server_block_states();
                 } else {
@@ -4639,9 +4933,42 @@ impl Session {
                     player.position = correction.position;
                 }
                 let mut motion = physics::VerticalMotion::from_eye_position(correction.position);
-                motion.on_ground = correction.on_ground;
+                apply_prediction_correction(
+                    &mut motion,
+                    correction.velocity,
+                    correction.on_ground,
+                );
                 self.motion = Some(motion);
                 self.client_tick = self.client_tick.max(correction.tick);
+            }
+            Protocol::NetworkStackLatencyPacket(latency) => {
+                if latency.is_from_server {
+                    self.last_server_latency_ts = Some(latency.creation_time);
+                }
+            }
+            Protocol::PacketViolationWarningPacket(warning) => {
+                if self.packet_violations.len() >= MAX_PACKET_VIOLATIONS {
+                    self.packet_violations.pop_front();
+                }
+                self.packet_violations.push_back(PacketViolationRecord {
+                    violation_type: format!("{:?}", warning.violation_type),
+                    violation_severity: format!("{:?}", warning.violation_severity),
+                    violating_packet_id: format!("{:?}", warning.violating_packet_id),
+                    violation_context: warning.violation_context,
+                });
+            }
+            Protocol::AvailableCommandsPacket(commands) => {
+                self.server_commands = parse_available_commands(&commands);
+            }
+            Protocol::AvailableActorIdentifiersPacket(ids) => {
+                self.actor_identifiers = parse_available_actor_identifiers(&ids);
+            }
+            Protocol::TransferPlayerPacket(transfer) => {
+                self.last_transfer = Some(TransferTarget {
+                    server_address: transfer.server_address,
+                    server_port: transfer.server_port,
+                    reload_world: transfer.reload_world,
+                });
             }
             Protocol::BiomeDefinitionListPacket(packet) => self.blocks.observe_biome_definitions(&packet),
             Protocol::DimensionDataPacket(packet) => self.blocks.observe_dimensions(&packet),
@@ -6220,28 +6547,171 @@ fn standing_input_with_eye_height(
     }
 }
 
-fn pack_response(phase: &mut PackPhase, packet: &Protocol) -> Result<Option<Protocol>> {
-    match (phase, packet) {
-        (phase @ PackPhase::AwaitingInfo, Protocol::ResourcePacksInfoPacket(info)) => {
-            if !info.resource_packs.is_empty() {
-                bail!("server requires resource packs; downloading them is not implemented");
-            }
-            *phase = PackPhase::AwaitingStack;
-            Ok(Some(Protocol::ResourcePackClientResponsePacket(Box::new(
-                ResourcePackClientResponsePacket::DownloadingFinished,
-            ))))
-        }
-        (phase @ PackPhase::AwaitingStack, Protocol::ResourcePackStackPacket(stack)) => {
-            if !stack.addon_list.is_empty() {
-                bail!("server requires a resource-pack stack; applying it is not implemented");
-            }
-            *phase = PackPhase::Finished;
-            Ok(Some(Protocol::ResourcePackClientResponsePacket(Box::new(
-                ResourcePackClientResponsePacket::ResourcePackStackFinished,
-            ))))
-        }
-        _ => Ok(None),
+fn network_stack_latency_reply(packet: &Protocol) -> Option<Protocol> {
+    let Protocol::NetworkStackLatencyPacket(latency) = packet else {
+        return None;
+    };
+    if !latency.is_from_server {
+        return None;
     }
+    Some(Protocol::NetworkStackLatencyPacket(Box::new(
+        NetworkStackLatencyPacket {
+            creation_time: latency.creation_time,
+            is_from_server: false,
+        },
+    )))
+}
+
+fn apply_prediction_correction(
+    motion: &mut physics::VerticalMotion,
+    velocity: (f32, f32, f32),
+    on_ground: bool,
+) {
+    motion.on_ground = on_ground;
+    let (vx, vy, vz) = velocity;
+    if [vx, vy, vz].iter().all(|v| v.is_finite() && v.abs() <= 4.0) {
+        motion.velocity_xz = (vx, vz);
+        motion.velocity_y = vy;
+    }
+}
+
+fn parse_available_commands(packet: &AvailableCommandsPacket) -> Vec<ServerCommandInfo> {
+    packet
+        .commands
+        .iter()
+        .map(|entry| {
+            let aliases = usize::try_from(entry.alias_enum)
+                .ok()
+                .and_then(|idx| packet.enum_data.get(idx))
+                .map(|enum_entry| {
+                    enum_entry
+                        .values
+                        .iter()
+                        .filter_map(|&val_idx| packet.enum_values.get(val_idx as usize).cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let overloads = entry
+                .overloads
+                .iter()
+                .map(|overload| {
+                    overload
+                        .parameter_data
+                        .iter()
+                        .map(|param| {
+                            if param.is_optional {
+                                format!("[{}]", param.name)
+                            } else {
+                                format!("<{}>", param.name)
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            ServerCommandInfo {
+                name: entry.name.clone(),
+                description: entry.description.clone(),
+                flags: entry.flags,
+                permission_level: String::from(entry.permission_level.clone()),
+                aliases,
+                overloads,
+            }
+        })
+        .collect()
+}
+
+fn parse_available_actor_identifiers(
+    packet: &AvailableActorIdentifiersPacket,
+) -> Vec<ActorIdentifierInfo> {
+    let Some(nbtx::Value::List(nbtx::ValueList::Compound(list))) =
+        packet.actor_info_list.get("idlist")
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for map in list {
+        let Some(nbtx::Value::String(id)) = map.get(b"id".as_slice()) else {
+            continue;
+        };
+        let runtime_id = match map.get(b"rid".as_slice()) {
+            Some(nbtx::Value::Int(v)) => Some(*v),
+            Some(nbtx::Value::Short(v)) => Some(i32::from(*v)),
+            Some(nbtx::Value::Byte(v)) => Some(i32::from(*v)),
+            _ => None,
+        };
+        let base_id = match map.get(b"bid".as_slice()) {
+            Some(nbtx::Value::String(s)) if !s.is_empty() => {
+                Some(String::from_utf8_lossy(s.as_slice()).into_owned())
+            }
+            _ => None,
+        };
+        let has_spawn_egg =
+            matches!(map.get(b"hasspawnegg".as_slice()), Some(nbtx::Value::Byte(v)) if *v != 0);
+        let summonable =
+            matches!(map.get(b"summonable".as_slice()), Some(nbtx::Value::Byte(v)) if *v != 0);
+        out.push(ActorIdentifierInfo {
+            id: String::from_utf8_lossy(id.as_slice()).into_owned(),
+            runtime_id,
+            base_id,
+            has_spawn_egg,
+            summonable,
+        });
+    }
+    out
+}
+
+fn json_to_nbt_value(value: &Value) -> Result<nbtx::Value> {
+    Ok(match value {
+        Value::Null => nbtx::Value::Byte(0),
+        Value::Bool(b) => nbtx::Value::Byte(i8::from(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32_val) = i32::try_from(i) {
+                    nbtx::Value::Int(i32_val)
+                } else {
+                    nbtx::Value::Long(i)
+                }
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i32_val) = i32::try_from(u) {
+                    nbtx::Value::Int(i32_val)
+                } else {
+                    nbtx::Value::Long(u as i64)
+                }
+            } else if let Some(f) = n.as_f64() {
+                nbtx::Value::Double(f)
+            } else {
+                bail!("unsupported numeric value in NBT payload");
+            }
+        }
+        Value::String(s) => nbtx::Value::String(s.as_str().into()),
+        Value::Array(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                list.push(json_to_nbt_value(item)?);
+            }
+            let typed = nbtx::ValueList::try_from(list)
+                .map_err(|_| anyhow::anyhow!("NBT list elements must have uniform tag types"))?;
+            nbtx::Value::List(typed)
+        }
+        Value::Object(map) => {
+            let mut compound = nbtx::Compound::with_capacity(map.len());
+            for (k, v) in map {
+                compound.insert(k.as_str().into(), json_to_nbt_value(v)?);
+            }
+            nbtx::Value::Compound(compound)
+        }
+    })
+}
+
+fn json_to_nbt_map(value: &Value) -> Result<std::collections::HashMap<String, nbtx::Value>> {
+    let Value::Object(map) = value else {
+        bail!("BlockActorData NBT payload must be a JSON object");
+    };
+    let mut out = std::collections::HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        out.insert(k.clone(), json_to_nbt_value(v)?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -7131,15 +7601,18 @@ mod tests {
 
     #[test]
     fn empty_resource_pack_exchange_acknowledges_both_stages() {
-        let mut phase = PackPhase::AwaitingInfo;
+        use crate::resource_packs::{PackPhase, ResourcePackNegotiation, ResourcePackPolicy};
+        use bedrock::protocol::v2168::packets::ResourcePackClientResponsePacket;
+
+        let mut neg = ResourcePackNegotiation::new(ResourcePackPolicy::RejectRequired);
         let info = empty_pack_info();
         assert!(matches!(
-            pack_response(&mut phase, &info).unwrap(),
-            Some(Protocol::ResourcePackClientResponsePacket(response))
-                if matches!(*response, ResourcePackClientResponsePacket::DownloadingFinished)
+            neg.handle(&info).unwrap().responses.as_slice(),
+            [Protocol::ResourcePackClientResponsePacket(response)]
+                if matches!(**response, ResourcePackClientResponsePacket::DownloadingFinished)
         ));
-        assert_eq!(phase, PackPhase::AwaitingStack);
-        assert!(pack_response(&mut phase, &info).unwrap().is_none());
+        assert_eq!(neg.phase(), PackPhase::AwaitingStack);
+        assert!(neg.handle(&info).unwrap().responses.is_empty());
 
         let stack = Protocol::ResourcePackStackPacket(Box::new(ResourcePackStackPacket {
             texture_pack_required: false,
@@ -7152,17 +7625,19 @@ mod tests {
             include_editor_packs: false,
         }));
         assert!(matches!(
-            pack_response(&mut phase, &stack).unwrap(),
-            Some(Protocol::ResourcePackClientResponsePacket(response))
-                if matches!(*response, ResourcePackClientResponsePacket::ResourcePackStackFinished)
+            neg.handle(&stack).unwrap().responses.as_slice(),
+            [Protocol::ResourcePackClientResponsePacket(response)]
+                if matches!(**response, ResourcePackClientResponsePacket::ResourcePackStackFinished)
         ));
-        assert_eq!(phase, PackPhase::Finished);
-        assert!(pack_response(&mut phase, &stack).unwrap().is_none());
+        assert_eq!(neg.phase(), PackPhase::Finished);
+        assert!(neg.handle(&stack).unwrap().responses.is_empty());
     }
 
     #[test]
-    fn resource_pack_downloads_are_not_falsely_acknowledged() {
-        let mut phase = PackPhase::AwaitingInfo;
+    fn resource_pack_downloads_are_not_falsely_acknowledged_under_reject_policy() {
+        use crate::resource_packs::{PackPhase, ResourcePackNegotiation, ResourcePackPolicy};
+
+        let mut neg = ResourcePackNegotiation::new(ResourcePackPolicy::RejectRequired);
         let mut info = empty_pack_info();
         let Protocol::ResourcePacksInfoPacket(ref mut body) = info else {
             unreachable!();
@@ -7180,8 +7655,144 @@ mod tests {
                 is_ray_tracing_capable: false,
                 cdn_url: String::new(),
             });
-        assert!(pack_response(&mut phase, &info).is_err());
-        assert_eq!(phase, PackPhase::AwaitingInfo);
+        assert!(neg.handle(&info).is_err());
+        assert_eq!(neg.phase(), PackPhase::AwaitingInfo);
+    }
+
+    #[test]
+    fn network_stack_latency_replies_only_when_from_server() {
+        let ping = Protocol::NetworkStackLatencyPacket(Box::new(NetworkStackLatencyPacket {
+            creation_time: 987_654_321,
+            is_from_server: true,
+        }));
+        let reply = network_stack_latency_reply(&ping).expect("must echo server ping");
+        assert!(matches!(
+            reply,
+            Protocol::NetworkStackLatencyPacket(p)
+                if p.creation_time == 987_654_321 && !p.is_from_server
+        ));
+
+        let client_echo = Protocol::NetworkStackLatencyPacket(Box::new(NetworkStackLatencyPacket {
+            creation_time: 123,
+            is_from_server: false,
+        }));
+        assert!(network_stack_latency_reply(&client_echo).is_none());
+    }
+
+    #[test]
+    fn prediction_correction_applies_bounded_velocity_and_ground_flag() {
+        let mut motion = physics::VerticalMotion::from_eye_position((0.0, 65.62, 0.0));
+        apply_prediction_correction(&mut motion, (0.25, -0.5, -0.1), false);
+        assert!(!motion.on_ground);
+        assert_eq!(motion.velocity_xz, (0.25, -0.1));
+        assert_eq!(motion.velocity_y, -0.5);
+
+        // Non-finite or absurd velocities are ignored rather than corrupting motion.
+        apply_prediction_correction(&mut motion, (f32::NAN, 99.0, 0.0), true);
+        assert!(motion.on_ground);
+        assert_eq!(motion.velocity_xz, (0.25, -0.1));
+        assert_eq!(motion.velocity_y, -0.5);
+    }
+
+    #[test]
+    fn available_commands_parser_resolves_aliases_and_overloads() {
+        use bedrock::protocol::v898::packets::{
+            CommandPermissionLevelString, CommandsEntry, EnumDataEntry, OverloadsEntry,
+            ParameterDataEntry,
+        };
+
+        let pkt = AvailableCommandsPacket {
+            enum_values: vec!["tp".into(), "teleport".into()],
+            sub_command_values: vec![],
+            post_fixes: vec![],
+            enum_data: vec![EnumDataEntry {
+                name: "tpAliases".into(),
+                values: vec![0, 1],
+            }],
+            chained_sub_command_data: vec![],
+            commands: vec![CommandsEntry {
+                name: "tp".into(),
+                description: "Teleports entities".into(),
+                flags: 0,
+                permission_level: CommandPermissionLevelString::GameDirectors,
+                alias_enum: 0,
+                chained_sub_command_indices: vec![],
+                overloads: vec![OverloadsEntry {
+                    is_chaining: false,
+                    parameter_data: vec![
+                        ParameterDataEntry {
+                            name: "destination".into(),
+                            parse_symbol: 0,
+                            is_optional: false,
+                            options: 0,
+                        },
+                        ParameterDataEntry {
+                            name: "checkForBlocks".into(),
+                            parse_symbol: 0,
+                            is_optional: true,
+                            options: 0,
+                        },
+                    ],
+                }],
+            }],
+            soft_enums: vec![],
+            constraints: vec![],
+        };
+        let parsed = parse_available_commands(&pkt);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "tp");
+        assert_eq!(parsed[0].permission_level, "gamedirectors");
+        assert_eq!(parsed[0].aliases, vec!["tp", "teleport"]);
+        assert_eq!(
+            parsed[0].overloads,
+            vec![vec!["<destination>", "[checkForBlocks]"]]
+        );
+    }
+
+    #[test]
+    fn available_actor_identifiers_parser_extracts_idlist_entries() {
+        let mut zombie = nbtx::Compound::new();
+        zombie.insert("id".into(), nbtx::Value::String("minecraft:zombie".into()));
+        zombie.insert("rid".into(), nbtx::Value::Int(32));
+        zombie.insert("bid".into(), nbtx::Value::String("".into()));
+        zombie.insert("hasspawnegg".into(), nbtx::Value::Byte(1));
+        zombie.insert("summonable".into(), nbtx::Value::Byte(1));
+
+        let mut root = std::collections::HashMap::new();
+        root.insert(
+            "idlist".into(),
+            nbtx::Value::List(nbtx::ValueList::Compound(vec![zombie])),
+        );
+        let pkt = AvailableActorIdentifiersPacket {
+            actor_info_list: root,
+        };
+        let parsed = parse_available_actor_identifiers(&pkt);
+        assert_eq!(
+            parsed,
+            vec![ActorIdentifierInfo {
+                id: "minecraft:zombie".into(),
+                runtime_id: Some(32),
+                base_id: None,
+                has_spawn_egg: true,
+                summonable: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn json_to_nbt_map_converts_nested_values_and_rejects_non_objects() {
+        assert!(json_to_nbt_map(&json!([1, 2, 3])).is_err());
+        let map = json_to_nbt_map(&json!({
+            "id": "Sign",
+            "x": 10,
+            "isWaxed": true,
+            "Text": "Hello"
+        }))
+        .unwrap();
+        assert_eq!(map.get("id"), Some(&nbtx::Value::String("Sign".into())));
+        assert_eq!(map.get("x"), Some(&nbtx::Value::Int(10)));
+        assert_eq!(map.get("isWaxed"), Some(&nbtx::Value::Byte(1)));
+        assert_eq!(map.get("Text"), Some(&nbtx::Value::String("Hello".into())));
     }
 
     #[test]

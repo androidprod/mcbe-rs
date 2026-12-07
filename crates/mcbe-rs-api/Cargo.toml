@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+flate2 = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio-tungstenite = "0.29"

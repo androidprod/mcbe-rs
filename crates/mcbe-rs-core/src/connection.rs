@@ -12,7 +12,7 @@ use bedrock::network::tokio::transport::{NetherNetConnection, TransportLayerConn
 use bedrock::protocol::v662::enums::PlayStatus;
 use bedrock::protocol::v662::packets::{
     ClientCacheStatusPacket, ClientToServerHandshakePacket, LoginPacket,
-    RequestNetworkSettingsPacket,
+    NetworkStackLatencyPacket, RequestNetworkSettingsPacket,
 };
 use bedrock_services::minecraft::Minecraft;
 use nethernet_tokio::{ConnectionConfig, HttpSignaling, NetherClient, ServerIdentity};
@@ -33,6 +33,7 @@ pub struct ConnectOptions {
     pub game_version: String,
     pub device_id: Option<Uuid>,
     pub timeout: Duration,
+    pub resource_pack_policy: crate::resource_packs::ResourcePackPolicy,
 }
 
 impl ConnectOptions {
@@ -43,6 +44,7 @@ impl ConnectOptions {
             game_version: GAME_VERSION.to_owned(),
             device_id: None,
             timeout: Duration::from_secs(30),
+            resource_pack_policy: crate::resource_packs::ResourcePackPolicy::default(),
         }
     }
 }
@@ -229,7 +231,12 @@ async fn connect_with_identity(
         .await
         .context("declaring no client chunk cache")?;
 
-    Ok(Session::new(connection, pending, chat_identity))
+    Ok(Session::new_with_policy(
+        connection,
+        pending,
+        chat_identity,
+        options.resource_pack_policy,
+    ))
 }
 
 fn signaling_identity(identity: &ClientIdentity) -> Result<ServerIdentity> {
@@ -315,6 +322,21 @@ async fn login(
                     packet.reason,
                     packet.message
                 );
+            }
+            Protocol::NetworkStackLatencyPacket(latency) => {
+                if latency.is_from_server {
+                    tokio::time::timeout_at(
+                        deadline,
+                        connection.send(&[Protocol::NetworkStackLatencyPacket(Box::new(
+                            NetworkStackLatencyPacket {
+                                creation_time: latency.creation_time,
+                                is_from_server: false,
+                            },
+                        ))]),
+                    )
+                    .await
+                    .context("timed out echoing NetworkStackLatency during login")??;
+                }
             }
             Protocol::PacketViolationWarningPacket(packet) => {
                 bail!(
