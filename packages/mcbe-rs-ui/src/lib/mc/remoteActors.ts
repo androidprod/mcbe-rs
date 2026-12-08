@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { ActorPoseDto, RemoteActorPayload } from "@mcbe-rs/api-types";
 import { actorArmor, ActorSkins } from "./actorSkins";
+import { createHeldItem3D, type HeldItem3DHandle } from "./heldItem3d";
 import { actorKind } from "./actorAppearance";
 import { itemTexturePath } from "./blocks";
 import { resolveBlockVisual } from "./blockVisuals";
@@ -249,11 +250,20 @@ export class RemoteActors {
     if (model.equipmentKey === key) return;
     for (const child of [...model.items.children]) model.items.remove(child);
     model.visual.traverse((object) => {
-      if (object.userData.heldItem instanceof THREE.Mesh) {
+      const prev = object.userData.heldItemHandle as HeldItem3DHandle | undefined;
+      if (prev) {
+        object.remove(prev.object);
+        prev.dispose();
+        delete object.userData.heldItemHandle;
+      }
+      if (object.userData.heldItem instanceof THREE.Object3D) {
         object.remove(object.userData.heldItem);
         delete object.userData.heldItem;
       }
     });
+    const prevFallbackHandles = (model.items.userData.heldItemHandles as HeldItem3DHandle[] | undefined) ?? [];
+    for (const h of prevFallbackHandles) h.dispose();
+    model.items.userData.heldItemHandles = [];
     model.equipmentKey = key;
     model.armor.clear();
     model.armorJoints.length = 0;
@@ -287,17 +297,28 @@ export class RemoteActors {
       model.visual.traverse((object) => {
         if (!arm && object.name.toLowerCase().replaceAll("_", "") === `${side}arm`) arm = object;
       });
-      const item = this.item(name);
-      item.rotation.x = -Math.PI / 3;
+      const built = createHeldItem3D(name);
+      if (!built) continue;
+      const item = built.object;
       if (arm) {
-        item.scale.setScalar(8);
-        item.position.set(0, -9, -3);
+        if (built.isBlock) {
+          item.scale.setScalar(5.5);
+          item.position.set(0, -10.5, -3.5);
+          item.rotation.set(-0.35, Math.PI / 4, 0);
+        } else {
+          item.scale.setScalar(8.5);
+          item.position.set(0, -10, -4);
+          item.rotation.set(-Math.PI / 3, side === "right" ? Math.PI / 2 : -Math.PI / 2, 0);
+        }
         arm.add(item);
         arm.userData.heldItem = item;
+        arm.userData.heldItemHandle = built;
       } else {
-        item.scale.setScalar(0.45);
+        item.scale.setScalar(built.isBlock ? 0.35 : 0.45);
         item.position.set(side === "right" ? 0.4 : -0.4, 0.75, 0.2);
+        item.rotation.x = -Math.PI / 3;
         model.items.add(item);
+        (model.items.userData.heldItemHandles as HeldItem3DHandle[]).push(built);
       }
     }
   }

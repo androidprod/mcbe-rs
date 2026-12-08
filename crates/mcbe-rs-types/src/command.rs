@@ -448,8 +448,9 @@ pub enum Command {
         limit: Option<u16>,
     },
     TakeCreativeItem {
-        creative_net_id: u32,
-        destination_slot: u8,
+        creative_net_id: Option<u32>,
+        item: Option<String>,
+        destination_slot: Option<u8>,
         count: Option<u8>,
     },
     PickBlock {
@@ -977,8 +978,12 @@ enum StrictCommand {
         limit: Option<u16>,
     },
     TakeCreativeItem {
-        creative_net_id: u32,
-        destination_slot: u8,
+        #[serde(default)]
+        creative_net_id: Option<u32>,
+        #[serde(default)]
+        item: Option<String>,
+        #[serde(default)]
+        destination_slot: Option<u8>,
         #[serde(default)]
         count: Option<u8>,
     },
@@ -1277,8 +1282,8 @@ impl<'de> Deserialize<'de> for Command {
             StrictCommand::GetCreativeItems { category, query, limit } => {
                 Self::GetCreativeItems { category, query, limit }
             }
-            StrictCommand::TakeCreativeItem { creative_net_id, destination_slot, count } => {
-                Self::TakeCreativeItem { creative_net_id, destination_slot, count }
+            StrictCommand::TakeCreativeItem { creative_net_id, item, destination_slot, count } => {
+                Self::TakeCreativeItem { creative_net_id, item, destination_slot, count }
             }
             StrictCommand::PickBlock { position, with_data } => {
                 Self::PickBlock { position, with_data }

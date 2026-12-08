@@ -2,10 +2,10 @@ import * as THREE from "three";
 import { AIR, BLOCKS, blockByName, type BlockId } from "./blocks";
 import {
   isCatalogBlockName,
-  resolveAnyTexturePath,
   resolveBlockVisual,
   type ResolvedBlockVisual,
 } from "./blockVisuals";
+import { createHeldItem3D, type HeldItem3DHandle } from "./heldItem3d";
 import { applySkinUV } from "./skin";
 
 export class FirstPersonHand {
@@ -20,7 +20,8 @@ export class FirstPersonHand {
   private armSkinTex: THREE.Texture | null = null;
   private armSkinUrl = "";
   private blockMesh: THREE.Mesh | null = null;
-  private spriteMesh: THREE.Mesh | null = null;
+  private spriteMesh: THREE.Object3D | null = null;
+  private spriteHandle: HeldItem3DHandle | null = null;
 
   private currentBlockId: BlockId = 1;
   private currentItemKey = "";
@@ -54,12 +55,12 @@ export class FirstPersonHand {
   }
 
   private createSteveArm() {
-    // Crisp Minecraft 4x12x4 boxy arm (square 0.18x0.18 cross-section extended to 0.54 length)
-    const geo = new THREE.BoxGeometry(0.18, 0.54, 0.18);
+    // Sleek Minecraft boxy arm (square 0.135x0.135 cross-section extended to 0.62 length)
+    const geo = new THREE.BoxGeometry(0.135, 0.62, 0.135);
     applySkinUV(geo, { size: [4, 12, 4], base: [40, 16] }, false);
     const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, alphaTest: 0.5 });
 
-    const sleeveGeo = new THREE.BoxGeometry(0.198, 0.558, 0.198);
+    const sleeveGeo = new THREE.BoxGeometry(0.15, 0.635, 0.15);
     applySkinUV(sleeveGeo, { size: [4, 12, 4], base: [40, 32] }, false);
     const sleeveMat = new THREE.MeshLambertMaterial({
       color: 0xffffff,
@@ -75,7 +76,7 @@ export class FirstPersonHand {
     this.sleeveMesh = sleeveMesh;
     this.armMesh = new THREE.Mesh(geo, mat);
     this.armMesh.add(sleeveMesh);
-    this.armMesh.position.set(0.06, -0.14, 0.06);
+    this.armMesh.position.set(0.05, -0.16, 0.05);
     this.armMesh.rotation.set(-0.95, 0.42, 0.52);
     this.armMesh.visible = false;
     this.itemGroup.add(this.armMesh);
@@ -140,49 +141,20 @@ export class FirstPersonHand {
     this.disposeBlock();
     this.disposeSprite();
 
-    const texUrl = resolveAnyTexturePath(itemName, blockName);
-    if (!texUrl) {
+    const built = createHeldItem3D(itemName, blockName);
+    if (!built) {
       if (this.armMesh) this.armMesh.visible = true;
       return;
     }
     if (this.armMesh) this.armMesh.visible = false;
 
-    const geo = new THREE.PlaneGeometry(0.32, 0.32);
-    const mat = new THREE.MeshBasicMaterial({
-      transparent: true,
-      alphaTest: 0.4,
-      side: THREE.DoubleSide,
-      color: 0xffffff,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(0.02, 0.03, 0.02);
-    mesh.rotation.set(-0.2, -0.75, 0.15);
-    mesh.visible = false;
-    this.spriteMesh = mesh;
-    this.itemGroup.add(mesh);
-
-    new THREE.TextureLoader().load(
-      texUrl,
-      (tex) => {
-        if (this.spriteMesh !== mesh) {
-          tex.dispose();
-          return;
-        }
-        tex.magFilter = THREE.NearestFilter;
-        tex.minFilter = THREE.NearestFilter;
-        tex.colorSpace = THREE.SRGBColorSpace;
-        mat.map = tex;
-        mat.needsUpdate = true;
-        mesh.visible = true;
-      },
-      undefined,
-      () => {
-        if (this.spriteMesh === mesh) {
-          this.disposeSprite();
-          if (this.armMesh) this.armMesh.visible = true;
-        }
-      },
-    );
+    const obj = built.object;
+    obj.scale.setScalar(built.isBlock ? 0.25 : 0.34);
+    obj.position.set(0.02, 0.03, 0.02);
+    obj.rotation.set(-0.2, -0.75, 0.15);
+    this.spriteHandle = built;
+    this.spriteMesh = obj;
+    this.itemGroup.add(obj);
   }
 
   setBlock(id: BlockId) {
@@ -385,14 +357,15 @@ export class FirstPersonHand {
   }
 
   private disposeSprite() {
-    const mesh = this.spriteMesh;
-    if (!mesh) return;
-    this.spriteMesh = null;
-    this.itemGroup.remove(mesh);
-    mesh.geometry.dispose();
-    const mat = mesh.material as THREE.MeshBasicMaterial;
-    mat.map?.dispose();
-    mat.dispose();
+    const obj = this.spriteMesh;
+    if (obj) {
+      this.itemGroup.remove(obj);
+      this.spriteMesh = null;
+    }
+    if (this.spriteHandle) {
+      this.spriteHandle.dispose();
+      this.spriteHandle = null;
+    }
   }
 
   dispose() {

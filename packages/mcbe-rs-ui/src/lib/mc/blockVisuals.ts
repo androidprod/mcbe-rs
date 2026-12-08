@@ -211,7 +211,7 @@ export function resolveBlockVisual(
       ? [visualSingle]
       : null;
 
-  const normalizedBoxes =
+  let normalizedBoxes =
     normalizeRawBoxes(rawBoxes, 1.0) ??
     visualFromServer ??
     propertyFallbackBoxes(shortName, properties) ??
@@ -267,6 +267,88 @@ export function resolveBlockVisual(
             ? 2
             : 3;
     faceTextures[front] = frontTex;
+  } else if (shortName === "bed" || shortName.endsWith("_bed")) {
+    // Bedrock bed block uses `head_piece_bit` (0=feet, 1=head) and `direction` (0=S, 1=W, 2=N, 3=E).
+    const isHead = properties?.head_piece_bit === 1 || properties?.head_piece_bit === true;
+    const dir = typeof properties?.direction === "number" ? properties.direction : 0;
+    const topTex = isHead ? "bed_head_top" : "bed_feet_top";
+    const sideTex = isHead ? "bed_head_side" : "bed_feet_side";
+    const endTex = isHead ? "bed_head_end" : "bed_feet_end";
+    faceTextures[0] = topTex;
+    faceTextures[1] = "planks_oak";
+    faceTextures.fill(sideTex, 2);
+    // Face indices: 2=south(+Z), 3=north(-Z), 4=east(+X), 5=west(-X)
+    const endFace = isHead
+      ? (dir === 0 ? 2 : dir === 1 ? 5 : dir === 2 ? 3 : 4)
+      : (dir === 0 ? 3 : dir === 1 ? 4 : dir === 2 ? 2 : 5);
+    faceTextures[endFace] = endTex;
+    if (!normalizedBoxes) {
+      normalizedBoxes = [[0, 0, 0, 1, 9 / 16, 1]];
+    }
+  } else if (shortName.endsWith("_door")) {
+    // Bedrock doors: upper_block_bit selects upper vs lower half texture;
+    // direction (0=E, 1=S, 2=W, 3=N) + open_bit orient the 3/16-thick door panel.
+    const DOOR_TEXTURES: Record<string, readonly [string, string]> = {
+      wooden_door: ["door_wood_upper", "door_wood_lower"],
+      oak_door: ["door_wood_upper", "door_wood_lower"],
+      iron_door: ["door_iron_upper", "door_iron_lower"],
+      spruce_door: ["door_spruce_upper", "door_spruce_lower"],
+      birch_door: ["door_birch_upper", "door_birch_lower"],
+      jungle_door: ["door_jungle_upper", "door_jungle_lower"],
+      acacia_door: ["door_acacia_upper", "door_acacia_lower"],
+      dark_oak_door: ["door_dark_oak_upper", "door_dark_oak_lower"],
+      mangrove_door: ["mangrove_door_top", "mangrove_door_bottom"],
+      crimson_door: ["huge_fungus/crimson_door_top", "huge_fungus/crimson_door_lower"],
+      warped_door: ["huge_fungus/warped_door_top", "huge_fungus/warped_door_lower"],
+      bamboo_door: ["door_wood_upper", "door_wood_lower"],
+      cherry_door: ["door_birch_upper", "door_birch_lower"],
+      pale_oak_door: ["door_birch_upper", "door_birch_lower"],
+      poplar_door: ["door_birch_upper", "door_birch_lower"],
+    };
+    const isUpper = properties?.upper_block_bit === 1 || properties?.upper_block_bit === true;
+    const pair = DOOR_TEXTURES[shortName] ?? (
+      shortName.includes("copper")
+        ? (["door_iron_upper", "door_iron_lower"] as const)
+        : ([catalogSpec?.[0] ?? textures[0], catalogSpec?.[2] ?? textures[2]] as const)
+    );
+    faceTextures.fill(isUpper ? pair[0] : pair[1]);
+    if (!normalizedBoxes) {
+      const dir = typeof properties?.direction === "number" ? properties.direction : 0;
+      const isOpen = properties?.open_bit === 1 || properties?.open_bit === true;
+      const hinge = properties?.door_hinge_bit === 1 || properties?.door_hinge_bit === true;
+      const effDir = isOpen ? (dir + (hinge ? 3 : 1)) % 4 : dir;
+      const t = 3 / 16;
+      normalizedBoxes =
+        effDir === 0
+          ? [[0, 0, 0, t, 1, 1]]
+          : effDir === 1
+            ? [[0, 0, 0, 1, 1, t]]
+            : effDir === 2
+              ? [[1 - t, 0, 0, 1, 1, 1]]
+              : [[0, 0, 1 - t, 1, 1, 1]];
+    }
+  } else if (shortName === "trapdoor" || shortName.endsWith("_trapdoor")) {
+    if (shortName === "dark_oak_trapdoor") {
+      faceTextures.fill("dark_oak_trapdoor");
+    }
+    if (!normalizedBoxes) {
+      const isOpen = properties?.open_bit === 1 || properties?.open_bit === true;
+      const isTop = properties?.upside_down_bit === 1 || properties?.upside_down_bit === true;
+      const dir = typeof properties?.direction === "number" ? properties.direction : 0;
+      const t = 3 / 16;
+      if (!isOpen) {
+        normalizedBoxes = isTop ? [[0, 1 - t, 0, 1, 1, 1]] : [[0, 0, 0, 1, t, 1]];
+      } else {
+        normalizedBoxes =
+          dir === 0
+            ? [[0, 0, 0, t, 1, 1]]
+            : dir === 1
+              ? [[1 - t, 0, 0, 1, 1, 1]]
+              : dir === 2
+                ? [[0, 0, 0, 1, 1, t]]
+                : [[0, 0, 1 - t, 1, 1, 1]];
+      }
+    }
   }
 
   const baseKind =
@@ -285,13 +367,19 @@ export function resolveBlockVisual(
         ? "boxes"
         : "cube";
 
+  const isDoorOrTrapdoor =
+    shortName.endsWith("_door") || shortName === "trapdoor" || shortName.endsWith("_trapdoor");
   const flags = catalogSpec?.[4] ?? 0;
-  const transparent = materialDef
-    ? Boolean(materialDef.transparent)
-    : (flags & 1) !== 0;
-  const alphaTest = materialDef
-    ? Boolean(materialDef.alphaTest)
-    : (flags & 2) !== 0;
+  const transparent = isDoorOrTrapdoor
+    ? true
+    : materialDef
+      ? Boolean(materialDef.transparent)
+      : (flags & 1) !== 0;
+  const alphaTest = isDoorOrTrapdoor
+    ? true
+    : materialDef
+      ? Boolean(materialDef.alphaTest)
+      : (flags & 2) !== 0;
   const emissive = (flags & 4) !== 0 || shortName.includes("glowstone") || shortName.includes("sea_lantern") || shortName.includes("shroomlight");
   const tint = materialDef?.tint ?? catalogSpec?.[5] ?? null;
   const sound: SoundType = materialDef?.soundType ?? catalogSpec?.[6] ?? legacyDef?.soundType ?? "stone";
@@ -354,7 +442,7 @@ export function isCatalogBlockName(name: string | null | undefined): boolean {
   return Boolean(BLOCK_CATALOG[shortName] || blockByName(shortName) !== AIR);
 }
 
-const ITEM_ICON_FIRST_RE = /(?:_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle)$/;
+const ITEM_ICON_FIRST_RE = /(?:^bed$|_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle)$/;
 
 /**
  * Resolve any inventory item or block name to a texture URL, supporting all 1,480

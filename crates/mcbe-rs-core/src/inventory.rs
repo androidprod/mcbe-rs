@@ -99,6 +99,10 @@ pub(crate) enum PendingStackOp {
         destination: usize,
         expected_output: Option<(Stack, Option<Stack>, Vec<usize>)>,
     },
+    CreativeTake {
+        destination: usize,
+        output_stack: Stack,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -302,7 +306,8 @@ impl Inventory {
                             self.apply_move_response(response)
                         } else if let Some(op) = self.pending_stack_op.take() {
                             let fallback_craft_dest = match &op {
-                                PendingStackOp::Craft { destination, .. } => Some(*destination),
+                                PendingStackOp::Craft { destination, .. }
+                                | PendingStackOp::CreativeTake { destination, .. } => Some(*destination),
                                 _ => None,
                             };
                             let applied = self.apply_stack_op_response(op, response);
@@ -1177,6 +1182,15 @@ impl Inventory {
                         response,
                     );
             }
+            PendingStackOp::CreativeTake {
+                destination,
+                output_stack,
+                ..
+            } => {
+                return !self.resync_needed
+                    && !self.resync_requested
+                    && self.apply_creative_take_response(destination, &output_stack, response);
+            }
             other => other,
         };
         let revision = match &op {
@@ -1184,7 +1198,9 @@ impl Inventory {
             | PendingStackOp::EquipOffhand { revision, .. }
             | PendingStackOp::SwapSlots { revision, .. }
             | PendingStackOp::Craft { revision, .. } => *revision,
-            PendingStackOp::Drop { .. } | PendingStackOp::CraftStage { .. } => unreachable!(),
+            PendingStackOp::Drop { .. }
+            | PendingStackOp::CraftStage { .. }
+            | PendingStackOp::CreativeTake { .. } => unreachable!(),
         };
         if !matches!(response.result, ItemStackNetResult::Success)
             || revision != self.inventory_revision
@@ -1192,7 +1208,9 @@ impl Inventory {
             return false;
         }
         match op {
-            PendingStackOp::Drop { .. } | PendingStackOp::CraftStage { .. } => unreachable!(),
+            PendingStackOp::Drop { .. }
+            | PendingStackOp::CraftStage { .. }
+            | PendingStackOp::CreativeTake { .. } => unreachable!(),
             PendingStackOp::EquipArmor { slot, armor_idx, .. } => {
                 let Some(mut armor_item) = self.slots.get(slot).and_then(Clone::clone) else {
                     return false;
@@ -1383,6 +1401,78 @@ impl Inventory {
         next_grid.stack_size = grid_total;
         next_grid.net_id = grid_net_id;
         self.set_transfer_slot(TransferSlot::Container(grid_slot), &next_grid);
+        true
+    }
+
+    fn apply_creative_take_response(
+        &mut self,
+        destination: usize,
+        output_stack: &Stack,
+        response: &bedrock::protocol::v2193::types::ItemStackResponseInfo<Protocol>,
+    ) -> bool {
+        use bedrock::protocol::v2168::enums::ItemStackNetResult;
+        if !matches!(response.result, ItemStackNetResult::Success) {
+            return false;
+        }
+        let Some(containers) = &response.containers else {
+            return false;
+        };
+        let mut dest_entry = None;
+        for container in containers {
+            if container.container_name.dynamic_id.is_some() {
+                continue;
+            }
+            match container.container_name.container {
+                ContainerEnumName::CombinedHotbarAndInventoryContainer
+                | ContainerEnumName::HotbarContainer
+                | ContainerEnumName::InventoryContainer => {
+                    for slot in &container.slots {
+                        let matches_dest = match container.container_name.container {
+                            ContainerEnumName::CombinedHotbarAndInventoryContainer => {
+                                usize::try_from(slot.slot).ok() == Some(destination)
+                            }
+                            ContainerEnumName::HotbarContainer => {
+                                destination < HOTBAR_SIZE
+                                    && usize::try_from(slot.slot).ok() == Some(destination)
+                            }
+                            ContainerEnumName::InventoryContainer => {
+                                destination >= HOTBAR_SIZE
+                                    && usize::try_from(slot.slot)
+                                        .ok()
+                                        .is_some_and(|s| s == destination || s + HOTBAR_SIZE == destination)
+                            }
+                            _ => false,
+                        };
+                        if matches_dest {
+                            dest_entry = Some(slot);
+                        }
+                    }
+                }
+                // Ignore CreatedOutputContainer leftovers or other auxiliary containers.
+                _ => {}
+            }
+        }
+        let Some(dest_slot) = dest_entry else {
+            // Some servers deliver the slot via InventorySlotPacket and omit containers in the response.
+            return self
+                .slots
+                .get(destination)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| s.id == output_stack.id && s.stack_size > 0);
+        };
+        let Some(dest_net_id) = dest_slot.item_stack_net_id.filter(|&id| id > 0) else {
+            return false;
+        };
+        let Ok(actual_count) = u16::try_from(dest_slot.amount) else {
+            return false;
+        };
+        if actual_count == 0 {
+            return false;
+        }
+        let mut confirmed = output_stack.clone();
+        confirmed.stack_size = actual_count;
+        confirmed.net_id = Some(dest_net_id);
+        self.set_slot(destination, &confirmed);
         true
     }
 
@@ -1702,6 +1792,10 @@ impl Inventory {
         self.open_container.as_ref().is_some_and(|c| !c.synthetic)
     }
 
+    pub(crate) fn has_open_player_inventory(&self) -> bool {
+        self.open_container.as_ref().is_some_and(|c| !c.synthetic && matches!(c.kind, ContainerType::Inventory))
+    }
+
     pub(crate) fn open_container_is_inventory_or_workbench(&self) -> bool {
         self.open_container
             .as_ref()
@@ -1724,6 +1818,14 @@ impl Inventory {
 
     pub(crate) fn slot_item_json(&self, slot: usize) -> Option<Value> {
         self.slots.get(slot).and_then(Option::as_ref).map(|s| self.item_json(s))
+    }
+
+    pub(crate) fn creative_slot_item(&self, creative_net_id: u32, slot: usize) -> Option<Value> {
+        let entry = self.creative_items.iter().find(|entry| entry.creative_net_id == creative_net_id)?;
+        let stack = self.slots.get(slot)?.as_ref()?;
+        (stack.id == entry.id && stack.aux_value == entry.aux_value
+            && stack.block_runtime_id == entry.block_runtime_id)
+            .then(|| self.item_json(stack))
     }
 
     pub(crate) fn first_empty_slot(&self) -> Option<usize> {
@@ -3143,6 +3245,145 @@ impl Inventory {
         })
     }
 
+    pub(crate) fn resolve_creative_net_id(&self, query: &str) -> Option<u32> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let q_short = q.strip_prefix("minecraft:").unwrap_or(&q);
+        // 1. Exact item or block name match
+        for entry in &self.creative_items {
+            let item_name = self.names.get(&entry.id).map(String::as_str).unwrap_or("");
+            let item_short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+            let block_name = crate::registry::state(entry.block_runtime_id)
+                .map(|b| b.name.as_str())
+                .unwrap_or("");
+            let block_short = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+            if item_name.eq_ignore_ascii_case(&q)
+                || item_short.eq_ignore_ascii_case(q_short)
+                || block_name.eq_ignore_ascii_case(&q)
+                || block_short.eq_ignore_ascii_case(q_short)
+            {
+                return Some(entry.creative_net_id);
+            }
+        }
+        // 2. Substring fallback match
+        for entry in &self.creative_items {
+            let item_name = self.names.get(&entry.id).map(String::as_str).unwrap_or("");
+            let block_name = crate::registry::state(entry.block_runtime_id)
+                .map(|b| b.name.as_str())
+                .unwrap_or("");
+            if item_name.to_ascii_lowercase().contains(q_short)
+                || block_name.to_ascii_lowercase().contains(q_short)
+            {
+                return Some(entry.creative_net_id);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn default_creative_destination(&self) -> u8 {
+        for slot in 0..9usize {
+            if self.slots.get(slot).is_some_and(Option::is_none) {
+                return slot as u8;
+            }
+        }
+        for slot in 9..INVENTORY_SIZE {
+            if self.slots.get(slot).is_some_and(Option::is_none) {
+                return slot as u8;
+            }
+        }
+        self.selected.min(8)
+    }
+
+    fn is_unstackable_creative_entry(&self, entry: &CreativeEntry) -> bool {
+        if self.max_durability.contains_key(&entry.id) {
+            return true;
+        }
+        let name = self
+            .names
+            .get(&entry.id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        short.ends_with("_sword")
+            || short.ends_with("_pickaxe")
+            || short.ends_with("_axe")
+            || short.ends_with("_shovel")
+            || short.ends_with("_hoe")
+            || short.ends_with("_helmet")
+            || short.ends_with("_chestplate")
+            || short.ends_with("_leggings")
+            || short.ends_with("_boots")
+            || short.ends_with("_bed")
+            || short.ends_with("_boat")
+            || short.ends_with("_chest_boat")
+            || short.ends_with("_minecart")
+            || short.ends_with("_horse_armor")
+            || short.ends_with("_bucket")
+            || matches!(
+                short,
+                "bow"
+                    | "crossbow"
+                    | "shield"
+                    | "trident"
+                    | "elytra"
+                    | "mace"
+                    | "fishing_rod"
+                    | "flint_and_steel"
+                    | "shears"
+                    | "bucket"
+                    | "potion"
+                    | "splash_potion"
+                    | "lingering_potion"
+                    | "enchanted_book"
+                    | "totem_of_undying"
+                    | "saddle"
+                    | "minecart"
+                    | "spyglass"
+                    | "brush"
+                    | "goat_horn"
+                    | "writable_book"
+                    | "written_book"
+                    | "cake"
+                    | "shulker_box"
+            )
+    }
+
+    fn creative_max_stack(&self, entry: &CreativeEntry) -> u8 {
+        if self.is_unstackable_creative_entry(entry) {
+            return 1;
+        }
+        let name = self
+            .names
+            .get(&entry.id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        if short == "bed" || short.ends_with("_bed") {
+            return 1;
+        }
+        if short.ends_with("_sign")
+            || short.ends_with("_hanging_sign")
+            || short.ends_with("banner")
+            || matches!(
+                short,
+                "ender_pearl"
+                    | "snowball"
+                    | "egg"
+                    | "blue_egg"
+                    | "brown_egg"
+                    | "bucket"
+                    | "honey_bottle"
+                    | "armor_stand"
+                    | "written_book"
+            )
+        {
+            return 16;
+        }
+        64
+    }
+
     pub(crate) fn begin_take_creative(
         &mut self,
         creative_net_id: u32,
@@ -3164,7 +3405,8 @@ impl Inventory {
             .find(|c| c.creative_net_id == creative_net_id)
             .cloned()
             .context("creative_net_id not found in server CreativeContent")?;
-        let req_count = count.unwrap_or(64).clamp(1, 64);
+        let max_stack = self.creative_max_stack(&entry);
+        let req_count = count.unwrap_or(max_stack).clamp(1, max_stack);
         let amount = i8::try_from(req_count).unwrap_or(64);
         let id = self.requests.reserve().ok().context("inventory request busy")?;
         let prev_dst = self.slots[dst_idx].clone();
@@ -3184,6 +3426,8 @@ impl Inventory {
                 },
             });
         }
+        // Bedrock BDS always produces a full stack in CreatedOutputContainer[50] for
+        // CraftCreative with number_of_requested_crafts = 1.
         actions.push(ItemStackRequestActionType::CraftCreative {
             creative_item_network_id: creative_net_id,
             number_of_requested_crafts: 1,
@@ -3216,10 +3460,9 @@ impl Inventory {
             user_data_buffer: entry.user_data_buffer,
         };
         self.pending_move = Some((id, Instant::now()));
-        self.pending_stack_op = Some(PendingStackOp::Craft {
-            revision: self.inventory_revision,
+        self.pending_stack_op = Some(PendingStackOp::CreativeTake {
             destination: dst_idx,
-            expected_output: Some((output_stack, prev_dst, Vec::new())),
+            output_stack,
         });
         let packet = Protocol::ItemStackRequestPacket(Box::new(ItemStackRequestPacket {
             requests: vec![RequestsEntry {
@@ -4258,5 +4501,93 @@ mod tests {
             _ => panic!("expected offhand request"),
         }
         assert!(inv.sync_state_json()["ready"] == true);
+    }
+
+    #[test]
+    fn creative_take_applies_response_with_leftover_output_and_clamped_count() {
+        use bedrock::protocol::v662::packets::ItemStackResponsePacket;
+        use bedrock::protocol::v712::types::ItemStackResponseContainerInfo;
+        use bedrock::protocol::v729::types::FullContainerName;
+        use bedrock::protocol::v2168::{enums::ItemStackNetResult, types::RedactableString};
+        use bedrock::protocol::v2193::types::{ItemStackResponseInfo, ItemStackResponseSlotInfo};
+        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+
+        let mut inv = Inventory::default();
+        inv.names.insert(55, "minecraft:stone".to_owned());
+        inv.replace(&[Stack { id: 0, stack_size: 0, ..empty_stack() }]);
+        inv.creative_items.push(CreativeEntry {
+            creative_net_id: 77,
+            group_id: 0,
+            category: "construction".to_owned(),
+            group_name: "stone".to_owned(),
+            id: 55,
+            stack_size: 1,
+            aux_value: 0,
+            block_runtime_id: 100,
+            user_data_buffer: Vec::new(),
+        });
+
+        let (req_id, pkt) = inv.begin_take_creative(77, 0, Some(1)).unwrap();
+        let Protocol::ItemStackRequestPacket(req) = pkt else { panic!("expected ItemStackRequestPacket") };
+        assert!(matches!(
+            req.requests[0].actions[0],
+            ItemStackRequestActionType::CraftCreative {
+                creative_item_network_id: 77,
+                number_of_requested_crafts: 1,
+            }
+        ));
+
+        // Simulate BDS response where CreatedOutputContainer[50] still has 63 remaining
+        // and slot 0 received the 1 stone with server-assigned net_id 901.
+        let resp = Protocol::ItemStackResponsePacket(Box::new(ItemStackResponsePacket {
+            responses: vec![ItemStackResponseInfo {
+                result: ItemStackNetResult::Success,
+                client_request_id: req_id,
+                containers: Some(vec![
+                    ItemStackResponseContainerInfo {
+                        container_name: FullContainerName {
+                            container: ContainerEnumName::CreatedOutputContainer,
+                            dynamic_id: None,
+                        },
+                        slots: vec![ItemStackResponseSlotInfo {
+                            slot: 50,
+                            requested_slot: 50,
+                            amount: 63,
+                            item_stack_net_id: Some(900),
+                            custom_name: RedactableString {
+                                unredacted: String::new(),
+                                redacted: None,
+                            },
+                            durability_correction: 0,
+                        }],
+                    },
+                    ItemStackResponseContainerInfo {
+                        container_name: FullContainerName {
+                            container: ContainerEnumName::HotbarContainer,
+                            dynamic_id: None,
+                        },
+                        slots: vec![ItemStackResponseSlotInfo {
+                            slot: 0,
+                            requested_slot: 0,
+                            amount: 1,
+                            item_stack_net_id: Some(901),
+                            custom_name: RedactableString {
+                                unredacted: String::new(),
+                                redacted: None,
+                            },
+                            durability_correction: 0,
+                        }],
+                    },
+                ]),
+            }],
+        }));
+        inv.observe(&resp, Some(1));
+        let slot0 = inv.slots[0].as_ref().expect("slot 0 should contain taken creative item");
+        assert_eq!(slot0.id, 55);
+        assert_eq!(slot0.stack_size, 1);
+        assert_eq!(slot0.net_id, Some(901));
+        assert_eq!(inv.creative_slot_item(77, 0).unwrap()["count"], 1);
+        assert!(inv.creative_slot_item(77, 9).is_none());
+        assert!(!inv.resync_needed);
     }
 }

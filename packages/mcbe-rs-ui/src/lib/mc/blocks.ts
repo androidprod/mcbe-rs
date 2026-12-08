@@ -1138,7 +1138,7 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   bone_meal: "dye_powder_white",
   cocoa_beans: "dye_powder_brown",
   lapis_lazuli: "dye_powder_blue",
-  // Doors, signs, seeds, misc
+  // Doors, signs, boats, candles, banners, seeds, misc
   oak_door: "door_wood",
   wooden_door: "door_wood",
   iron_door: "door_iron",
@@ -1147,8 +1147,44 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   jungle_door: "door_jungle",
   acacia_door: "door_acacia",
   dark_oak_door: "door_dark_oak",
+  crimson_door: "crimson_door",
+  warped_door: "warped_door",
+  mangrove_door: "mangrove_door",
+  cherry_door: "door_birch",
+  bamboo_door: "door_wood",
+  pale_oak_door: "door_birch",
+  poplar_door: "door_birch",
+  copper_door: "door_iron",
+  exposed_copper_door: "door_iron",
+  weathered_copper_door: "door_iron",
+  oxidized_copper_door: "door_iron",
+  waxed_copper_door: "door_iron",
+  waxed_exposed_copper_door: "door_iron",
+  waxed_weathered_copper_door: "door_iron",
+  waxed_oxidized_copper_door: "door_iron",
   oak_sign: "sign",
+  standing_sign: "sign",
+  wall_sign: "sign",
   dark_oak_sign: "sign_darkoak",
+  mangrove_sign: "mangrove_sign",
+  cherry_sign: "sign_birch",
+  bamboo_sign: "sign",
+  pale_oak_sign: "sign_birch",
+  mangrove_boat: "mangrove_boat",
+  cherry_boat: "boat_birch",
+  pale_oak_boat: "boat_birch",
+  bamboo_raft: "boat_oak",
+  bamboo_chest_raft: "oak_chest_boat",
+  cherry_chest_boat: "birch_chest_boat",
+  pale_oak_chest_boat: "birch_chest_boat",
+  banner: "banner_pattern",
+  brush: "feather",
+  mace: "iron_axe",
+  wind_charge: "snowball",
+  breeze_rod: "blaze_rod",
+  trial_key: "gold_nugget",
+  ominous_trial_key: "diamond",
+  heavy_core: "iron_ingot",
   wheat_seeds: "seeds_wheat",
   pumpkin_seeds: "seeds_pumpkin",
   melon_seeds: "seeds_melon",
@@ -1184,7 +1220,10 @@ function resolveItemTextureStem(stem: string): string {
     const color = stem.slice(0, -4);
     return `dye_powder_${color === "light_gray" ? "silver" : color}`;
   }
-  // *_bed -> bed_<color>
+  // bed / *_bed -> bed_<color>
+  if (stem === "bed") {
+    return "bed_red";
+  }
   if (stem.endsWith("_bed")) {
     const color = stem.slice(0, -4);
     return `bed_${color === "light_gray" ? "silver" : color}`;
@@ -1194,12 +1233,30 @@ function resolveItemTextureStem(stem: string): string {
     const wood = stem.slice(0, -5);
     return `boat_${wood}`;
   }
+  // *_hanging_sign -> sign_<wood>
+  if (stem.endsWith("_hanging_sign")) {
+    const wood = stem.slice(0, -"_hanging_sign".length);
+    if (wood === "oak" || wood === "bamboo") return "sign";
+    if (wood === "dark_oak") return "sign_darkoak";
+    if (wood === "mangrove") return "mangrove_sign";
+    if (wood === "cherry" || wood === "pale_oak") return "sign_birch";
+    return `sign_${wood}`;
+  }
   // *_sign -> sign_<wood>
-  if (stem.endsWith("_sign") && !stem.endsWith("_hanging_sign")) {
+  if (stem.endsWith("_sign")) {
     const wood = stem.slice(0, -5);
     if (wood === "oak") return "sign";
     if (wood === "dark_oak") return "sign_darkoak";
+    if (wood === "mangrove") return "mangrove_sign";
     return `sign_${wood}`;
+  }
+  // *_banner -> banner_pattern
+  if (stem.endsWith("_banner")) {
+    return "banner_pattern";
+  }
+  // candle / *_candle -> candles/<stem>
+  if (stem === "candle" || stem.endsWith("_candle")) {
+    return `candles/${stem}`;
   }
   // music_disc_* -> record_<name>
   if (stem.startsWith("music_disc_")) {
@@ -1219,14 +1276,18 @@ export function itemTexturePath(
   blockName?: string | null | undefined,
 ): string | null {
   const stem = itemName?.match(/^(?:minecraft:)?([a-z0-9_]+)$/)?.[1];
-  // Prefer item-specific icon when an explicit override or item-icon pattern exists (e.g. doors, beds, signs, armor, tools, sugar_cane, cake).
+  const encodeItemPath = (rel: string) =>
+    `/mc-textures/items/${rel.split("/").map(encodeURIComponent).join("/")}.png`;
+  // Prefer item-specific icon when an explicit override or item-icon pattern exists (e.g. doors, beds, signs, candles, banners, armor, tools, sugar_cane, cake).
   if (
     stem &&
     (stem in ITEM_STEM_OVERRIDES ||
-      /(?:_dye|_bed|_boat|_sign|_spawn_egg|_door|_helmet|_chestplate|_leggings|_boots|_horse_armor|_sword|_pickaxe|_axe|_shovel|_hoe)$/.test(stem) ||
+      stem === "bed" ||
+      stem === "candle" ||
+      /(?:_dye|_bed|_boat|_sign|_spawn_egg|_door|_candle|_banner|_helmet|_chestplate|_leggings|_boots|_horse_armor|_sword|_pickaxe|_axe|_shovel|_hoe)$/.test(stem) ||
       stem.startsWith("music_disc_"))
   ) {
-    return `/mc-textures/items/${encodeURIComponent(resolveItemTextureStem(stem))}.png`;
+    return encodeItemPath(resolveItemTextureStem(stem));
   }
   const block = blockByName(blockName ?? itemName ?? undefined);
   if (block !== AIR && BLOCKS[block]) {
@@ -1237,5 +1298,5 @@ export function itemTexturePath(
   }
   if (!stem) return null;
   const resolved = resolveItemTextureStem(stem);
-  return `/mc-textures/items/${encodeURIComponent(resolved)}.png`;
+  return encodeItemPath(resolved);
 }

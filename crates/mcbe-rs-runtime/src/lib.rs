@@ -86,6 +86,7 @@ impl Controller {
                     "vitals_changed", "respawning_changed", "motion_updated", "actors_updated", "local_swing",
                     "time_updated", "sub_chunks_received", "block_updated", "weather_changed",
                     "title_received", "toast_received", "sound_played", "particle_spawned",
+                    "block_break_progress",
                     "boss_bar_updated", "modal_form_requested", "modal_forms_closed",
                     "container_opened", "container_closed", "container_data_updated",
                     "item_cooldown_started", "packet_violation_warning",
@@ -606,6 +607,13 @@ fn to_event_dto(event: &SessionEvent) -> Option<SessionEventDto> {
             name: name.clone(),
             position: *position,
         }),
+        SessionEvent::BlockBreakProgress { position, action, rate } => {
+            Some(SessionEventDto::BlockBreakProgress {
+                position: *position,
+                action: action.clone(),
+                rate: *rate,
+            })
+        }
         SessionEvent::BossBarUpdated {
             boss_unique_id,
             name,
@@ -2444,9 +2452,17 @@ async fn operate(
                 Command::GetCreativeItems { category, query, limit } => {
                     return Ok(s.creative_items(category.as_deref(), query.as_deref(), usize::from(limit.unwrap_or(100))));
                 }
-                Command::TakeCreativeItem { creative_net_id, destination_slot, count } => {
-                    let id = s.take_creative_item(creative_net_id, destination_slot, count).await?;
-                    return Ok(json!({"accepted": true, "request_id": id}));
+                Command::TakeCreativeItem { creative_net_id, item, destination_slot, count } => {
+                    let mut forward = Vec::new();
+                    let result = s
+                        .take_creative_item(creative_net_id, item.as_deref(), destination_slot, count, &mut forward)
+                        .await;
+                    for event in forward {
+                        if let Some(dto) = to_event_dto(&event) {
+                            let _ = events.send(dto);
+                        }
+                    }
+                    return result;
                 }
                 Command::PickBlock { position, with_data } => {
                     s.pick_block(position, with_data.unwrap_or(false)).await.context(Failure::Input)?;

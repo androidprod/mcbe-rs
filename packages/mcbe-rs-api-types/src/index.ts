@@ -108,6 +108,7 @@ export type SessionEventDto =
       pitch: number;
     }
   | { type: "particle_spawned"; name: string; position: [number, number, number] }
+  | { type: "block_break_progress"; position: [number, number, number]; action: "start" | "stop" | "update"; rate: number }
   | { type: "entity_hurt"; runtime_id: string }
   | { type: "entity_animated"; runtime_id: string; action: string }
   | {
@@ -285,6 +286,15 @@ export interface InventoryItem {
   custom_name?: string | null;
   enchanted?: boolean;
   enchantments?: InventoryEnchantment[];
+}
+
+export interface CreativeTakeResult {
+  accepted: true;
+  confirmed: true;
+  request_id: number;
+  creative_net_id: number;
+  destination_slot: number;
+  slot_item: InventoryItem;
 }
 
 export interface PlayerInventory {
@@ -640,7 +650,7 @@ export type Command =
   | { op: "submit_form"; form_id: number; response_json: string }
   | { op: "cancel_form"; form_id: number }
   | { op: "get_creative_items"; category?: string; query?: string; limit?: number }
-  | { op: "take_creative_item"; creative_net_id: number; destination_slot: number; count?: number }
+  | { op: "take_creative_item"; creative_net_id?: number; item?: string; destination_slot?: number; count?: number }
   | { op: "pick_block"; position: [number, number, number]; with_data?: boolean }
   | { op: "get_available_commands"; filter?: string };
 

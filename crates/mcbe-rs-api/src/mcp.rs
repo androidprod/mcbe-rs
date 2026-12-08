@@ -192,7 +192,7 @@ const COMMAND_CATALOG: &[(&str, &str)] = &[
     ("submit_form", "Submit a JSON response string to an open Bedrock server modal form."),
     ("cancel_form", "Cancel/close an open Bedrock server modal form."),
     ("get_creative_items", "List items replicated in the server's CreativeContentPacket."),
-    ("take_creative_item", "Take an item from Creative inventory by creative_net_id into slot 0..35."),
+    ("take_creative_item", "Take an item from Creative inventory by creative_net_id or item name into slot 0..35 (auto-selects slot if omitted). Waits for Bedrock confirmation and returns the resulting slot_item."),
     ("pick_block", "Request middle-click block pick at [x,y,z] via BlockPickRequestPacket."),
     ("get_available_commands", "Read client controller API operations matching an optional filter."),
     ("get_server_commands", "Read server slash command definitions and overloads from AvailableCommandsPacket."),
@@ -925,11 +925,12 @@ fn controller_command_schemas() -> &'static Value {
                 ),
                 "take_creative_item" => (
                     json!({
-                        "creative_net_id":{"type":"integer","minimum":1,"description":"Creative item network ID"},
-                        "destination_slot":{"type":"integer","minimum":0,"maximum":35,"description":"Inventory slot 0..35"},
-                        "count":{"type":"integer","minimum":1,"maximum":64,"description":"Stack count (default 64 or max stack)"}
+                        "creative_net_id":{"type":"integer","minimum":1,"description":"Creative item network ID (optional if `item` is given)"},
+                        "item":{"type":"string","description":"Item or block name to look up in CreativeContent (e.g. 'diamond_sword', 'oak_planks')"},
+                        "destination_slot":{"type":"integer","minimum":0,"maximum":35,"description":"Inventory slot 0..35 (optional; auto-picks empty/selected slot)"},
+                        "count":{"type":"integer","minimum":1,"maximum":64,"description":"Stack count (default 64 for stackables, 1 for tools/armor)"}
                     }),
-                    json!(["creative_net_id","destination_slot"]),
+                    json!([]),
                 ),
                 "pick_block" => (
                     json!({
@@ -3197,6 +3198,22 @@ mod tests {
         assert_eq!(steps[7]["op"], "walk");
         assert_eq!(steps[8]["op"], "look_at_actor");
         assert_eq!(steps[9]["op"], "attack");
+
+        let creative = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            "commands": [
+                {"op": "get_creative_items", "query": "diamond", "limit": 20},
+                {"op": "take_creative_item", "item": "diamond_sword"},
+                {"op": "take_creative_item", "creative_net_id": 42, "destination_slot": 0, "count": 64}
+            ]
+        })).unwrap();
+        let Ok(Command::ExecuteSequence { steps: creative_steps, .. }) = build_api_controller_queue(&creative) else {
+            panic!("expected ExecuteSequence for creative ops");
+        };
+        assert_eq!(creative_steps.len(), 3);
+        assert_eq!(creative_steps[0]["op"], "get_creative_items");
+        assert_eq!(creative_steps[1]["op"], "take_creative_item");
+        assert_eq!(creative_steps[1]["item"], "diamond_sword");
+        assert_eq!(creative_steps[2]["creative_net_id"], 42);
     }
 
     #[test]

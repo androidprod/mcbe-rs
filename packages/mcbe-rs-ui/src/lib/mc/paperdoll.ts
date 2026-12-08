@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { applySkinUV, type SkinPart } from "./skin";
 import { armorTextureInfo, type ArmorSlotName } from "./actorSkins";
-import { itemTexturePath } from "./blocks";
+import { createHeldItem3D, type HeldItem3DHandle } from "./heldItem3d";
 
 const ARMOR_SLOT_NAMES: readonly ArmorSlotName[] = ["head", "torso", "legs", "feet"];
 
@@ -44,14 +44,13 @@ export class PaperDollRenderer {
   private skinUrl = "";
   private readonly materials = new Set<THREE.Material>();
   private readonly armorTextures = new Map<string, THREE.Texture>();
-  private readonly itemTextures = new Map<string, THREE.Texture>();
   private armorSlotMats: Record<ArmorSlotName, THREE.MeshLambertMaterial>;
   private armorSlotMeshes: Record<ArmorSlotName, THREE.Mesh[]>;
   private elytraMeshes: THREE.Mesh[] = [];
-  private rightHandItem: THREE.Mesh;
-  private leftHandItem: THREE.Mesh;
-  private rightHandMat: THREE.MeshLambertMaterial;
-  private leftHandMat: THREE.MeshLambertMaterial;
+  private rightHandMount: THREE.Group;
+  private leftHandMount: THREE.Group;
+  private rightHandHandle: HeldItem3DHandle | null = null;
+  private leftHandHandle: HeldItem3DHandle | null = null;
   private armorKey = "";
   private heldKey = "";
 
@@ -270,23 +269,14 @@ export class PaperDollRenderer {
       feet: [rBootMesh, lBootMesh],
     };
 
-    // Held main-hand & offhand item planes
-    this.rightHandMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5, transparent: true, side: THREE.DoubleSide });
-    this.leftHandMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5, transparent: true, side: THREE.DoubleSide });
-    this.materials.add(this.rightHandMat);
-    this.materials.add(this.leftHandMat);
+    // Held main-hand & offhand 3D item mounts (6-face blocks + extruded 3D items)
+    this.rightHandMount = new THREE.Group();
+    this.rightHandMount.position.set(-0.02, -0.46, 0.16);
+    this.rightArm.add(this.rightHandMount);
 
-    this.rightHandItem = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.36), this.rightHandMat);
-    this.rightHandItem.position.set(-0.02, -0.46, 0.16);
-    this.rightHandItem.rotation.set(-Math.PI / 4, Math.PI / 2, 0);
-    this.rightHandItem.visible = false;
-    this.rightArm.add(this.rightHandItem);
-
-    this.leftHandItem = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.34), this.leftHandMat);
-    this.leftHandItem.position.set(0.02, -0.46, 0.16);
-    this.leftHandItem.rotation.set(-Math.PI / 4, -Math.PI / 2, 0);
-    this.leftHandItem.visible = false;
-    this.leftArm.add(this.leftHandItem);
+    this.leftHandMount = new THREE.Group();
+    this.leftHandMount.position.set(0.02, -0.46, 0.16);
+    this.leftArm.add(this.leftHandMount);
 
     this.skinMat = skinMat;
     this.overlayMat = overlayMat;
@@ -404,46 +394,36 @@ export class PaperDollRenderer {
     mainHand?: { name?: string | null; block_name?: string | null } | null,
     offhand?: { name?: string | null; block_name?: string | null } | null,
   ): void {
-    const mainPath = mainHand ? itemTexturePath(mainHand.name, mainHand.block_name) : null;
-    const offPath = offhand ? itemTexturePath(offhand.name, offhand.block_name) : null;
-    const key = `${mainPath ?? ""}|${offPath ?? ""}`;
+    const key = `${mainHand?.name ?? ""}:${mainHand?.block_name ?? ""}|${offhand?.name ?? ""}:${offhand?.block_name ?? ""}`;
     if (key === this.heldKey) return;
     this.heldKey = key;
 
-    const applyHand = (
-      path: string | null,
-      mesh: THREE.Mesh,
-      mat: THREE.MeshLambertMaterial,
-    ) => {
-      if (!path) {
-        mesh.visible = false;
-        return;
+    const rebuild = (
+      item: { name?: string | null; block_name?: string | null } | null | undefined,
+      mount: THREE.Group,
+      prev: HeldItem3DHandle | null,
+      isLeft: boolean,
+    ): HeldItem3DHandle | null => {
+      if (prev) {
+        mount.remove(prev.object);
+        prev.dispose();
       }
-      const cached = this.itemTextures.get(path);
-      if (cached) {
-        mat.map = cached;
-        mat.needsUpdate = true;
-        mesh.visible = true;
+      if (!item || (!item.name && !item.block_name)) return null;
+      const built = createHeldItem3D(item.name, item.block_name);
+      if (!built) return null;
+      if (built.isBlock) {
+        built.object.scale.setScalar(0.24);
+        built.object.rotation.set(-0.35, isLeft ? -Math.PI / 4 : Math.PI / 4, 0);
       } else {
-        new THREE.TextureLoader().load(path, (tex) => {
-          if (this.disposed) {
-            tex.dispose();
-            return;
-          }
-          tex.magFilter = THREE.NearestFilter;
-          tex.minFilter = THREE.NearestFilter;
-          tex.colorSpace = THREE.SRGBColorSpace;
-          this.itemTextures.set(path, tex);
-          if (this.heldKey === key) {
-            mat.map = tex;
-            mat.needsUpdate = true;
-            mesh.visible = true;
-          }
-        });
+        built.object.scale.setScalar(0.36);
+        built.object.rotation.set(-Math.PI / 4, isLeft ? -Math.PI / 2 : Math.PI / 2, 0);
       }
+      mount.add(built.object);
+      return built;
     };
-    applyHand(mainPath, this.rightHandItem, this.rightHandMat);
-    applyHand(offPath, this.leftHandItem, this.leftHandMat);
+
+    this.rightHandHandle = rebuild(mainHand, this.rightHandMount, this.rightHandHandle, false);
+    this.leftHandHandle = rebuild(offhand, this.leftHandMount, this.leftHandHandle, true);
   }
 
   update(dt: number, state: PaperDollState) {
@@ -571,14 +551,22 @@ export class PaperDollRenderer {
 
   dispose() {
     this.disposed = true;
+    if (this.rightHandHandle) {
+      this.rightHandMount.remove(this.rightHandHandle.object);
+      this.rightHandHandle.dispose();
+      this.rightHandHandle = null;
+    }
+    if (this.leftHandHandle) {
+      this.leftHandMount.remove(this.leftHandHandle.object);
+      this.leftHandHandle.dispose();
+      this.leftHandHandle = null;
+    }
     this.modelRoot.traverse((object) => {
       if (object instanceof THREE.Mesh) object.geometry.dispose();
     });
     for (const material of this.materials) material.dispose();
     for (const tex of this.armorTextures.values()) tex.dispose();
     this.armorTextures.clear();
-    for (const tex of this.itemTextures.values()) tex.dispose();
-    this.itemTextures.clear();
     this.skinTexture?.dispose();
     this.renderer.dispose();
   }

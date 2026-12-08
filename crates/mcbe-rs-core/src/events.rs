@@ -98,6 +98,12 @@ pub enum SessionEvent {
         name: String,
         position: [f32; 3],
     },
+    /// Server broadcast block-cracking progress via LevelEventPacket (3600/3601/3602).
+    BlockBreakProgress {
+        position: [i32; 3],
+        action: String,
+        rate: i32,
+    },
     /// Server reported an entity taking damage (ActorEvent::Hurt).
     EntityHurt {
         runtime_id: u64,
@@ -325,6 +331,33 @@ impl EventCursor {
                     2001 => events.push(SessionEvent::ParticleSpawned {
                         name: "destroy_block".to_owned(),
                         position: [ev.position.0, ev.position.1, ev.position.2],
+                    }),
+                    3600 => events.push(SessionEvent::BlockBreakProgress {
+                        position: [
+                            ev.position.0.floor() as i32,
+                            ev.position.1.floor() as i32,
+                            ev.position.2.floor() as i32,
+                        ],
+                        action: "start".to_owned(),
+                        rate: ev.data,
+                    }),
+                    3601 => events.push(SessionEvent::BlockBreakProgress {
+                        position: [
+                            ev.position.0.floor() as i32,
+                            ev.position.1.floor() as i32,
+                            ev.position.2.floor() as i32,
+                        ],
+                        action: "stop".to_owned(),
+                        rate: 0,
+                    }),
+                    3602 => events.push(SessionEvent::BlockBreakProgress {
+                        position: [
+                            ev.position.0.floor() as i32,
+                            ev.position.1.floor() as i32,
+                            ev.position.2.floor() as i32,
+                        ],
+                        action: "update".to_owned(),
+                        rate: ev.data,
                     }),
                     _ => {}
                 }

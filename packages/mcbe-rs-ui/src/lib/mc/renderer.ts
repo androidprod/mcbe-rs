@@ -204,6 +204,7 @@ export class WorldRenderer {
   private readonly materials = new Map<BucketKey, THREE.MeshLambertMaterial>();
   private highlight: THREE.LineSegments;
   private crackMesh: THREE.Mesh;
+  private remoteCrackMeshes: THREE.Mesh[] = [];
   private crackMaterials: THREE.MeshBasicMaterial[] = [];
   private dirty = true;
 
@@ -730,6 +731,31 @@ export class WorldRenderer {
     }
   }
 
+  /** Render cracking overlays for blocks currently being broken by remote players or MCP. */
+  setRemoteCracks(cracks: ReadonlyArray<{ x: number; y: number; z: number; progress: number }>): void {
+    const count = Math.min(cracks.length, 32);
+    while (this.remoteCrackMeshes.length < count) {
+      const mesh = new THREE.Mesh(this.crackMesh.geometry, this.crackMaterials[0]);
+      mesh.visible = false;
+      this.group.add(mesh);
+      this.remoteCrackMeshes.push(mesh);
+    }
+    for (let i = 0; i < this.remoteCrackMeshes.length; i++) {
+      const mesh = this.remoteCrackMeshes[i]!;
+      if (i >= count) {
+        mesh.visible = false;
+        continue;
+      }
+      const c = cracks[i]!;
+      const stage = Math.min(9, Math.max(0, Math.floor(c.progress * 10)));
+      mesh.visible = true;
+      mesh.position.set(c.x + 0.5, c.y + 0.5, c.z + 0.5);
+      mesh.scale.set(1, 1, 1);
+      const mat = this.crackMaterials[stage];
+      if (mat) mesh.material = mat;
+    }
+  }
+
   update(dt: number): void {
     this.particles.update(dt);
     this.cloudTex.offset.x = (this.cloudTex.offset.x + dt * 0.004) % 1;
@@ -753,6 +779,10 @@ export class WorldRenderer {
     (this.highlight.material as THREE.Material).dispose();
 
     this.crackMesh.geometry.dispose();
+    for (const mesh of this.remoteCrackMeshes) {
+      this.group.remove(mesh);
+    }
+    this.remoteCrackMeshes.length = 0;
     for (const m of this.crackMaterials) m.dispose();
 
     this.particles.dispose();

@@ -307,6 +307,9 @@ pub struct Session {
     mining_auto_aim: bool,
     mining_enforce_reach: bool,
     mining_expires_at: u64,
+    mining_swing_pending: bool,
+    last_broadcast_held: Option<(u8, i16, u32)>,
+    local_flying: bool,
     camera_mode: String,
     block_actions: Vec<PlayerBlockActionData<Protocol>>,
     using_item: Option<(u8, Instant)>,
@@ -391,6 +394,9 @@ impl Session {
             mining_auto_aim: true,
             mining_enforce_reach: true,
             mining_expires_at: 0,
+            mining_swing_pending: false,
+            last_broadcast_held: None,
+            local_flying: false,
             camera_mode: "first_person".to_owned(),
             block_actions: Vec::new(),
             using_item: None,
@@ -1461,6 +1467,7 @@ impl Session {
             self.placement = Some(PendingPlacement {
                 transaction, queued_at: Instant::now(), timing: PlacementTiming::Immediate,
             });
+            self.mining_swing_pending = true;
             if let Some(point) = aim {
                 let _ = self.look_at([point[0], point[1], point[2]]);
             }
@@ -1488,6 +1495,7 @@ impl Session {
                 self.mining_auto_aim = auto_aim;
                 self.mining_enforce_reach = enforce_reach;
                 self.mining_expires_at = self.client_tick.saturating_add(700);
+                self.mining_swing_pending = true;
                 (PlayerActionType::StartDestroyBlock, target)
             }
             MinePhase::Finish => {
@@ -2022,16 +2030,18 @@ impl Session {
         self.world_init.difficulty
     }
 
-    /// Whether received ability layers unanimously permit flight.
-    /// `None` means no value was received or the layers disagree.
-    /// This does not enable flight movement.
+    /// Whether received ability layers permit flight (or the player is in Creative mode).
     pub fn may_fly(&self) -> Option<bool> {
-        self.world_init.unanimous_ability(1 << 10)
+        self.world_init
+            .unanimous_ability(1 << 10)
+            .or_else(|| self.is_creative().then_some(true))
     }
 
-    /// Whether received ability layers unanimously report flying.
-    /// `None` means no value was received or the layers disagree.
+    /// Whether the player is currently flying (either confirmed by server abilities or locally toggled when permitted).
     pub fn flying(&self) -> Option<bool> {
+        if self.local_flying && (self.may_fly() == Some(true) || self.is_spectator()) {
+            return Some(true);
+        }
         self.world_init.unanimous_ability(1 << 9)
     }
 
@@ -2142,7 +2152,6 @@ impl Session {
         filter: Option<&str>,
         forward_events: &mut Vec<crate::events::SessionEvent>,
     ) -> Result<Value> {
-        use bedrock::protocol::v898::packets::{InteractPacket, InteractPacketAction};
         self.lifecycle.ensure_active()?;
         ensure!(self.world_init.initialized && !self.is_respawning(), "world is not ready");
         if item.is_none() && recipe_network_id.is_none() {
@@ -2163,29 +2172,7 @@ impl Session {
 
         let mut opened_real_inventory = false;
         if plan.needs_player_inventory_open {
-            let player = self.player().context("player is unavailable")?;
-            let packet = Protocol::InteractPacket(Box::new(InteractPacket {
-                action: InteractPacketAction::OpenInventory,
-                target_runtime_id: ActorRuntimeID(player.runtime_id),
-                mouse_position: None,
-            }));
-            if let Err(error) = self.connection.send(&[packet]).await {
-                self.lifecycle.fail();
-                return Err(error).context("opening player inventory for crafting");
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while !self.inventory.has_open_real_container() {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(remaining, self.recv_update()).await {
-                    Ok(Ok(update)) => forward_events.extend(update.events),
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => break,
-                }
-            }
-            opened_real_inventory = self.inventory.has_open_real_container();
+            opened_real_inventory = self.open_player_inventory(forward_events).await?;
             if opened_real_inventory {
                 ensure!(
                     self.inventory.open_container_is_inventory_or_workbench(),
@@ -2265,6 +2252,32 @@ impl Session {
             meta["slot_item"] = self.inventory.slot_item_json(dest).unwrap_or(Value::Null);
         }
         Ok(meta)
+    }
+
+    /// Ask the server to open the player inventory and process its response.
+    /// Some servers accept stack requests without sending a ContainerOpen.
+    async fn open_player_inventory(&mut self, forward_events: &mut Vec<SessionEvent>) -> Result<bool> {
+        use bedrock::protocol::v898::packets::{InteractPacket, InteractPacketAction};
+
+        let player = self.player().context("player is unavailable")?;
+        let packet = Protocol::InteractPacket(Box::new(InteractPacket {
+            action: InteractPacketAction::OpenInventory,
+            target_runtime_id: ActorRuntimeID(player.runtime_id),
+            mouse_position: None,
+        }));
+        if let Err(error) = self.connection.send(&[packet]).await {
+            self.lifecycle.fail();
+            return Err(error).context("opening player inventory");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while !self.inventory.has_open_real_container() {
+            match tokio::time::timeout_at(deadline, self.recv_update()).await {
+                Ok(Ok(update)) => forward_events.extend(update.events),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Wait until the server responds to `request_id`; `None` on timeout.
@@ -3578,12 +3591,71 @@ impl Session {
     }
 
     /// Request an advertised creative item for a main-inventory slot.
-    pub async fn take_creative_item(&mut self, id: u32, slot: u8, count: Option<u8>) -> Result<i32> {
+    /// Accepts either `creative_net_id` or an item/block name (`item`), and auto-selects
+    /// an empty (or currently selected) slot when `slot` is omitted.
+    ///
+    /// Returns the destination stack after the server confirms the request.
+    pub async fn take_creative_item(
+        &mut self,
+        id: Option<u32>,
+        item: Option<&str>,
+        slot: Option<u8>,
+        count: Option<u8>,
+        forward_events: &mut Vec<SessionEvent>,
+    ) -> Result<Value> {
         self.gameplay_eye()?;
         ensure!(self.is_creative(), "creative mode required");
         ensure!(count.is_none_or(|n| (1..=64).contains(&n)), "count must be in 1..64");
-        let request = self.inventory.begin_take_creative(id, slot, count)?;
-        self.send_inventory_request(request).await
+        let resolved_id = match (id, item) {
+            (Some(net_id), _) => net_id,
+            (None, Some(query)) => self
+                .inventory
+                .resolve_creative_net_id(query)
+                .with_context(|| format!("creative item `{query}` not found in CreativeContent"))?,
+            (None, None) => anyhow::bail!("take_creative_item requires `creative_net_id` or `item`"),
+        };
+        // Bedrock Dedicated Server rejects CraftCreative outside the inventory screen.
+        let requested_open = !self.inventory.has_open_real_container();
+        if requested_open {
+            self.open_player_inventory(forward_events).await?;
+        }
+        ensure!(
+            !self.inventory.has_open_real_container() || self.inventory.has_open_player_inventory(),
+            "close the current container before taking a creative item"
+        );
+
+        let result = async {
+            let resolved_slot = slot.unwrap_or_else(|| self.inventory.default_creative_destination());
+            let request = self.inventory.begin_take_creative(resolved_id, resolved_slot, count)?;
+            let req_id = self.send_inventory_request(request).await?;
+            match self.wait_stack_response(req_id, 1500, forward_events).await? {
+                Some(true) => {}
+                Some(false) => bail!("server rejected creative item request"),
+                None => {
+                    self.inventory.move_send_uncertain(req_id);
+                    bail!("server did not confirm creative item request in time");
+                }
+            }
+            if !self.inventory.content_is_verified() {
+                self.resync_inventory_verified(true, 1500, forward_events).await?;
+            }
+            ensure!(self.inventory.content_is_verified(), "could not verify inventory after creative item request");
+            let slot_item = self.inventory.creative_slot_item(resolved_id, usize::from(resolved_slot))
+                .context("could not verify the creative item in the destination slot")?;
+            Ok(json!({
+                "accepted": true,
+                "confirmed": true,
+                "request_id": req_id,
+                "creative_net_id": resolved_id,
+                "destination_slot": resolved_slot,
+                "slot_item": slot_item,
+            }))
+        }.await;
+
+        if requested_open && self.inventory.has_open_player_inventory() {
+            let _ = self.close_container().await;
+        }
+        result
     }
 
     /// Request respawn when dead or in credits.
@@ -3876,6 +3948,7 @@ impl Session {
             return Ok(());
         }
         let player = self.player().context("player is unavailable")?;
+        let held_key = (slot, item.id, item.block_runtime_id);
         let packet = Protocol::MobEquipmentPacket(Box::new(MobEquipmentPacket {
             target_runtime_id: ActorRuntimeID(player.runtime_id),
             item,
@@ -3888,6 +3961,7 @@ impl Session {
             return Err(error).context("sending hotbar selection");
         }
         self.inventory.selected = slot;
+        self.last_broadcast_held = Some(held_key);
         self.placement = None;
         Ok(())
     }
@@ -3898,9 +3972,9 @@ impl Session {
             Some("initializing")
         } else if !self.blocks.uses_hashed_ids() {
             Some("numeric_block_ids")
-        } else if !self.standing_mode {
+        } else if !self.supports_flight() && !self.standing_mode {
             Some("game_mode")
-        } else if self.world_init.possibly_flying() {
+        } else if !self.supports_flight() && self.world_init.possibly_flying() {
             Some("flying")
         } else {
             None
@@ -3993,7 +4067,10 @@ impl Session {
         let motion = self.motion.unwrap_or_else(|| physics::VerticalMotion::from_eye_position(player.position));
         let flag = match (mode, enabled) {
             (Locomotion::Flight, true) => {
-                ensure!(self.may_fly() == Some(true), "the server has not granted flight");
+                ensure!(
+                    self.may_fly() == Some(true) || self.is_creative(),
+                    "the server has not granted flight"
+                );
                 PlayerAuthInputData::StartFlying
             }
             (Locomotion::Flight, false) => PlayerAuthInputData::StopFlying,
@@ -4019,6 +4096,36 @@ impl Session {
             self.eye_height(),
         );
         input.input_data.push(flag);
+        if mode == Locomotion::Flight {
+            use bedrock::protocol::v662::packets::{RequestAbilityPacket, RequestAbilityType};
+            use bedrock::protocol::v776::enums::AbilitiesIndex;
+            let ability_pkt = Protocol::RequestAbilityPacket(Box::new(RequestAbilityPacket {
+                ability: AbilitiesIndex::Flying,
+                value_type: RequestAbilityType::Bool {
+                    variable_value: enabled,
+                    default_value: 0.0,
+                },
+            }));
+            if let Err(error) = self
+                .connection
+                .send(&[ability_pkt, Protocol::PlayerAuthInputPacket(Box::new(input))])
+                .await
+            {
+                self.lifecycle.fail();
+                return Err(error).context("sending flight locomotion input");
+            }
+            self.client_tick = self.client_tick.saturating_add(1);
+            self.local_flying = enabled;
+            if enabled {
+                let mut airborne = motion;
+                airborne.on_ground = false;
+                airborne.velocity_y = 0.0;
+                self.motion = Some(airborne);
+            } else {
+                self.vertical_drive = None;
+            }
+            return Ok(());
+        }
         self.send_locomotion_input(input).await
     }
 
@@ -4102,28 +4209,63 @@ impl Session {
         } else {
             [0.0; 3]
         };
-        let norm = (x * x + y * y + z * z).sqrt().max(1.0);
-        let speed = match drive.medium {
-            VerticalMedium::Flight => 0.2,
-            VerticalMedium::Swim => 0.12,
-            VerticalMedium::Climb => 0.1,
+        let horiz_norm = (x * x + z * z).sqrt().max(1.0);
+        let (horiz_speed, vert_speed) = match drive.medium {
+            VerticalMedium::Flight => (if self.sprinting { 0.8 } else { 0.45 }, 0.35),
+            VerticalMedium::Swim => (0.12, 0.12),
+            VerticalMedium::Climb => (0.1, 0.1),
         };
-        let step = speed / norm;
-        let proposed = (before.feet.0 + x * step, before.feet.1 + y * step, before.feet.2 + z * step);
-        let clear = if drive.medium == VerticalMedium::Flight
-            && (self.is_spectator() || self.world_init.unanimous_ability(ABILITY_NO_CLIP) == Some(true))
-        {
-            true
-        } else if drive.medium == VerticalMedium::Swim {
-            body_clear_with_height(proposed, &SwimCollision(&self.blocks), physics::STANDING_HEIGHT).is_some()
-        } else {
-            body_clear_with_height(proposed, &self.blocks, physics::STANDING_HEIGHT).is_some()
+        let dx = (x / horiz_norm) * horiz_speed;
+        let dy = y.clamp(-1.0, 1.0) * vert_speed;
+        let dz = (z / horiz_norm) * horiz_speed;
+        let no_clip = drive.medium == VerticalMedium::Flight
+            && (self.is_spectator() || self.world_init.unanimous_ability(ABILITY_NO_CLIP) == Some(true));
+        let is_clear = |pos: (f32, f32, f32)| -> bool {
+            if no_clip {
+                true
+            } else if drive.medium == VerticalMedium::Swim {
+                body_clear_with_height(pos, &SwimCollision(&self.blocks), physics::STANDING_HEIGHT).is_some()
+            } else {
+                body_clear_with_height(pos, &self.blocks, physics::STANDING_HEIGHT).is_some()
+            }
         };
-        let moving = clear && (x != 0.0 || y != 0.0 || z != 0.0);
-        if clear {
-            next.feet = proposed;
+        // Resolve X, Y, Z axes independently so flying along walls or the floor slides smoothly.
+        let mut cur = before.feet;
+        let mut blocked_any = false;
+        if dx.abs() > 1e-6 {
+            let try_x = (cur.0 + dx, cur.1, cur.2);
+            if is_clear(try_x) {
+                cur = try_x;
+            } else {
+                blocked_any = true;
+            }
         }
-        self.walk_blocked = !clear && (x != 0.0 || y != 0.0 || z != 0.0);
+        if dz.abs() > 1e-6 {
+            let try_z = (cur.0, cur.1, cur.2 + dz);
+            if is_clear(try_z) {
+                cur = try_z;
+            } else {
+                blocked_any = true;
+            }
+        }
+        let mut touched_ground = false;
+        if dy.abs() > 1e-6 {
+            let try_y = (cur.0, cur.1 + dy, cur.2);
+            if is_clear(try_y) {
+                cur = try_y;
+            } else {
+                blocked_any = true;
+                if dy < 0.0 && drive.medium == VerticalMedium::Flight && !self.is_spectator() {
+                    touched_ground = true;
+                }
+            }
+        }
+        let moving = (cur.0 - before.feet.0).abs() > 1e-5
+            || (cur.1 - before.feet.1).abs() > 1e-5
+            || (cur.2 - before.feet.2).abs() > 1e-5;
+        next.feet = cur;
+        next.on_ground = touched_ground;
+        self.walk_blocked = blocked_any && !moving && (x != 0.0 || y != 0.0 || z != 0.0);
         let rotation = self.look.unwrap_or(player.rotation);
         if self.movement_protocol == MovementProtocol::MovePlayer {
             let packet = Protocol::MovePlayerPacket(Box::new(MovePlayerPacket {
@@ -4166,11 +4308,58 @@ impl Session {
                 input.input_data.push(PlayerAuthInputData::DescendBlock);
             }
         }
+        if touched_ground {
+            input.input_data.push(PlayerAuthInputData::StopFlying);
+            self.local_flying = false;
+            self.vertical_drive = None;
+        }
         let placement = self.placement.take()
             .filter(|pending| pending.timing == PlacementTiming::Immediate
                 && self.placement_still_valid(pending, self.eye_position_for_motion(before)));
         self.attach_gameplay_actions(&mut input, before, placement);
-        self.send_locomotion_input(input).await?;
+        let mut outbound = vec![Protocol::PlayerAuthInputPacket(Box::new(input))];
+        if touched_ground {
+            use bedrock::protocol::v662::packets::{RequestAbilityPacket, RequestAbilityType};
+            use bedrock::protocol::v776::enums::AbilitiesIndex;
+            outbound.push(Protocol::RequestAbilityPacket(Box::new(RequestAbilityPacket {
+                ability: AbilitiesIndex::Flying,
+                value_type: RequestAbilityType::Bool {
+                    variable_value: false,
+                    default_value: 0.0,
+                },
+            })));
+        }
+        let swing_for_mine = self.mining_swing_pending
+            || (self.mining_target.is_some() && self.client_tick % 5 == 0);
+        if swing_for_mine {
+            self.mining_swing_pending = false;
+            outbound.push(Protocol::AnimatePacket(Box::new(AnimatePacket {
+                action: AnimatePacketAction::Swing,
+                target_runtime_id: ActorRuntimeID(player.runtime_id),
+                data: 0.0,
+                swing_source: Some(SwingSource::Mine),
+                hand: 0,
+            })));
+        }
+        let selected_slot = self.inventory.selected;
+        if let Some(held) = self.inventory.equipment(selected_slot) {
+            let held_key = (selected_slot, held.id, held.block_runtime_id);
+            if self.last_broadcast_held != Some(held_key) {
+                self.last_broadcast_held = Some(held_key);
+                outbound.push(Protocol::MobEquipmentPacket(Box::new(MobEquipmentPacket {
+                    target_runtime_id: ActorRuntimeID(player.runtime_id),
+                    item: held,
+                    slot: selected_slot as i8,
+                    selected_slot: selected_slot as i8,
+                    container_id: ContainerID::INVENTORY,
+                })));
+            }
+        }
+        if let Err(error) = self.connection.send(&outbound).await {
+            self.lifecycle.fail();
+            return Err(error).context("sending vertical locomotion input");
+        }
+        self.client_tick = self.client_tick.saturating_add(1);
         self.motion = Some(next);
         Ok(true)
     }
@@ -4451,6 +4640,17 @@ impl Session {
             return self.tick_vertical_drive(drive, player, current, now).await;
         }
         self.vertical_drive = None;
+        // Hover in place with zero gravity whenever ability flight is active.
+        if self.supports_flight() {
+            self.cancel_navigation();
+            self.cancel_jump_placement();
+            let hover = VerticalDrive {
+                medium: VerticalMedium::Flight,
+                axes: [0.0; 3],
+                received: now,
+            };
+            return self.tick_vertical_drive(hover, player, current, now).await;
+        }
 
         if self.gliding() {
             self.cancel_navigation();
@@ -4651,9 +4851,36 @@ impl Session {
                 }))
             }
         };
+        let mut outbound = vec![packet];
+        let swing_for_mine = self.mining_swing_pending
+            || (self.mining_target.is_some() && self.client_tick % 5 == 0);
+        if swing_for_mine {
+            self.mining_swing_pending = false;
+            outbound.push(Protocol::AnimatePacket(Box::new(AnimatePacket {
+                action: AnimatePacketAction::Swing,
+                target_runtime_id: ActorRuntimeID(player.runtime_id),
+                data: 0.0,
+                swing_source: Some(SwingSource::Mine),
+                hand: 0,
+            })));
+        }
+        let selected_slot = self.inventory.selected;
+        if let Some(held) = self.inventory.equipment(selected_slot) {
+            let held_key = (selected_slot, held.id, held.block_runtime_id);
+            if self.last_broadcast_held != Some(held_key) {
+                self.last_broadcast_held = Some(held_key);
+                outbound.push(Protocol::MobEquipmentPacket(Box::new(MobEquipmentPacket {
+                    target_runtime_id: ActorRuntimeID(player.runtime_id),
+                    item: held,
+                    slot: selected_slot as i8,
+                    selected_slot: selected_slot as i8,
+                    container_id: ContainerID::INVENTORY,
+                })));
+            }
+        }
         if let Err(error) = self
             .connection
-            .send(&[packet])
+            .send(&outbound)
             .await
             .context("sending player movement input")
         {
@@ -4859,8 +5086,19 @@ impl Session {
         }
         let was_flying = self.world_init.possibly_flying();
         self.world_init = world_init;
-        if matches!(packet, Protocol::UpdateAbilitiesPacket(_)) && was_flying != self.world_init.possibly_flying() {
-            self.clear_mode_actions();
+        if matches!(packet, Protocol::UpdateAbilitiesPacket(_)) {
+            if self.world_init.unanimous_ability(1 << 10) == Some(false) {
+                self.local_flying = false;
+            } else if let Some(server_flying) = self.world_init.unanimous_ability(1 << 9) {
+                if server_flying {
+                    self.local_flying = true;
+                } else if was_flying {
+                    self.local_flying = false;
+                }
+            }
+            if was_flying != self.world_init.possibly_flying() {
+                self.clear_mode_actions();
+            }
         }
         let previous_inventory_response = self.inventory.last_response();
         self.inventory.observe(&packet, self.world_init.player.map(|player| player.runtime_id));
@@ -5009,6 +5247,7 @@ impl Session {
                         .is_some_and(|p| p.runtime_id == respawn.player_runtime_id.0) =>
             {
                 self.reset_transient_actions();
+                self.local_flying = false;
                 self.mounted_on = None;
                 self.controlling_mount = false;
                 if matches!(
@@ -5028,6 +5267,9 @@ impl Session {
                     self.standing_mode = standing;
                     if previous != self.game_mode_name() {
                         self.clear_mode_actions();
+                        if !self.is_creative() && !self.is_spectator() && self.world_init.unanimous_ability(1 << 10) != Some(true) {
+                            self.local_flying = false;
+                        }
                         if self.is_spectator() {
                             self.mounted_on = None;
                             self.controlling_mount = false;

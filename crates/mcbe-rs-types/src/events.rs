@@ -83,6 +83,11 @@ pub enum SessionEventDto {
         name: String,
         position: [f32; 3],
     },
+    BlockBreakProgress {
+        position: [i32; 3],
+        action: String,
+        rate: i32,
+    },
     EntityHurt {
         runtime_id: String,
     },

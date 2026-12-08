@@ -71,7 +71,7 @@ export function formatItemLabel(item: InventoryItem): string {
 }
 
 const FLAT_ITEM_BLOCK_PATTERN =
-  /(?:_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle|rail|torch|lantern|chain|sapling|flower|tulip|orchid|allium|poppy|dandelion|cornflower|lily|rose|fern|grass$|tallgrass|vine|ladder|web|sugar_cane|kelp|seagrass|coral_fan|lever|tripwire|button|pressure_plate|carpet|pane|bars|bell|painting|armor_stand)$/;
+  /(?:^bed$|_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle|rail|torch|lantern|chain|sapling|flower|tulip|orchid|allium|poppy|dandelion|cornflower|lily|rose|fern|grass$|tallgrass|vine|ladder|web|sugar_cane|kelp|seagrass|coral_fan|lever|tripwire|button|pressure_plate|carpet|pane|bars|bell|painting|armor_stand)$/;
 
 function blockTexUrl(tex: string): string {
   return `/mc-textures/blocks/${tex.split("/").map(encodeURIComponent).join("/")}.png`;

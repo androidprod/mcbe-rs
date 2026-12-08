@@ -332,6 +332,10 @@ OPERATIONS
                                            List creative inventory items from CreativeContentPacket
   {"op":"take_creative_item","creative_net_id":1,"destination_slot":0,"count":64}
                                            Take an item stack from Creative inventory into slot 0..35
+                                           Accepts "item" (e.g. "diamond_sword") instead of "creative_net_id".
+                                           Omit "destination_slot" to use an empty slot or the selected hotbar slot.
+                                           An occupied destination is replaced. Waits for server confirmation and
+                                           returns the resulting "slot_item".
   {"op":"pick_block","position":[0,64,0],"with_data":false}
                                            Send BlockPickRequestPacket for middle-click block pick
   {"op":"get_available_commands","filter":"tp"}

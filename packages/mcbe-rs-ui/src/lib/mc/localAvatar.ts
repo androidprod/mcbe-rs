@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { applySkinUV, type SkinPart } from "./skin";
 import { armorTextureInfo, type ArmorSlotName } from "./actorSkins";
+import { createHeldItem3D, type HeldItem3DHandle } from "./heldItem3d";
 
 const ARMOR_SLOT_NAMES: readonly ArmorSlotName[] = ["head", "torso", "legs", "feet"];
 
@@ -24,6 +25,11 @@ export class LocalAvatar {
   private armorSlotMats: Record<ArmorSlotName, THREE.MeshLambertMaterial>;
   private armorSlotMeshes: Record<ArmorSlotName, THREE.Mesh[]>;
   private elytraMeshes: THREE.Mesh[] = [];
+  private rightHandMount = new THREE.Group();
+  private leftHandMount = new THREE.Group();
+  private rightHandHandle: HeldItem3DHandle | null = null;
+  private leftHandHandle: HeldItem3DHandle | null = null;
+  private heldKey = "";
   private armorKey = "";
   private walkPhase = 0;
   private swingPhase = 0;
@@ -72,6 +78,8 @@ export class LocalAvatar {
     rSleeveMesh.position.y = -0.3;
     rSleeveMesh.visible = false;
     this.rightArm.add(rArmMesh, rSleeveMesh);
+    this.rightHandMount.position.set(-0.02, -0.54, 0.18);
+    this.rightArm.add(this.rightHandMount);
     this.bodyGroup.add(this.rightArm);
 
     this.leftArm.position.set(0.3375, 1.32, 0);
@@ -81,6 +89,8 @@ export class LocalAvatar {
     lSleeveMesh.position.y = -0.3;
     lSleeveMesh.visible = false;
     this.leftArm.add(lArmMesh, lSleeveMesh);
+    this.leftHandMount.position.set(0.02, -0.54, 0.18);
+    this.leftArm.add(this.leftHandMount);
     this.bodyGroup.add(this.leftArm);
 
     this.rightLeg.position.set(-0.1125, 0.675, 0);
@@ -385,7 +395,53 @@ export class LocalAvatar {
     }
   }
 
+  setHeldItems(
+    mainHand?: { name?: string | null; block_name?: string | null } | null,
+    offhand?: { name?: string | null; block_name?: string | null } | null,
+  ): void {
+    const key = `${mainHand?.name ?? ""}:${mainHand?.block_name ?? ""}|${offhand?.name ?? ""}:${offhand?.block_name ?? ""}`;
+    if (key === this.heldKey) return;
+    this.heldKey = key;
+
+    const rebuild = (
+      item: { name?: string | null; block_name?: string | null } | null | undefined,
+      mount: THREE.Group,
+      prev: HeldItem3DHandle | null,
+      isLeft: boolean,
+    ): HeldItem3DHandle | null => {
+      if (prev) {
+        mount.remove(prev.object);
+        prev.dispose();
+      }
+      if (!item || (!item.name && !item.block_name)) return null;
+      const built = createHeldItem3D(item.name, item.block_name);
+      if (!built) return null;
+      if (built.isBlock) {
+        built.object.scale.setScalar(0.30);
+        built.object.rotation.set(-0.35, isLeft ? -Math.PI / 4 : Math.PI / 4, 0);
+      } else {
+        built.object.scale.setScalar(0.46);
+        built.object.rotation.set(-Math.PI / 4, isLeft ? -Math.PI / 2 : Math.PI / 2, 0);
+      }
+      mount.add(built.object);
+      return built;
+    };
+
+    this.rightHandHandle = rebuild(mainHand, this.rightHandMount, this.rightHandHandle, false);
+    this.leftHandHandle = rebuild(offhand, this.leftHandMount, this.leftHandHandle, true);
+  }
+
   dispose(): void {
+    if (this.rightHandHandle) {
+      this.rightHandMount.remove(this.rightHandHandle.object);
+      this.rightHandHandle.dispose();
+      this.rightHandHandle = null;
+    }
+    if (this.leftHandHandle) {
+      this.leftHandMount.remove(this.leftHandHandle.object);
+      this.leftHandHandle.dispose();
+      this.leftHandHandle = null;
+    }
     this.skinTex?.dispose();
     for (const tex of this.armorTextures.values()) tex.dispose();
     this.armorTextures.clear();

@@ -9,6 +9,7 @@ import * as THREE from "three";
 import type { McbeClient } from "@mcbe-rs/client";
 import type {
   Command,
+  CreativeTakeResult,
   DrivePayload,
   RemoteActorPayload,
   SessionEventDto,
@@ -113,6 +114,7 @@ type Keys = {
   right: boolean;
   sneak: boolean;
   sprint: boolean;
+  jump: boolean;
   zoom: boolean;
 };
 
@@ -123,6 +125,7 @@ const RELEASED_KEYS: Keys = {
   right: false,
   sneak: false,
   sprint: false,
+  jump: false,
   zoom: false,
 };
 
@@ -203,6 +206,9 @@ export function MinecraftGame({
   const worldRendererRef = useRef<WorldRenderer | null>(null);
   const handRef = useRef<FirstPersonHand | null>(null);
   const localAvatarRef = useRef<LocalAvatar | null>(null);
+  const remoteCracksRef = useRef(
+    new Map<string, { x: number; y: number; z: number; rate: number; progress: number; updatedAt: number }>(),
+  );
   const paperDollRef = useRef<PaperDollRenderer | null>(null);
   const remoteActorsRef = useRef<RemoteActors | null>(null);
   const keysRef = useRef<Keys>({ ...RELEASED_KEYS });
@@ -220,6 +226,9 @@ export function MinecraftGame({
   const requestedServerSlot = useRef<{ slot: number; until: number } | null>(null);
   const hotbarRef = useRef<BlockId[]>([...HOTBAR_BLOCKS]);
   const jumpUntil = useRef(0);
+  const lastJumpPressRef = useRef(0);
+  const localFlyingRef = useRef(false);
+  const [isFlyingHud, setIsFlyingHud] = useState(false);
   const onlineTerrain = useRef<{ origin?: [number, number, number] } | null>(null);
   const appliedTerrainRef = useRef<StatusPayload["terrain"] | null>(null);
 
@@ -669,6 +678,19 @@ export function MinecraftGame({
     [client],
   );
 
+  const listCreativeItems = useCallback(
+    async ({ category, query, limit }: { category?: string; query?: string; limit?: number }) => {
+      const res = await client.sendCommand({
+        op: "get_creative_items",
+        ...(category ? { category } : {}),
+        ...(query ? { query } : {}),
+        ...(limit ? { limit } : {}),
+      });
+      return (res ?? null) as { total?: number; items?: import("./OnlineInventoryDialog").CreativeCatalogItem[] } | null;
+    },
+    [client],
+  );
+
   const selectHotbar = useCallback((nextSlot: number) => {
     sound.playSlotSwitch();
     if (practice) {
@@ -1019,6 +1041,7 @@ export function MinecraftGame({
           if (statusFacet.get()?.open_container?.open) refreshContainer();
           break;
         case "container_opened":
+          if (event.container_type === "Inventory") break;
           if (performance.now() <= manualUiUntilRef.current) {
             setInvOpen(false);
             setManualContainerOpen(true);
@@ -1100,7 +1123,41 @@ export function MinecraftGame({
         case "entity_died":
           remoteActorsRef.current?.die(event.runtime_id, performance.now());
           break;
+        case "block_break_progress": {
+          const [bx, by, bz] = event.position;
+          const k = `${bx},${by},${bz}`;
+          const nowMs = performance.now();
+          if (event.action === "stop") {
+            remoteCracksRef.current.delete(k);
+          } else if (event.action === "start") {
+            remoteCracksRef.current.set(k, {
+              x: bx,
+              y: by,
+              z: bz,
+              rate: Math.max(1, event.rate),
+              progress: 0,
+              updatedAt: nowMs,
+            });
+          } else {
+            const cur = remoteCracksRef.current.get(k);
+            if (cur) {
+              cur.rate = Math.max(1, event.rate);
+              cur.updatedAt = nowMs;
+            } else {
+              remoteCracksRef.current.set(k, {
+                x: bx,
+                y: by,
+                z: bz,
+                rate: Math.max(1, event.rate),
+                progress: 0,
+                updatedAt: nowMs,
+              });
+            }
+          }
+          break;
+        }
         case "block_updated": {
+          remoteCracksRef.current.delete(`${event.x},${event.y},${event.z}`);
           terrainEpoch += 1;
           invalidateTerrainCacheAt(event.x, event.y, event.z);
           const terrain = onlineTerrain.current;
@@ -1494,7 +1551,8 @@ export function MinecraftGame({
         }
         return;
       }
-      const liveInv = statusFacet.get()?.inventory;
+      const live = statusFacet.get();
+      const liveInv = live?.inventory;
       if (!liveInv) return;
       const targetFull = `minecraft:${visual.name}`;
       const matchSlot = liveInv.slots.findIndex(
@@ -1508,6 +1566,16 @@ export function MinecraftGame({
       );
       if (matchSlot >= 0) {
         selectHotbar(matchSlot);
+      } else if (live?.game_mode === "creative" || live?.instant_mine) {
+        const origin = onlineTerrain.current?.origin;
+        if (origin) {
+          const [ox, oy, oz] = world.botOrigin;
+          const wx = block.x - ox + origin[0];
+          const wy = block.y - oy + origin[1];
+          const wz = block.z - oz + origin[2];
+          void sendCommand({ op: "pick_block", position: [wx, wy, wz], with_data: false });
+          setActionBar(`スポイト: ${visual.name}`);
+        }
       } else {
         setActionBar(`スポイト: ${visual.name} はホットバーにありません`);
       }
@@ -1620,7 +1688,21 @@ export function MinecraftGame({
       } = viewOptions.current;
       const liveStatus = statusFacet.get();
       const serverReady = !practice && !!onlineTerrain.current && !!liveStatus?.connected && !liveStatus.respawning;
-      const driveReady = serverReady && !liveStatus?.drive_unavailable;
+      if (!practice && liveStatus) {
+        if (liveStatus.respawning || (liveStatus.may_fly === false && liveStatus.game_mode !== "creative" && liveStatus.game_mode !== "spectator")) {
+          if (localFlyingRef.current) {
+            localFlyingRef.current = false;
+            setIsFlyingHud(false);
+          }
+        } else if (liveStatus.flying === true && !localFlyingRef.current) {
+          localFlyingRef.current = true;
+          setIsFlyingHud(true);
+        }
+      }
+      const flightActive = practice
+        ? localFlyingRef.current
+        : (localFlyingRef.current || Boolean(liveStatus?.flying || liveStatus?.flight_control));
+      const driveReady = serverReady && (!liveStatus?.drive_unavailable || flightActive);
       const canMove = !blocked && (practice || driveReady);
       const tMove = touchMoveRef.current;
       const kbForward = Number(keys.forward) - Number(keys.backward);
@@ -1637,24 +1719,71 @@ export function MinecraftGame({
         ((sprintToggleEnabled ? sprintToggleRef.current : keys.sprint || sprintToggleRef.current) ||
           touchSprintRef.current);
       if (forward <= 0 && !sprintToggleEnabled) sprintToggleRef.current = false;
-      if (canMove && touchJumpHeldRef.current && body.onGround) {
+      const flyUpHeld = Boolean(canMove && (keys.jump || touchJumpHeldRef.current));
+      const flyY = flightActive ? (flyUpHeld ? 1 : 0) - (sneaking ? 1 : 0) : 0;
+      if (canMove && !flightActive && touchJumpHeldRef.current && body.onGround) {
         jumpUntil.current = now + JUMP_BUFFER_MS;
       }
       const jumpHeldInWaterOrClimb = Boolean(
         canMove &&
+          !flightActive &&
           (body.inLiquid || body.climbing) &&
-          (touchJumpHeldRef.current || jumpUntil.current >= now),
+          (keys.jump || touchJumpHeldRef.current || jumpUntil.current >= now),
       );
       const jumpRequest =
-        canMove && (touchJumpHeldRef.current || jumpUntil.current >= now)
+        canMove && !flightActive && (touchJumpHeldRef.current || jumpUntil.current >= now)
           ? Math.max(jumpUntil.current, touchJumpHeldRef.current ? now : 0)
           : 0;
 
-      const userMoving = forward !== 0 || strafe !== 0;
+      const userMoving = forward !== 0 || strafe !== 0 || flyY !== 0;
       const userLooking = (lockedRef.current || touchActiveRef.current) && now - lastMouseMoveAt < 250;
       const userControlling = userMoving || userLooking || sneaking || Boolean(jumpRequest);
 
-      if (practice || (driveReady && (userControlling || wasUserActive))) {
+      if (flightActive && (practice || driveReady)) {
+        physicsTime = 0;
+        body.vel.x = 0;
+        body.vel.y = 0;
+        body.vel.z = 0;
+        body.onGround = false;
+        body.sneaking = false;
+        body.eyeHeight = STANDING_EYE;
+        const { x: fx, z: fz } = movementDirection(forward, strafe, body.yaw);
+        const hSpeed = sprinting ? 14.0 : 8.5;
+        const vSpeed = 6.8;
+        const isSpectator = !practice && liveStatus?.game_mode === "spectator";
+        const canOccupy = (nx: number, ny: number, nz: number) => {
+          if (isSpectator) return true;
+          const feetY = ny - STANDING_EYE;
+          const r = 0.28;
+          for (const ox of [-r, r]) {
+            for (const oz of [-r, r]) {
+              for (const oy of [0.05, 0.9, 1.72]) {
+                if (world.isSolid(Math.floor(nx + ox), Math.floor(feetY + oy), Math.floor(nz + oz))) {
+                  return false;
+                }
+              }
+            }
+          }
+          return true;
+        };
+        const dx = fx * hSpeed * dt;
+        const dy = flyY * vSpeed * dt;
+        const dz = fz * hSpeed * dt;
+        if (dx !== 0 && canOccupy(body.pos.x + dx, body.pos.y, body.pos.z)) body.pos.x += dx;
+        if (dz !== 0 && canOccupy(body.pos.x, body.pos.y, body.pos.z + dz)) body.pos.z += dz;
+        if (dy !== 0) {
+          if (canOccupy(body.pos.x, body.pos.y + dy, body.pos.z)) {
+            body.pos.y += dy;
+          } else if (dy < 0 && !isSpectator) {
+            body.onGround = true;
+            localFlyingRef.current = false;
+            setIsFlyingHud(false);
+            if (!practice) {
+              void sendCommand({ op: "set_locomotion", mode: "flight", enabled: false });
+            }
+          }
+        }
+      } else if (practice || (driveReady && (userControlling || wasUserActive))) {
         const fixedStep = 1 / 120;
         physicsTime += dt;
         while (physicsTime >= fixedStep) {
@@ -1705,9 +1834,9 @@ export function MinecraftGame({
         physicsTime = 0;
       }
 
-      const moveKeys = `${forward}:${strafe}:${sprinting ? 1 : 0}:${sneaking ? 1 : 0}`;
+      const moveKeys = `${forward}:${strafe}:${flyY}:${sprinting ? 1 : 0}:${sneaking ? 1 : 0}:${flightActive ? 1 : 0}`;
       const shouldSendStop = !userControlling && wasUserActive;
-      const driveIntervalMs = client.sendDriveBinary ? 50 : 100;
+      const driveIntervalMs = flightActive ? 50 : client.sendDriveBinary ? 50 : 100;
       if (driveReady && !driving && (userControlling ? (moveKeys !== lastKeys || now - lastDriveAt >= driveIntervalMs) : shouldSendStop)) {
         const { x, z } = movementDirection(forward, strafe, body.yaw);
         const { pitch: mcPitch, yaw: mcYaw } = mcYawPitch(body.yaw, body.pitch);
@@ -1718,32 +1847,46 @@ export function MinecraftGame({
           lastAiBadge = false;
           setAiSyncing(false);
         }
-        const sentBin = client.sendDriveBinary?.(
-          userMoving ? x : 0,
-          userMoving ? z : 0,
-          mcPitch,
-          mcYaw,
-          sprinting,
-          sneaking,
-        );
-        if (!sentBin) {
+        if (flightActive) {
           driving = true;
           void client.sendCommand({
-            op: "drive",
-            x: userMoving ? x : 0,
-            z: userMoving ? z : 0,
+            op: "drive_flight",
+            x: forward !== 0 || strafe !== 0 ? x : 0,
+            y: flyY,
+            z: forward !== 0 || strafe !== 0 ? z : 0,
             pitch: mcPitch,
             yaw: mcYaw,
-            sprint: sprinting,
-            sneak: sneaking,
           })
-            .then((sample) => {
-              if (running && userControlling) driveSample = sample as DrivePayload;
-            })
-            .catch((err: unknown) => {
-              if (running) networkErrFacet.set(err instanceof Error ? err.message : "Movement sync failed");
-            })
+            .catch(() => {})
             .finally(() => { driving = false; });
+        } else {
+          const sentBin = client.sendDriveBinary?.(
+            userMoving ? x : 0,
+            userMoving ? z : 0,
+            mcPitch,
+            mcYaw,
+            sprinting,
+            sneaking,
+          );
+          if (!sentBin) {
+            driving = true;
+            void client.sendCommand({
+              op: "drive",
+              x: userMoving ? x : 0,
+              z: userMoving ? z : 0,
+              pitch: mcPitch,
+              yaw: mcYaw,
+              sprint: sprinting,
+              sneak: sneaking,
+            })
+              .then((sample) => {
+                if (running && userControlling) driveSample = sample as DrivePayload;
+              })
+              .catch((err: unknown) => {
+                if (running) networkErrFacet.set(err instanceof Error ? err.message : "Movement sync failed");
+              })
+              .finally(() => { driving = false; });
+          }
         }
       }
       if (driveReady && jumpRequest && sentJump !== jumpRequest) {
@@ -2046,6 +2189,7 @@ export function MinecraftGame({
 
       const swingingNow = now < swingUntil || now < externalSwingUntil.current;
       localAvatar.setArmor(liveStatus?.inventory?.armor?.map((item) => item?.name ?? null));
+      localAvatar.setHeldItems(equipped ?? null, liveStatus?.inventory?.offhand ?? null);
       localAvatar.update(dt, {
         visible: activeCamera !== "first",
         feetX: body.pos.x,
@@ -2078,6 +2222,25 @@ export function MinecraftGame({
       }
 
       const [ox, oy, oz] = world.botOrigin;
+      if (origin && remoteCracksRef.current.size > 0) {
+        const activeCracks: Array<{ x: number; y: number; z: number; progress: number }> = [];
+        for (const [k, crack] of remoteCracksRef.current) {
+          if (now - crack.updatedAt > 12_000) {
+            remoteCracksRef.current.delete(k);
+            continue;
+          }
+          crack.progress = Math.min(0.99, crack.progress + (crack.rate / 65535) * dt * 20);
+          const lx = crack.x - origin[0] + ox;
+          const ly = crack.y - origin[1] + oy;
+          const lz = crack.z - origin[2] + oz;
+          if (world.inBounds(lx, ly, lz)) {
+            activeCracks.push({ x: lx, y: ly, z: lz, progress: crack.progress });
+          }
+        }
+        worldRenderer.setRemoteCracks(activeCracks);
+      } else {
+        worldRenderer.setRemoteCracks([]);
+      }
       const worldX = body.pos.x + (origin ? origin[0] - ox : 0);
       const worldY = eyeY + (origin ? origin[1] - oy : 0);
       const worldZ = body.pos.z + (origin ? origin[2] - oz : 0);
@@ -2425,7 +2588,30 @@ export function MinecraftGame({
       if (code === kb.zoom) k.zoom = true;
       if (code === kb.jump) {
         e.preventDefault();
-        if (!e.repeat) jumpUntil.current = performance.now() + JUMP_BUFFER_MS;
+        k.jump = true;
+        if (!e.repeat) {
+          const now = performance.now();
+          const live = statusFacet.get();
+          const canFly =
+            practice ||
+            Boolean(live?.may_fly) ||
+            live?.game_mode === "creative" ||
+            live?.game_mode === "spectator";
+          if (canFly && now - lastJumpPressRef.current <= 320) {
+            lastJumpPressRef.current = 0;
+            const nextFly = !localFlyingRef.current;
+            localFlyingRef.current = nextFly;
+            setIsFlyingHud(nextFly);
+            if (!practice) {
+              void sendCommand({ op: "set_locomotion", mode: "flight", enabled: nextFly });
+            }
+          } else {
+            lastJumpPressRef.current = now;
+            if (!localFlyingRef.current) {
+              jumpUntil.current = now + JUMP_BUFFER_MS;
+            }
+          }
+        }
       }
       if (code === kb.sneak || (kb.sneak === "ShiftLeft" && e.code === "ShiftRight")) {
         if (!e.repeat && viewOptions.current.toggleSneakMode) {
@@ -2454,6 +2640,7 @@ export function MinecraftGame({
       if (code === kb.moveBackward) k.backward = false;
       if (code === kb.moveRight) k.right = false;
       if (code === kb.zoom) k.zoom = false;
+      if (code === kb.jump) k.jump = false;
       if (code === kb.sneak || (kb.sneak === "ShiftLeft" && e.code === "ShiftRight")) {
         k.sneak = false;
       }
@@ -2699,6 +2886,22 @@ export function MinecraftGame({
                   Chat
                 </OreButton>
               )}
+              {(practice || status?.may_fly || status?.game_mode === "creative") && (
+                <OreButton
+                  size="sm"
+                  variant={isFlyingHud ? "primary" : "secondary"}
+                  onClick={() => {
+                    const nextFly = !localFlyingRef.current;
+                    localFlyingRef.current = nextFly;
+                    setIsFlyingHud(nextFly);
+                    if (!practice) {
+                      void sendCommand({ op: "set_locomotion", mode: "flight", enabled: nextFly });
+                    }
+                  }}
+                >
+                  {isFlyingHud ? "飛行中" : "飛行"}
+                </OreButton>
+              )}
               <OreButton size="sm" onClick={() => setInvOpen((v) => !v)}>
                 Inv
               </OreButton>
@@ -2906,6 +3109,7 @@ export function MinecraftGame({
           inventory={status?.inventory}
           vitals={status?.vitals}
           skinUrl={customSkin?.pngDataUrl ?? DEFAULT_SKIN_URL}
+          isCreative={status?.game_mode === "creative" || Boolean(status?.instant_mine)}
           disabled={Boolean(status?.respawning)}
           onClose={() => setInvOpen(false)}
           onSelectHotbar={selectHotbar}
@@ -2915,11 +3119,33 @@ export function MinecraftGame({
           onMoveSlot={async (from, to) => {
             await sendCommand({ op: "move_inventory", from, to });
           }}
+          onSwapSlots={async (slotA, slotB) => {
+            await sendCommand({ op: "swap_inventory_slots", slot_a: slotA, slot_b: slotB });
+          }}
+          onTransferSlot={async (from, to, count) => {
+            await sendCommand({ op: "transfer_inventory", from, to, count });
+          }}
+          onDropSlot={async (dropSlot, count) => {
+            await sendCommand({ op: "drop_item", slot: dropSlot, ...(count !== undefined ? { count } : {}) });
+          }}
           onEquipItem={async (equipSlot, target) => {
             await sendCommand({ op: "equip_item", slot: equipSlot, ...(target ? { target } : {}) });
           }}
           onUnequipItem={async (target, dstSlot) => {
             await sendCommand({ op: "unequip_item", target, slot: dstSlot });
+          }}
+          onListCreativeItems={listCreativeItems}
+          onTakeCreativeItem={async (creativeNetId, destinationSlot, count) => {
+            const result = await client.sendCommand({
+              op: "take_creative_item",
+              creative_net_id: creativeNetId,
+              ...(destinationSlot !== undefined ? { destination_slot: destinationSlot } : {}),
+              ...(count !== undefined ? { count } : {}),
+            }) as CreativeTakeResult | null;
+            if (!result?.confirmed || !result.slot_item) {
+              throw new Error("サーバーから取得結果を確認できませんでした");
+            }
+            return result;
           }}
         />
       )}
