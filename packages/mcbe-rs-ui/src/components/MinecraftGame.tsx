@@ -2378,8 +2378,12 @@ export function MinecraftGame({
       remoteActors?.dispose();
       if (remoteActorsRef.current === remoteActors) remoteActorsRef.current = null;
       gameActionsRef.current = null;
+      const renderedCanvas = activeRenderer?.domElement;
       activeRenderer?.dispose();
       activeRenderer = null;
+      if (renderedCanvas && renderedCanvas.parentNode === host) {
+        host.removeChild(renderedCanvas);
+      }
       if (canvas.parentNode === host) {
         host.removeChild(canvas);
       }

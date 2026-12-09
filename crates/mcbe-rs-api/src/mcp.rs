@@ -1932,18 +1932,19 @@ impl TaskManager {
         let task_id = id.clone();
         tokio::spawn(async move {
             manager.update(&task_id, "running", "starting", Value::Null, None, None, false);
-            let (failed, result) = backend.call_timeout(Command::Navigate { target: Some(target) }, Duration::from_secs(10)).await;
+            let (failed, result) = backend.call_timeout(Command::Navigate { target: Some(target) }, Duration::from_secs(20)).await;
             if failed {
                 manager.update(&task_id, "failed", "start_failed", Value::Null, Some(result.clone()), Some(result.to_string()), true);
                 return;
             }
             let initial_progress = navigation_task_summary(&result);
             manager.update(&task_id, "running", "navigating", initial_progress.clone(), Some(initial_progress), None, false);
+            let mut consecutive_poll_errors = 0u8;
             loop {
                 tokio::select! {
                     changed = cancel_rx.changed() => {
                         if changed.is_err() || !*cancel_rx.borrow() { continue; }
-                        let (cancel_failed, cancel_result) = backend.call_timeout(Command::CancelAction { action: Some("navigate".into()) }, Duration::from_secs(3)).await;
+                        let (cancel_failed, cancel_result) = backend.call_timeout(Command::CancelAction { action: Some("navigate".into()) }, Duration::from_secs(8)).await;
                         if cancel_failed {
                             manager.update(&task_id, "failed", "cancel_failed", Value::Null, Some(cancel_result.clone()), Some(cancel_result.to_string()), true);
                         } else if cancel_result["cancelled"].as_array().is_some_and(|items| items.iter().any(|item| item == "navigate")) {
@@ -1955,11 +1956,16 @@ impl TaskManager {
                     }
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
-                let (failed, progress) = backend.call_timeout(Command::GetNavigationStatus, Duration::from_secs(3)).await;
+                let (failed, progress) = backend.call_timeout(Command::GetNavigationStatus, Duration::from_secs(8)).await;
                 if failed {
+                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    if consecutive_poll_errors < 3 {
+                        continue;
+                    }
                     manager.update(&task_id, "failed", "status_failed", Value::Null, Some(progress.clone()), Some(progress.to_string()), true);
                     return;
                 }
+                consecutive_poll_errors = 0;
                 let summary = navigation_task_summary(&progress);
                 if !progress["active"].as_bool().unwrap_or(false) {
                     let navigation_status = progress["navigation"]["status"].as_str().unwrap_or("idle");
@@ -2135,6 +2141,27 @@ impl<'a> CommandBackend<'a> {
                 token: (*token).to_owned(),
                 shared: (*shared).clone(),
             },
+        }
+    }
+
+    fn record_mcp_log(
+        &self,
+        tool: &str,
+        raw_args: Option<&Value>,
+        ok: bool,
+        duration_ms: u64,
+        response: &Value,
+    ) {
+        if let Self::Direct(state) = self {
+            let (label, detail, is_read) = summarize_mcp_tool_call(tool, raw_args);
+            let error = if ok {
+                None
+            } else {
+                extract_mcp_error_summary(response)
+            };
+            state
+                .controller
+                .record_mcp_log(tool, label, detail, is_read, ok, duration_ms, error);
         }
     }
 
@@ -2477,6 +2504,7 @@ async fn handle_rpc(
             };
             let call_started = Instant::now();
             let request_id = id.to_string();
+            let raw_args_for_log = params.get("arguments").cloned();
             let Ok(args) = sanitize_tool_arguments(params.get("arguments")) else {
                 backend.metrics().record(name, call_started.elapsed(), true);
                 return Some(error(id, -32602, "invalid tool arguments"));
@@ -2722,6 +2750,13 @@ async fn handle_rpc(
             let failed = response["isError"].as_bool().unwrap_or(false);
             let elapsed = call_started.elapsed();
             backend.metrics().record(name, elapsed, failed);
+            backend.record_mcp_log(
+                name,
+                raw_args_for_log.as_ref(),
+                !failed,
+                elapsed.as_millis() as u64,
+                &response,
+            );
             if mcp_trace_enabled() {
                 eprintln!("mcp_request request_id={request_id} tool={name} elapsed_us={} failed={failed}", elapsed.as_micros());
             }
@@ -2971,29 +3006,354 @@ async fn bridge_call_api_command(
         conn.pending.lock().await.remove(&id);
     }
 
-    // Fallback to HTTP /command when WebSocket is not yet open (e.g. unit test mocks or cold start)
-    let http_res: Result<(bool, Value)> = async {
-        let res = client
-            .post(endpoint)
-            .bearer_auth(token)
-            .json(&cmd)
-            .send()
-            .await?;
-        let failed = !res.status().is_success();
-        let status = res.status();
-        let raw = res
-            .json::<Value>()
-            .await
-            .unwrap_or_else(|_| json!({"error":status.to_string()}));
-        let val = if !failed {
-            raw.get("result").cloned().unwrap_or(raw)
-        } else {
-            sanitize_bridge_error(raw)
-        };
-        Ok((failed, val))
+    // Fallback to HTTP /command with short retry backoff on transient 503/network lag.
+    let retry_delays_ms = [0u64, 150, 350];
+    for (attempt, delay_ms) in retry_delays_ms.iter().enumerate() {
+        if *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        let http_res: Result<(StatusCode, bool, Value)> = async {
+            let res = client
+                .post(endpoint)
+                .bearer_auth(token)
+                .json(&cmd)
+                .send()
+                .await?;
+            let status = res.status();
+            let failed = !status.is_success();
+            let raw = res
+                .json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({"error":status.to_string()}));
+            let val = if !failed {
+                raw.get("result").cloned().unwrap_or(raw)
+            } else {
+                sanitize_bridge_error(raw)
+            };
+            Ok((status, failed, val))
+        }
+        .await;
+        match http_res {
+            Ok((status, failed, val)) => {
+                if status == StatusCode::SERVICE_UNAVAILABLE && attempt + 1 < retry_delays_ms.len() {
+                    continue;
+                }
+                return (failed, val);
+            }
+            Err(_) if attempt + 1 < retry_delays_ms.len() => continue,
+            Err(_) => return (true, json!({"error":"API service unavailable"})),
+        }
     }
-    .await;
-    http_res.unwrap_or_else(|_| (true, json!({"error":"API service unavailable"})))
+    (true, json!({"error":"API service unavailable"}))
+}
+
+fn truncate_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_xyz(val: Option<&Value>) -> Option<String> {
+    let arr = val?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let fmt = |v: &Value| {
+        if let Some(i) = v.as_i64() {
+            i.to_string()
+        } else if let Some(f) = v.as_f64() {
+            format!("{f:.1}")
+        } else {
+            "?".to_owned()
+        }
+    };
+    Some(format!("({}, {}, {})", fmt(&arr[0]), fmt(&arr[1]), fmt(&arr[2])))
+}
+
+fn extract_mcp_error_summary(response: &Value) -> Option<String> {
+    let text = response
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)?;
+    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+        if let Some(err) = parsed.get("error").and_then(Value::as_str) {
+            return Some(truncate_text(err, 80));
+        }
+    }
+    Some(truncate_text(text, 80))
+}
+
+fn friendly_op_name(op: &str) -> &'static str {
+    match op {
+        "chat" => "チャット",
+        "send_command" => "コマンド",
+        "mine" | "break_block" => "採掘",
+        "place_block" => "設置",
+        "use_item" | "use_item_on_block" => "アイテム使用",
+        "navigate" => "自動移動",
+        "drive" => "移動",
+        "drive_flight" => "飛行移動",
+        "set_flying" => "飛行切替",
+        "jump" => "ジャンプ",
+        "look_at" => "視線変更",
+        "attack" => "攻撃",
+        "interact_entity" => "話しかける/操作",
+        "creative_take" => "クリエイティブ取得",
+        "select_slot" => "持ち替え",
+        "move_inventory_item" => "インベントリ整理",
+        "drop_item" => "アイテムを捨てる",
+        "craft_item" => "クラフト",
+        "respawn" => "リスポーン",
+        "connect" => "接続",
+        "disconnect" => "切断",
+        "observation" | "status" => "状態確認",
+        "scan_blocks" => "周囲検索",
+        "raycast" => "視線チェック",
+        _ => "操作",
+    }
+}
+
+fn clean_item_name(raw: &str) -> String {
+    let trimmed = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    truncate_text(trimmed, 28)
+}
+
+fn summarize_mcp_tool_call(tool: &str, raw_args: Option<&Value>) -> (String, String, bool) {
+    let args = raw_args.and_then(Value::as_object);
+    let str_arg = |k: &str| args.and_then(|m| m.get(k)).and_then(Value::as_str);
+    let u64_arg = |k: &str| args.and_then(|m| m.get(k)).and_then(Value::as_u64);
+
+    match tool {
+        "api_controller" => {
+            let cmds = args
+                .and_then(|m| m.get("commands"))
+                .and_then(Value::as_array);
+            let count = cmds.map_or(0, Vec::len);
+            let ops: Vec<&str> = cmds
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.get("op").and_then(Value::as_str))
+                .collect();
+            let is_read = !ops.is_empty()
+                && ops.iter().all(|op| {
+                    matches!(
+                        *op,
+                        "observation"
+                            | "status"
+                            | "ping"
+                            | "scan_blocks"
+                            | "raycast"
+                            | "get_player_position"
+                            | "get_inventory_summary"
+                            | "get_player_vitals"
+                            | "get_world_snapshot"
+                            | "get_navigation_status"
+                    )
+                });
+            let friendly: Vec<&str> = ops.iter().take(3).map(|op| friendly_op_name(op)).collect();
+            let detail = if friendly.is_empty() {
+                format!("{count}件の操作を実行しました")
+            } else if count == 1 {
+                // Single command inside api_controller: summarize it directly for readability
+                let first = cmds.and_then(|c| c.first());
+                let first_op = ops[0];
+                match first_op {
+                    "chat" => first
+                        .and_then(|c| c.get("message"))
+                        .and_then(Value::as_str)
+                        .map(|m| format!("「{}」と発言しました", truncate_text(m, 34)))
+                        .unwrap_or_else(|| "チャットを送信しました".to_owned()),
+                    "creative_take" => {
+                        let item = first
+                            .and_then(|c| c.get("item"))
+                            .and_then(Value::as_str)
+                            .map(clean_item_name)
+                            .unwrap_or_else(|| "アイテム".to_owned());
+                        let n = first.and_then(|c| c.get("count")).and_then(Value::as_u64).unwrap_or(1);
+                        format!("クリエイティブから {item} を {n}個 取り出しました")
+                    }
+                    "place_block" => format_xyz(first.and_then(|c| c.get("position")))
+                        .map(|xyz| format!("{xyz} にブロックを置きました"))
+                        .unwrap_or_else(|| "ブロックを置きました".to_owned()),
+                    "mine" | "break_block" => format_xyz(first.and_then(|c| c.get("position")))
+                        .map(|xyz| format!("{xyz} のブロックを掘りました"))
+                        .unwrap_or_else(|| "ブロックを掘りました".to_owned()),
+                    "navigate" => format_xyz(first.and_then(|c| c.get("target")))
+                        .map(|xyz| format!("{xyz} へ自動移動を開始しました"))
+                        .unwrap_or_else(|| "自動移動を開始しました".to_owned()),
+                    "set_flying" => {
+                        let on = first.and_then(|c| c.get("flying")).and_then(Value::as_bool).unwrap_or(false);
+                        if on {
+                            "空を飛ぶモードを ON にしました".to_owned()
+                        } else {
+                            "空を飛ぶモードを OFF にしました".to_owned()
+                        }
+                    }
+                    _ => format!("{} を実行しました", friendly[0]),
+                }
+            } else if count > friendly.len() {
+                format!("{} など計{count}件を実行しました", friendly.join(" → "))
+            } else {
+                format!("{} を連続実行しました", friendly.join(" → "))
+            };
+            let label = if count == 1 && !friendly.is_empty() {
+                friendly[0].to_owned()
+            } else {
+                "AI操作".to_owned()
+            };
+            (label, detail, is_read)
+        }
+        "execute_actions" | "execute_sequence" => {
+            let count = args
+                .and_then(|m| m.get("steps").or_else(|| m.get("actions")))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            ("連続操作".to_owned(), format!("{count}ステップの行動を実行しました"), false)
+        }
+        "chat" => (
+            "チャット".to_owned(),
+            str_arg("message")
+                .map(|m| format!("「{}」と発言しました", truncate_text(m, 36)))
+                .unwrap_or_else(|| "チャットを送信しました".to_owned()),
+            false,
+        ),
+        "send_command" => (
+            "コマンド".to_owned(),
+            str_arg("command")
+                .map(|c| format!("「{}」を実行しました", truncate_text(c, 36)))
+                .unwrap_or_else(|| "コマンドを実行しました".to_owned()),
+            false,
+        ),
+        "mine" | "break_block" => (
+            "採掘".to_owned(),
+            format_xyz(args.and_then(|m| m.get("position")))
+                .map(|xyz| format!("{xyz} のブロックを掘りました"))
+                .unwrap_or_else(|| "ブロックを掘りました".to_owned()),
+            false,
+        ),
+        "place_block" => (
+            "設置".to_owned(),
+            format_xyz(args.and_then(|m| m.get("position")))
+                .map(|xyz| format!("{xyz} にブロックを置きました"))
+                .unwrap_or_else(|| "ブロックを置きました".to_owned()),
+            false,
+        ),
+        "use_item" | "use_item_on_block" => (
+            "アイテム".to_owned(),
+            format_xyz(args.and_then(|m| m.get("position")))
+                .map(|xyz| format!("{xyz} でアイテムを使いました"))
+                .unwrap_or_else(|| "持っているアイテムを使いました".to_owned()),
+            false,
+        ),
+        "navigate" | "start_task" => (
+            "移動".to_owned(),
+            format_xyz(args.and_then(|m| m.get("target").or_else(|| m.get("position"))))
+                .map(|xyz| format!("{xyz} へ自動移動を開始しました"))
+                .unwrap_or_else(|| "自動移動を開始しました".to_owned()),
+            false,
+        ),
+        "drive" => ("移動".to_owned(), "歩いて移動しました".to_owned(), false),
+        "drive_flight" => ("飛行".to_owned(), "空を飛んで移動しました".to_owned(), false),
+        "set_flying" => (
+            "飛行".to_owned(),
+            if args.and_then(|m| m.get("flying")).and_then(Value::as_bool).unwrap_or(false) {
+                "飛行モードを ON にしました".to_owned()
+            } else {
+                "飛行モードを OFF にしました".to_owned()
+            },
+            false,
+        ),
+        "jump" => ("移動".to_owned(), "ジャンプしました".to_owned(), false),
+        "look_at" => (
+            "視線".to_owned(),
+            format_xyz(args.and_then(|m| m.get("target").or_else(|| m.get("position"))))
+                .map(|xyz| format!("{xyz} の方向を向きました"))
+                .unwrap_or_else(|| "視線の向きを変えました".to_owned()),
+            false,
+        ),
+        "attack" => (
+            "攻撃".to_owned(),
+            u64_arg("runtime_id")
+                .map(|id| format!("エンティティ #{id} を攻撃しました"))
+                .unwrap_or_else(|| "目の前の相手を攻撃しました".to_owned()),
+            false,
+        ),
+        "interact_entity" => (
+            "交流".to_owned(),
+            u64_arg("runtime_id")
+                .map(|id| format!("エンティティ #{id} に話しかけました"))
+                .unwrap_or_else(|| "エンティティにアクションしました".to_owned()),
+            false,
+        ),
+        "creative_take" => {
+            let item = str_arg("item").map(clean_item_name).unwrap_or_else(|| "アイテム".to_owned());
+            let count = u64_arg("count").unwrap_or(1);
+            ("アイテム".to_owned(), format!("クリエイティブから {item} を {count}個 取り出しました"), false)
+        }
+        "select_slot" => (
+            "持ち替え".to_owned(),
+            u64_arg("slot")
+                .map(|s| format!("ホットバー {}番 を手に取りました", s + 1))
+                .unwrap_or_else(|| "持ち物を切り替えました".to_owned()),
+            false,
+        ),
+        "move_inventory_item" => ("整理".to_owned(), "インベントリのアイテムを移動しました".to_owned(), false),
+        "drop_item" => ("アイテム".to_owned(), "持っているアイテムを落としました".to_owned(), false),
+        "craft_item" => (
+            "クラフト".to_owned(),
+            str_arg("item")
+                .map(|s| format!("{} をクラフトしました", clean_item_name(s)))
+                .unwrap_or_else(|| "アイテムをクラフトしました".to_owned()),
+            false,
+        ),
+        "respawn" => ("システム".to_owned(), "リスポーンしました".to_owned(), false),
+        "connect" => ("システム".to_owned(), "サーバーに接続しました".to_owned(), false),
+        "api_disconnect" | "disconnect" => ("システム".to_owned(), "サーバーから切断しました".to_owned(), false),
+        "cancel_action" | "cancel_all_actions" | "cancel_task" => {
+            ("中断".to_owned(), "実行中の行動をキャンセルしました".to_owned(), false)
+        }
+        "wait_until" => (
+            "待機".to_owned(),
+            str_arg("condition")
+                .map(|c| format!("条件「{c}」になるまで待機しました"))
+                .unwrap_or_else(|| "条件が満たされるまで待機しました".to_owned()),
+            true,
+        ),
+        "get_game_snapshot" | "get_world_snapshot" => {
+            ("確認".to_owned(), "周囲のワールド状況を確認しました".to_owned(), true)
+        }
+        "observation" | "status" => ("確認".to_owned(), "ボットの現在状態を確認しました".to_owned(), true),
+        "scan_blocks" => (
+            "探索".to_owned(),
+            str_arg("block")
+                .map(|b| format!("周囲の {} を探しました", clean_item_name(b)))
+                .unwrap_or_else(|| "周囲のブロックをスキャンしました".to_owned()),
+            true,
+        ),
+        "raycast" => ("確認".to_owned(), "視線の先のブロックを確認しました".to_owned(), true),
+        "poll_events" | "wait_for_event" | "subscribe_events" => {
+            ("監視".to_owned(), "サーバーのイベントを確認しました".to_owned(), true)
+        }
+        "get_mcp_metrics" | "api_ping" | "api_command_help" | "get_task_status" => {
+            ("システム".to_owned(), format!("{tool} を確認しました"), true)
+        }
+        other => {
+            let is_read = other.starts_with("get_") || other.starts_with("list_");
+            (
+                if is_read { "確認" } else { "操作" }.to_owned(),
+                format!("{other} を実行しました"),
+                is_read,
+            )
+        }
+    }
 }
 
 struct Bridge {

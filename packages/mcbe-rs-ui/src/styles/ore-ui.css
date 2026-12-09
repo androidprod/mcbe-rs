@@ -1794,3 +1794,218 @@ body,
   overflow-x: auto;
   color: #e5e7eb;
 }
+
+/* ==========================================================================
+   Stream Viewport: Ore UI Console & Chat-style MCP Operation Log
+   ========================================================================== */
+.ore-mcp-console {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  background: rgba(49, 50, 51, 0.9);
+  border: 2px solid var(--ore-border-outer);
+  box-shadow:
+    inset 0 2px 0 var(--ore-bevel-light),
+    inset 0 -3px 0 var(--ore-bevel-dark),
+    0 8px 24px rgba(0, 0, 0, 0.6);
+  color: var(--ore-text);
+  overflow: hidden;
+  z-index: 20;
+}
+
+.ore-mcp-console--left {
+  left: 14px;
+  bottom: 14px;
+  width: 400px;
+  max-width: 42vw;
+  max-height: min(460px, 56vh);
+}
+
+.ore-mcp-console--right {
+  right: 14px;
+  bottom: 14px;
+  width: 400px;
+  max-width: 42vw;
+  max-height: min(460px, 56vh);
+}
+
+.ore-mcp-console--top {
+  left: 14px;
+  right: 14px;
+  flex-direction: row;
+  align-items: stretch;
+  height: 46px;
+}
+
+.ore-mcp-console--bottom {
+  left: 14px;
+  right: 14px;
+  bottom: 14px;
+  flex-direction: row;
+  align-items: stretch;
+  height: 46px;
+}
+
+.ore-mcp-console__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(49, 50, 51, 0.96);
+  border-bottom: 2px solid var(--ore-border-outer);
+  box-shadow: inset 0 1px 0 var(--ore-bevel-light);
+  flex-shrink: 0;
+}
+
+.ore-mcp-console--top .ore-mcp-console__header,
+.ore-mcp-console--bottom .ore-mcp-console__header {
+  border-bottom: none;
+  border-right: 2px solid var(--ore-border-outer);
+  padding: 0 12px;
+}
+
+.ore-mcp-console__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--ore-text);
+  text-shadow: var(--ore-text-shadow);
+  white-space: nowrap;
+}
+
+.ore-mcp-console__dot {
+  width: 8px;
+  height: 8px;
+  background: var(--ore-primary-bevel-light);
+  border: 1px solid var(--ore-border-outer);
+  box-shadow: 0 0 6px rgba(108, 195, 73, 0.7);
+}
+
+.ore-mcp-console__dot--idle {
+  background: #7d828a;
+  box-shadow: none;
+}
+
+.ore-mcp-console__count {
+  font-family: var(--ore-font-mono);
+  font-size: 11px;
+  color: var(--ore-text-muted);
+  background: var(--ore-surface-inset);
+  border: 1px solid var(--ore-border-outer);
+  padding: 1px 6px;
+}
+
+.ore-mcp-console__body {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 3px;
+  padding: 8px 10px;
+  background: rgba(20, 20, 21, 0.86);
+  box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+.ore-mcp-console--top .ore-mcp-console__body,
+.ore-mcp-console--bottom .ore-mcp-console__body {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 0 12px;
+}
+
+.ore-mcp-console__empty {
+  font-family: var(--ore-font-mono);
+  font-size: 12px;
+  color: var(--ore-text-muted);
+  padding: 2px 4px;
+}
+
+.ore-mcp-console__line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 7px;
+  background: rgba(30, 30, 31, 0.62);
+  border-left: 3px solid var(--ore-primary-bevel-light);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.85);
+}
+
+.ore-mcp-console__line--latest {
+  background: rgba(49, 50, 51, 0.88);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.ore-mcp-console__line--error {
+  border-left-color: var(--ore-danger-bevel-light);
+  background: rgba(65, 20, 20, 0.65);
+}
+
+.ore-mcp-console--top .ore-mcp-console__line,
+.ore-mcp-console--bottom .ore-mcp-console__line {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  flex-shrink: 0;
+  max-width: 420px;
+  white-space: nowrap;
+}
+
+.ore-mcp-console__row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ore-mcp-console__time {
+  font-family: var(--ore-font-mono);
+  font-size: 11px;
+  color: #8f96a0;
+  flex-shrink: 0;
+}
+
+.ore-mcp-console__tag {
+  font-family: var(--ore-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 0 5px;
+  background: rgba(13, 13, 14, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  flex-shrink: 0;
+}
+
+.ore-mcp-console__msg {
+  color: var(--ore-text);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ore-mcp-console__meta {
+  font-family: var(--ore-font-mono);
+  font-size: 10px;
+  color: #8f96a0;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.ore-mcp-console__err {
+  font-family: var(--ore-font-mono);
+  font-size: 11px;
+  color: #ff9c9c;
+  padding-left: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

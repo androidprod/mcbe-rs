@@ -17,6 +17,10 @@ type Model = {
   size: THREE.Vector3;
   bounds: THREE.Box3;
   target: THREE.Vector3;
+  velocity: THREE.Vector3;
+  lastPoseAt: number;
+  livePoseAt: number;
+  emaIntervalSec: number;
   yaw: number;
   currentYaw: number;
   targetPitch: number;
@@ -181,6 +185,7 @@ export class RemoteActors {
     this.group.add(mesh);
     return {
       kind, template, mesh, visual, items, size, bounds: new THREE.Box3(), target: new THREE.Vector3(),
+      velocity: new THREE.Vector3(), lastPoseAt: 0, livePoseAt: 0, emaIntervalSec: 0.06,
       yaw: 0, currentYaw: 0, targetPitch: 0, currentPitch: 0, targetHeadYaw: 0, currentHeadYaw: 0,
       gait, heads, flaps, gaitPhase: 0, gaitAmount: 0, hurtUntil: 0, materials: instanceMaterials, dyed, armor, armorJoints: [],
     };
@@ -373,10 +378,33 @@ export class RemoteActors {
       if (pose.health === 0) model.deathAt ??= now;
       if (pose.health != null && pose.health > 0 && prevHealth === 0) model.deathAt = undefined;
 
+      const prevX = model.target.x;
+      const prevY = model.target.y;
+      const prevZ = model.target.z;
+      const dtPose = model.lastPoseAt > 0 ? (now - model.lastPoseAt) / 1000 : 0;
       model.target.set(pose.feet[0], pose.feet[1], pose.feet[2]);
-      if (model.mesh.position.distanceToSquared(model.target) > 36) {
+      const jumped = model.mesh.position.distanceToSquared(model.target) > 64;
+      if (jumped) {
         model.mesh.position.copy(model.target);
+        model.velocity.set(0, 0, 0);
+      } else if (dtPose >= 0.015 && dtPose <= 0.8) {
+        model.emaIntervalSec = model.emaIntervalSec * 0.75 + Math.min(0.45, Math.max(0.045, dtPose)) * 0.25;
+        const vx = (pose.feet[0] - prevX) / dtPose;
+        const vy = (pose.feet[1] - prevY) / dtPose;
+        const vz = (pose.feet[2] - prevZ) / dtPose;
+        if (Math.hypot(vx, vy, vz) < 28) {
+          model.velocity.set(vx, vy, vz);
+        } else {
+          model.velocity.set(0, 0, 0);
+        }
+      } else if (pose.velocity && pose.velocity.every(Number.isFinite)) {
+        const [vx, vy, vz] = pose.velocity;
+        if (Math.hypot(vx, vy, vz) < 28) {
+          model.velocity.set(vx, vy, vz);
+        }
       }
+      model.lastPoseAt = now;
+      model.livePoseAt = now;
       model.yaw = THREE.MathUtils.degToRad(-pose.yaw);
       const { pitchRad, headYawRad } = computeRemoteHeadRotation(
         pose.pitch,
@@ -500,17 +528,37 @@ export class RemoteActors {
         }
         this.refreshLabel(model, actor.invisible ? undefined : actor.nametag || actor.name || undefined);
         if (model.label) model.label.position.y = model.bounds.max.y + 0.26;
-        model.target.set(...actor.feet);
-        model.yaw = THREE.MathUtils.degToRad(-actor.yaw);
-        const { pitchRad, headYawRad } = computeRemoteHeadRotation(
-          actor.pitch ?? 0,
-          actor.head_yaw ?? actor.yaw,
-          actor.yaw,
-        );
-        model.targetPitch = pitchRad;
-        model.targetHeadYaw = headYawRad;
-        if (!existing || model.mesh.position.distanceToSquared(model.target) > 36) {
+        const snapNow = performance.now();
+        // Avoid rolling back a recently received live WebSocket pose with a delayed HTTP observation snapshot.
+        const hasFreshLivePose = Boolean(existing) && snapNow - model.livePoseAt < 1200;
+        if (!hasFreshLivePose) {
+          const prevX = model.target.x;
+          const prevY = model.target.y;
+          const prevZ = model.target.z;
+          const dtPose = model.lastPoseAt > 0 ? (snapNow - model.lastPoseAt) / 1000 : 0;
+          model.target.set(...actor.feet);
+          if (existing && dtPose >= 0.02 && dtPose <= 1.0 && model.mesh.position.distanceToSquared(model.target) <= 64) {
+            model.emaIntervalSec = model.emaIntervalSec * 0.75 + Math.min(0.45, Math.max(0.05, dtPose)) * 0.25;
+            const vx = (actor.feet[0] - prevX) / dtPose;
+            const vy = (actor.feet[1] - prevY) / dtPose;
+            const vz = (actor.feet[2] - prevZ) / dtPose;
+            if (Math.hypot(vx, vy, vz) < 28) {
+              model.velocity.set(vx, vy, vz);
+            }
+          }
+          model.lastPoseAt = snapNow;
+          model.yaw = THREE.MathUtils.degToRad(-actor.yaw);
+          const { pitchRad, headYawRad } = computeRemoteHeadRotation(
+            actor.pitch ?? 0,
+            actor.head_yaw ?? actor.yaw,
+            actor.yaw,
+          );
+          model.targetPitch = pitchRad;
+          model.targetHeadYaw = headYawRad;
+        }
+        if (!existing || model.mesh.position.distanceToSquared(model.target) > 64) {
           model.mesh.position.copy(model.target);
+          model.velocity.set(0, 0, 0);
           model.currentYaw = model.yaw;
           model.currentPitch = model.targetPitch;
           model.currentHeadYaw = model.targetHeadYaw;
@@ -524,11 +572,22 @@ export class RemoteActors {
       }
     }
     const now = performance.now();
-    const posAlpha = 1 - Math.exp(-20 * dt);
-    const rotAlpha = 1 - Math.exp(-22 * dt);
+    const rotAlpha = 1 - Math.exp(-16 * dt);
+    const predictedTarget = this.point;
     for (const model of this.models.values()) {
       const { x, z } = model.mesh.position;
-      model.mesh.position.lerp(model.target, posAlpha);
+      // Adaptive smoothing + short damped dead-reckoning bridges network lag spikes without stutter.
+      const sincePose = model.lastPoseAt > 0 ? Math.max(0, (now - model.lastPoseAt) / 1000) : 1;
+      const clampedSince = Math.min(0.24, sincePose);
+      const lead = clampedSince * (1 - clampedSince / 0.48);
+      predictedTarget.set(
+        model.target.x + model.velocity.x * lead,
+        model.target.y + model.velocity.y * lead,
+        model.target.z + model.velocity.z * lead,
+      );
+      const adaptiveRate = Math.max(6.5, Math.min(18, 1.15 / Math.max(0.055, model.emaIntervalSec)));
+      const posAlpha = 1 - Math.exp(-adaptiveRate * dt);
+      model.mesh.position.lerp(predictedTarget, posAlpha);
       const actor = model.actor;
       model.currentYaw = lerpAngle(model.currentYaw, model.yaw, rotAlpha);
       model.currentPitch += (model.targetPitch - model.currentPitch) * rotAlpha;

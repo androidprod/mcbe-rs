@@ -616,24 +616,49 @@ fn parse_ws_command(text: &str) -> Result<(Option<Value>, Command), Value> {
 
 async fn send_ws(socket: &mut WebSocket, payload: Value) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Text(payload.to_string().into()))).await,
+        tokio::time::timeout(Duration::from_secs(12), socket.send(Message::Text(payload.to_string().into()))).await,
         Ok(Ok(()))
     )
 }
 
 async fn send_ws_binary(socket: &mut WebSocket, bytes: Vec<u8>) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Binary(bytes.into()))).await,
+        tokio::time::timeout(Duration::from_secs(12), socket.send(Message::Binary(bytes.into()))).await,
         Ok(Ok(()))
     )
 }
 
+fn is_coalescable_input(cmd: &Command) -> bool {
+    matches!(cmd, Command::Drive { .. } | Command::DriveFlight { .. })
+}
+
 async fn socket_loop(mut socket: WebSocket, bot: Controller, binary_mode: bool) {
     let mut events = bot.subscribe();
-    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<(Option<Value>, Command, bool)>(64);
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Value>(32);
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<(Option<Value>, Command, bool)>(128);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Value>(64);
     let worker = tokio::spawn(async move {
-        while let Some((id, cmd, silent)) = cmd_rx.recv().await {
+        let mut pending_next: Option<(Option<Value>, Command, bool)> = None;
+        loop {
+            let Some((mut id, mut cmd, mut silent)) = (match pending_next.take() {
+                Some(item) => Some(item),
+                None => cmd_rx.recv().await,
+            }) else {
+                break;
+            };
+            // Under lag, coalesce queued high-frequency silent Drive/DriveFlight frames so
+            // stale movement commands do not pile up behind the latest input state.
+            if silent && is_coalescable_input(&cmd) {
+                while let Ok(next_item) = cmd_rx.try_recv() {
+                    if next_item.2 && is_coalescable_input(&next_item.1) {
+                        id = next_item.0;
+                        cmd = next_item.1;
+                        silent = next_item.2;
+                    } else {
+                        pending_next = Some(next_item);
+                        break;
+                    }
+                }
+            }
             let mut response = command(State(bot.clone()), Json(cmd)).await.1.0;
             if silent {
                 continue;

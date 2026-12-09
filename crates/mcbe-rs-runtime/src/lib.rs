@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::SocketAddr,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -52,19 +56,106 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// Human-readable MCP tool execution log entry broadcast to `mcbe-rs-stream` overlays.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpLogEntry {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub tool: String,
+    pub label: String,
+    pub detail: String,
+    pub is_read: bool,
+    pub ok: bool,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+const MAX_MCP_LOG_HISTORY: usize = 60;
+
 #[derive(Clone)]
 pub struct Controller {
     tx: mpsc::Sender<Request>,
     events: broadcast::Sender<SessionEventDto>,
+    mcp_logs: Arc<StdMutex<VecDeque<McpLogEntry>>>,
+    mcp_log_tx: broadcast::Sender<McpLogEntry>,
+    mcp_log_seq: Arc<AtomicU64>,
 }
 
 impl Controller {
     /// Start disconnected. Dropping all handles shuts down the owner.
     pub fn start(server: SocketAddr, login: Login) -> Self {
-        let (tx, rx) = mpsc::channel(32);
-        let (events, _) = broadcast::channel(128);
+        // Larger command & event buffers prevent spurious 503/lag drops on high-latency servers.
+        let (tx, rx) = mpsc::channel(256);
+        let (events, _) = broadcast::channel(1024);
+        let (mcp_log_tx, _) = broadcast::channel(128);
         tokio::spawn(owner(rx, events.clone(), server, login));
-        Self { tx, events }
+        Self {
+            tx,
+            events,
+            mcp_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_MCP_LOG_HISTORY))),
+            mcp_log_tx,
+            mcp_log_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Record and broadcast an MCP tool execution log entry for stream overlays and diagnostics.
+    pub fn record_mcp_log(
+        &self,
+        tool: impl Into<String>,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        is_read: bool,
+        ok: bool,
+        duration_ms: u64,
+        error: Option<String>,
+    ) -> McpLogEntry {
+        let id = self.mcp_log_seq.fetch_add(1, Ordering::Relaxed);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let entry = McpLogEntry {
+            id,
+            timestamp_ms,
+            tool: tool.into(),
+            label: label.into(),
+            detail: detail.into(),
+            is_read,
+            ok,
+            duration_ms,
+            error,
+        };
+        if let Ok(mut logs) = self.mcp_logs.lock() {
+            if logs.len() >= MAX_MCP_LOG_HISTORY {
+                logs.pop_front();
+            }
+            logs.push_back(entry.clone());
+        }
+        let _ = self.mcp_log_tx.send(entry.clone());
+        entry
+    }
+
+    /// Return the most recent MCP log entries (oldest -> newest), optionally excluding read-only tools.
+    pub fn recent_mcp_logs(&self, limit: usize, include_reads: bool) -> Vec<McpLogEntry> {
+        let Ok(logs) = self.mcp_logs.lock() else {
+            return Vec::new();
+        };
+        let filtered: Vec<McpLogEntry> = logs
+            .iter()
+            .filter(|e| include_reads || !e.is_read)
+            .cloned()
+            .collect();
+        if filtered.len() <= limit {
+            filtered
+        } else {
+            filtered[filtered.len() - limit..].to_vec()
+        }
+    }
+
+    /// Subscribe to real-time MCP tool execution logs.
+    pub fn subscribe_mcp_logs(&self) -> broadcast::Receiver<McpLogEntry> {
+        self.mcp_log_tx.subscribe()
     }
 
     pub async fn call(&self, cmd: Command) -> Result<Value> {
@@ -279,80 +370,96 @@ impl Controller {
                 let mut last_state = Value::Null;
                 loop {
                     checks += 1;
-                    let matched = match cond.as_str() {
+                    let check_res: Result<bool> = match cond.as_str() {
                         "connected" | "initialized" => {
-                            let st = Box::pin(self.call(Command::Observation)).await?;
-                            let is_conn = st["connected"].as_bool().unwrap_or(false);
-                            let is_init = st["phase"].as_str() == Some("Initialized");
-                            last_state = json!({"connected": is_conn, "phase": st["phase"]});
-                            if cond == "connected" { is_conn } else { is_conn && is_init }
+                            Box::pin(self.call(Command::Observation)).await.map(|st| {
+                                let is_conn = st["connected"].as_bool().unwrap_or(false);
+                                let is_init = st["phase"].as_str() == Some("Initialized");
+                                last_state = json!({"connected": is_conn, "phase": st["phase"]});
+                                if cond == "connected" { is_conn } else { is_conn && is_init }
+                            })
                         }
                         "on_ground" => {
-                            let st = Box::pin(self.call(Command::GetPlayerPosition)).await?;
-                            last_state = st.clone();
-                            st["on_ground"].as_bool().unwrap_or(false)
+                            Box::pin(self.call(Command::GetPlayerPosition)).await.map(|st| {
+                                last_state = st.clone();
+                                st["on_ground"].as_bool().unwrap_or(false)
+                            })
                         }
                         "not_mining" | "mining_idle" => {
-                            let st = Box::pin(self.call(Command::GetActionStatus)).await?;
-                            last_state = st.clone();
-                            st["mining"].is_null()
+                            Box::pin(self.call(Command::GetActionStatus)).await.map(|st| {
+                                last_state = st.clone();
+                                st["mining"].is_null()
+                            })
                         }
                         "navigation_idle" => {
-                            let st = Box::pin(self.call(Command::GetNavigationStatus)).await?;
-                            last_state = st.clone();
-                            !st["active"].as_bool().unwrap_or(false)
+                            Box::pin(self.call(Command::GetNavigationStatus)).await.map(|st| {
+                                last_state = st.clone();
+                                !st["active"].as_bool().unwrap_or(false)
+                            })
                         }
                         "container_open" | "container_closed" => {
-                            let st = Box::pin(self.call(Command::GetContainerContents)).await?;
-                            last_state = st.clone();
-                            let open = st["open"].as_bool().unwrap_or(false);
-                            if cond == "container_open" { open } else { !open }
+                            Box::pin(self.call(Command::GetContainerContents)).await.map(|st| {
+                                last_state = st.clone();
+                                let open = st["open"].as_bool().unwrap_or(false);
+                                if cond == "container_open" { open } else { !open }
+                            })
                         }
                         "item_count_at_least" => {
-                            let st = Box::pin(self.call(Command::GetInventorySummary)).await?;
-                            last_state = st.clone();
-                            let target = item.as_deref().unwrap_or("").to_ascii_lowercase();
-                            let need = u64::from(count.unwrap_or(1));
-                            let total: u64 = st["by_item"]
-                                .as_object()
-                                .map(|map| {
-                                    map.iter()
-                                        .filter(|(name, _)| {
-                                            target.is_empty()
-                                                || name.to_ascii_lowercase().contains(&target)
-                                        })
-                                        .filter_map(|(_, entry)| entry["count"].as_u64())
-                                        .sum()
-                                })
-                                .unwrap_or(0);
-                            total >= need
+                            Box::pin(self.call(Command::GetInventorySummary)).await.map(|st| {
+                                last_state = st.clone();
+                                let target = item.as_deref().unwrap_or("").to_ascii_lowercase();
+                                let need = u64::from(count.unwrap_or(1));
+                                let total: u64 = st["by_item"]
+                                    .as_object()
+                                    .map(|map| {
+                                        map.iter()
+                                            .filter(|(name, _)| {
+                                                target.is_empty()
+                                                    || name.to_ascii_lowercase().contains(&target)
+                                            })
+                                            .filter_map(|(_, entry)| entry["count"].as_u64())
+                                            .sum()
+                                    })
+                                    .unwrap_or(0);
+                                total >= need
+                            })
                         }
                         "health_at_least" | "health_at_most" => {
-                            let st = Box::pin(self.call(Command::GetPlayerVitals)).await?;
-                            last_state = st.clone();
-                            let hp = st["vitals"]["health"].as_f64().unwrap_or(0.0) as f32;
-                            let threshold = value.unwrap_or(10.0);
-                            if cond == "health_at_least" { hp >= threshold } else { hp <= threshold }
+                            Box::pin(self.call(Command::GetPlayerVitals)).await.map(|st| {
+                                last_state = st.clone();
+                                let hp = st["vitals"]["health"].as_f64().unwrap_or(0.0) as f32;
+                                let threshold = value.unwrap_or(10.0);
+                                if cond == "health_at_least" { hp >= threshold } else { hp <= threshold }
+                            })
                         }
                         "near_position" => {
                             let target = position
                                 .context("near_position requires `position: [x, y, z]`")
                                 .context(Failure::Input)?;
-                            let st = Box::pin(self.call(Command::GetPlayerPosition)).await?;
-                            last_state = st.clone();
-                            let max_d = distance.unwrap_or(2.0).max(0.1);
-                            if let Some(arr) = st["feet"].as_array()
-                                && arr.len() == 3
-                            {
-                                let dx = arr[0].as_f64().unwrap_or(0.0) as f32 - target[0];
-                                let dy = arr[1].as_f64().unwrap_or(0.0) as f32 - target[1];
-                                let dz = arr[2].as_f64().unwrap_or(0.0) as f32 - target[2];
-                                (dx * dx + dy * dy + dz * dz).sqrt() <= max_d
-                            } else {
-                                false
-                            }
+                            Box::pin(self.call(Command::GetPlayerPosition)).await.map(|st| {
+                                last_state = st.clone();
+                                let max_d = distance.unwrap_or(2.0).max(0.1);
+                                if let Some(arr) = st["feet"].as_array()
+                                    && arr.len() == 3
+                                {
+                                    let dx = arr[0].as_f64().unwrap_or(0.0) as f32 - target[0];
+                                    let dy = arr[1].as_f64().unwrap_or(0.0) as f32 - target[1];
+                                    let dz = arr[2].as_f64().unwrap_or(0.0) as f32 - target[2];
+                                    (dx * dx + dy * dy + dz * dz).sqrt() <= max_d
+                                } else {
+                                    false
+                                }
+                            })
                         }
-                        _ => false,
+                        _ => Ok(false),
+                    };
+                    let matched = match check_res {
+                        Ok(flag) => flag,
+                        Err(err) => {
+                            // Tolerate transient busy/lag errors while waiting until timeout expires.
+                            last_state = json!({"transient_error": format!("{err:#}")});
+                            false
+                        }
                     };
                     if matched {
                         return Ok(json!({
@@ -380,9 +487,11 @@ impl Controller {
             other => other,
         };
         let (reply, result) = oneshot::channel();
-        self.tx
-            .try_send(Request::Command(cmd, reply))
-            .map_err(|_| anyhow::anyhow!("bot busy or stopped"))
+        tokio::time::timeout(Duration::from_secs(5), self.tx.send(Request::Command(cmd, reply)))
+            .await
+            .map_err(|_| anyhow::anyhow!("bot busy (command queue timed out)"))
+            .context(Failure::Unavailable)?
+            .map_err(|_| anyhow::anyhow!("bot controller stopped"))
             .context(Failure::Unavailable)?;
         result
             .await
@@ -394,10 +503,15 @@ impl Controller {
     pub async fn terrain_snapshot(&self, radius: Option<i32>) -> Result<Option<Value>> {
         let radius = radius.unwrap_or(16).clamp(16, 64);
         let (reply, result) = oneshot::channel();
-        self.tx
-            .try_send(Request::TerrainSnapshot { radius, reply })
-            .map_err(|_| anyhow::anyhow!("bot busy or stopped"))
-            .context(Failure::Unavailable)?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tx.send(Request::TerrainSnapshot { radius, reply }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("bot busy (terrain snapshot queue timed out)"))
+        .context(Failure::Unavailable)?
+        .map_err(|_| anyhow::anyhow!("bot controller stopped"))
+        .context(Failure::Unavailable)?;
         result
             .await
             .context("bot controller stopped")
@@ -3466,13 +3580,26 @@ async fn owner(
         };
         let record_action = !matches!(
             cmd,
-            Command::GetActionResult | Command::GetActionStatus | Command::GetActionHistory { .. }
+            Command::GetActionResult
+                | Command::GetActionStatus
+                | Command::GetActionHistory { .. }
+                | Command::Observation
+                | Command::Status
+                | Command::Terrain
+                | Command::Drive { .. }
+                | Command::DriveFlight { .. }
+                | Command::Ping
+                | Command::ApiInfo
         );
         let is_cancel = matches!(cmd, Command::CancelAction { .. } | Command::CancelAllActions);
-        let op_name = serde_json::to_value(&cmd)
-            .ok()
-            .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| "unknown".to_owned());
+        let op_name = if record_action {
+            serde_json::to_value(&cmd)
+                .ok()
+                .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned())
+        } else {
+            String::new()
+        };
         let started_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

@@ -3,6 +3,7 @@ members = [
     "crates/mcbe-rs-types",
     "crates/mcbe-rs-core",
     "crates/mcbe-rs-runtime",
+    "crates/mcbe-rs-stream",
     "crates/mcbe-rs-api",
     "crates/mcbe-rs-cli",
     "apps/mcbe-rs-desktop/src-tauri",

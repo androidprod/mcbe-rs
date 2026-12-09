@@ -51,3 +51,39 @@ test("wheat grows through eight texture stages without becoming a solid cube", (
     assert.equal(wheat.textures[1], `wheat_stage_${growth}`);
   }
 });
+
+test("glass, stained glass panes, wall torches, lanterns, and campfires resolve textures and states", () => {
+  const clearGlass = resolveBlockVisual("minecraft:glass");
+  assert.equal(clearGlass.faceTextures[2], "glass");
+  assert.equal(clearGlass.alphaTest, true);
+  assert.equal(clearGlass.transparent, false);
+
+  const silverGlass = resolveBlockVisual("minecraft:light_gray_stained_glass");
+  assert.equal(silverGlass.faceTextures[2], "glass_silver");
+  assert.equal(silverGlass.transparent, true);
+  assert.equal(silverGlass.alphaTest, false);
+
+  const bluePane = resolveBlockVisual("minecraft:blue_stained_glass_pane");
+  assert.equal(bluePane.kind, "pane");
+  assert.equal(bluePane.faceTextures[0], "glass_pane_top_blue");
+  assert.equal(bluePane.faceTextures[2], "glass_blue");
+  assert.equal(bluePane.transparent, true);
+
+  const wallTorch = resolveBlockVisual("minecraft:soul_torch", { torch_facing_direction: "east" });
+  assert.equal(wallTorch.kind, "torch");
+  assert.equal(wallTorch.torchFacing, "east");
+  assert.equal(wallTorch.faceTextures[2], "soul_torch");
+  assert.equal(wallTorch.emissive, true);
+
+  const unlitRedstone = resolveBlockVisual("minecraft:unlit_redstone_torch", { torch_facing_direction: "north" });
+  assert.equal(unlitRedstone.faceTextures[2], "redstone_torch_off");
+  assert.equal(unlitRedstone.emissive, false);
+
+  const hangingLantern = resolveBlockVisual("minecraft:soul_lantern", { hanging: true });
+  assert.equal(hangingLantern.faceTextures[2], "soul_lantern");
+  assert.equal(hangingLantern.boxes?.length, 3);
+
+  const unlitCampfire = resolveBlockVisual("minecraft:campfire", { extinguished: true });
+  assert.equal(unlitCampfire.faceTextures[2], "campfire_log");
+  assert.equal(unlitCampfire.emissive, false);
+});

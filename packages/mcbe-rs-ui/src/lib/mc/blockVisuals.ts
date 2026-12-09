@@ -10,7 +10,9 @@ import {
 import type { CollisionBox } from "./physics";
 import { FULL_BLOCK } from "./physics";
 
-export type ResolvedBlockKind = "cube" | "boxes" | "cross" | "crop" | "liquid" | "torch";
+export type ResolvedBlockKind = "cube" | "boxes" | "cross" | "crop" | "liquid" | "torch" | "pane";
+
+export type TorchFacing = "top" | "north" | "south" | "east" | "west";
 
 export type ResolvedBlockVisual = {
   key: string;
@@ -21,6 +23,7 @@ export type ResolvedBlockVisual = {
   faceTextures: readonly [string, string, string, string, string, string];
   pillarAxis: "x" | "y" | "z";
   kind: ResolvedBlockKind;
+  torchFacing?: TorchFacing;
   transparent: boolean;
   alphaTest: boolean;
   emissive: boolean;
@@ -133,6 +136,49 @@ export function normalizeRawBoxes(
   return out;
 }
 
+const BEDROCK_GLASS_COLORS: Record<string, string> = {
+  white: "white",
+  orange: "orange",
+  magenta: "magenta",
+  light_blue: "light_blue",
+  yellow: "yellow",
+  lime: "lime",
+  pink: "pink",
+  gray: "gray",
+  grey: "gray",
+  light_gray: "silver",
+  light_grey: "silver",
+  silver: "silver",
+  cyan: "cyan",
+  purple: "purple",
+  blue: "blue",
+  brown: "brown",
+  green: "green",
+  red: "red",
+  black: "black",
+};
+
+function extractGlassColor(
+  shortName: string,
+  properties: Record<string, unknown> | null | undefined,
+): string | null {
+  const m = shortName.match(/^([a-z_]+)_stained_glass(?:_pane)?$/);
+  if (m && BEDROCK_GLASS_COLORS[m[1]]) return BEDROCK_GLASS_COLORS[m[1]];
+  const propColor = typeof properties?.color === "string" ? properties.color.toLowerCase() : null;
+  if (propColor && BEDROCK_GLASS_COLORS[propColor]) return BEDROCK_GLASS_COLORS[propColor];
+  return null;
+}
+
+function resolveTorchFacing(properties: Record<string, unknown> | null | undefined): TorchFacing {
+  const raw = typeof properties?.torch_facing_direction === "string"
+    ? properties.torch_facing_direction.toLowerCase()
+    : "";
+  if (raw === "north" || raw === "south" || raw === "east" || raw === "west") {
+    return raw;
+  }
+  return "top";
+}
+
 function propertyFallbackBoxes(
   shortName: string,
   properties: Record<string, unknown> | null | undefined,
@@ -155,6 +201,76 @@ function propertyFallbackBoxes(
       properties?.top_slot_bit === true ||
       properties?.top_slot_bit === 1;
     return top ? [[0, 0.5, 0, 1, 1, 1]] : [[0, 0, 0, 1, 0.5, 1]];
+  }
+  if (shortName.endsWith("_pressure_plate") || shortName === "heavy_weighted_pressure_plate" || shortName === "light_weighted_pressure_plate") {
+    return [[1 / 16, 0, 1 / 16, 15 / 16, 1 / 16, 15 / 16]];
+  }
+  if (shortName.endsWith("_button")) {
+    const dir = typeof properties?.facing_direction === "number" ? properties.facing_direction : 1;
+    if (dir === 0) return [[5 / 16, 14 / 16, 6 / 16, 11 / 16, 1, 10 / 16]];
+    if (dir === 2) return [[5 / 16, 6 / 16, 14 / 16, 11 / 16, 10 / 16, 1]];
+    if (dir === 3) return [[5 / 16, 6 / 16, 0, 11 / 16, 10 / 16, 2 / 16]];
+    if (dir === 4) return [[14 / 16, 6 / 16, 5 / 16, 1, 10 / 16, 11 / 16]];
+    if (dir === 5) return [[0, 6 / 16, 5 / 16, 2 / 16, 10 / 16, 11 / 16]];
+    return [[5 / 16, 0, 6 / 16, 11 / 16, 2 / 16, 10 / 16]];
+  }
+  if (shortName === "enchanting_table") {
+    return [[0, 0, 0, 1, 12 / 16, 1]];
+  }
+  if (shortName === "campfire" || shortName === "soul_campfire") {
+    return [[0, 0, 0, 1, 7 / 16, 1]];
+  }
+  if (shortName.endsWith("_repeater") || shortName.endsWith("_comparator")) {
+    return [[0, 0, 0, 1, 2 / 16, 1]];
+  }
+  if (shortName === "rail" || shortName === "golden_rail" || shortName === "detector_rail" || shortName === "activator_rail") {
+    return [[0, 0, 0, 1, 1 / 16, 1]];
+  }
+  if (shortName === "lantern" || shortName === "soul_lantern") {
+    const hanging = properties?.hanging === true || properties?.hanging === 1;
+    return hanging
+      ? [
+          [5 / 16, 1 / 16, 5 / 16, 11 / 16, 8 / 16, 11 / 16],
+          [6 / 16, 8 / 16, 6 / 16, 10 / 16, 10 / 16, 10 / 16],
+          [7.5 / 16, 10 / 16, 7.5 / 16, 8.5 / 16, 1, 8.5 / 16],
+        ]
+      : [
+          [5 / 16, 0, 5 / 16, 11 / 16, 7 / 16, 11 / 16],
+          [6 / 16, 7 / 16, 6 / 16, 10 / 16, 9 / 16, 10 / 16],
+        ];
+  }
+  if (shortName === "ladder") {
+    const dir = typeof properties?.facing_direction === "number" ? properties.facing_direction : 2;
+    if (dir === 2) return [[0, 0, 15 / 16, 1, 1, 1]];
+    if (dir === 3) return [[0, 0, 0, 1, 1, 1 / 16]];
+    if (dir === 4) return [[15 / 16, 0, 0, 1, 1, 1]];
+    if (dir === 5) return [[0, 0, 0, 1 / 16, 1, 1]];
+    return [[0, 0, 15 / 16, 1, 1, 1]];
+  }
+  if (shortName === "chain") {
+    const axis = properties?.pillar_axis;
+    if (axis === "x") return [[0, 6.5 / 16, 6.5 / 16, 1, 9.5 / 16, 9.5 / 16]];
+    if (axis === "z") return [[6.5 / 16, 6.5 / 16, 0, 9.5 / 16, 9.5 / 16, 1]];
+    return [[6.5 / 16, 0, 6.5 / 16, 9.5 / 16, 1, 9.5 / 16]];
+  }
+  if (shortName === "end_rod" || shortName === "lightning_rod") {
+    const dir = typeof properties?.facing_direction === "number" ? properties.facing_direction : 1;
+    if (dir === 2 || dir === 3) return [[6 / 16, 6 / 16, 0, 10 / 16, 10 / 16, 1]];
+    if (dir === 4 || dir === 5) return [[0, 6 / 16, 6 / 16, 1, 10 / 16, 10 / 16]];
+    return [[6 / 16, 0, 6 / 16, 10 / 16, 1, 10 / 16]];
+  }
+  if (shortName.endsWith("_fence") && !shortName.endsWith("_fence_gate")) {
+    return [[6 / 16, 0, 6 / 16, 10 / 16, 1, 10 / 16]];
+  }
+  if (shortName.endsWith("_wall")) {
+    return [[4 / 16, 0, 4 / 16, 12 / 16, 1, 12 / 16]];
+  }
+  if (shortName === "anvil") {
+    return [
+      [2 / 16, 0, 2 / 16, 14 / 16, 4 / 16, 14 / 16],
+      [4 / 16, 4 / 16, 3 / 16, 12 / 16, 10 / 16, 13 / 16],
+      [0, 10 / 16, 3 / 16, 1, 1, 13 / 16],
+    ];
   }
   return null;
 }
@@ -351,17 +467,176 @@ export function resolveBlockVisual(
     }
   }
 
+  let overrideKind: ResolvedBlockKind | null = null;
+  let torchFacing: TorchFacing | undefined;
+  let overrideTransparent: boolean | null = null;
+  let overrideAlphaTest: boolean | null = null;
+  let overrideEmissive: boolean | null = null;
+
+  if (shortName === "glass" || shortName === "tinted_glass" || shortName === "stained_glass" || shortName.endsWith("_stained_glass")) {
+    const color = extractGlassColor(shortName, properties);
+    if (shortName === "tinted_glass") {
+      faceTextures.fill("tinted_glass");
+      overrideTransparent = true;
+      overrideAlphaTest = false;
+    } else if (color) {
+      faceTextures.fill(`glass_${color}`);
+      overrideTransparent = true;
+      overrideAlphaTest = false;
+    } else {
+      faceTextures.fill("glass");
+      overrideTransparent = false;
+      overrideAlphaTest = true;
+    }
+  } else if (
+    shortName === "glass_pane" ||
+    shortName === "stained_glass_pane" ||
+    shortName.endsWith("_stained_glass_pane") ||
+    shortName === "iron_bars"
+  ) {
+    overrideKind = "pane";
+    if (shortName === "iron_bars") {
+      faceTextures.fill("iron_bars");
+      overrideTransparent = false;
+      overrideAlphaTest = true;
+    } else {
+      const color = extractGlassColor(shortName, properties);
+      const topTex = color ? `glass_pane_top_${color}` : "glass_pane_top";
+      const sideTex = color ? `glass_${color}` : "glass";
+      faceTextures[0] = topTex;
+      faceTextures[1] = topTex;
+      faceTextures.fill(sideTex, 2);
+      if (color) {
+        overrideTransparent = true;
+        overrideAlphaTest = false;
+      } else {
+        overrideTransparent = false;
+        overrideAlphaTest = true;
+      }
+    }
+  } else if (
+    shortName === "torch" ||
+    shortName === "soul_torch" ||
+    shortName === "redstone_torch" ||
+    shortName === "unlit_redstone_torch" ||
+    shortName.includes("_torch")
+  ) {
+    overrideKind = "torch";
+    torchFacing = resolveTorchFacing(properties);
+    const tex =
+      shortName === "soul_torch"
+        ? "soul_torch"
+        : shortName === "unlit_redstone_torch"
+          ? "redstone_torch_off"
+          : shortName === "redstone_torch"
+            ? "redstone_torch_on"
+            : "torch_on";
+    faceTextures.fill(tex);
+    overrideTransparent = false;
+    overrideAlphaTest = true;
+    overrideEmissive = shortName !== "unlit_redstone_torch";
+  } else if (shortName === "lantern" || shortName === "soul_lantern") {
+    const tex = shortName === "soul_lantern" ? "soul_lantern" : "lantern";
+    faceTextures.fill(tex);
+    overrideAlphaTest = true;
+    overrideEmissive = true;
+  } else if (shortName === "ladder") {
+    faceTextures.fill("ladder");
+    overrideAlphaTest = true;
+  } else if (shortName === "chain") {
+    faceTextures.fill("chain1");
+    overrideAlphaTest = true;
+  } else if (shortName === "end_rod" || shortName === "lightning_rod") {
+    faceTextures.fill(shortName);
+    overrideAlphaTest = true;
+    if (shortName === "end_rod") overrideEmissive = true;
+  } else if (shortName === "campfire" || shortName === "soul_campfire") {
+    const extinguished = properties?.extinguished === true || properties?.extinguished === 1;
+    const isSoul = shortName === "soul_campfire";
+    const sideTex = extinguished
+      ? "campfire_log"
+      : isSoul
+        ? "soul_campfire_log_lit"
+        : "campfire_log_lit";
+    faceTextures.fill(sideTex);
+    faceTextures[1] = "campfire_log";
+    overrideAlphaTest = true;
+    overrideEmissive = !extinguished;
+  } else if (
+    shortName === "rail" ||
+    shortName === "golden_rail" ||
+    shortName === "detector_rail" ||
+    shortName === "activator_rail"
+  ) {
+    const powered = properties?.rail_data_bit === true || properties?.rail_data_bit === 1;
+    const dir = typeof properties?.rail_direction === "number" ? properties.rail_direction : 0;
+    const tex =
+      shortName === "golden_rail"
+        ? powered
+          ? "rail_golden_powered"
+          : "rail_golden"
+        : shortName === "detector_rail"
+          ? powered
+            ? "rail_detector_powered"
+            : "rail_detector"
+          : shortName === "activator_rail"
+            ? powered
+              ? "rail_activator_powered"
+              : "rail_activator"
+            : dir >= 6
+              ? "rail_normal_turned"
+              : "rail_normal";
+    faceTextures.fill(tex);
+    overrideAlphaTest = true;
+  } else if (shortName === "powered_repeater" || shortName === "unpowered_repeater") {
+    const tex = shortName === "powered_repeater" ? "repeater_on" : "repeater_off";
+    faceTextures[0] = tex;
+    faceTextures[1] = "stone_slab_top";
+    faceTextures.fill("stone_slab_side", 2);
+  } else if (shortName === "powered_comparator" || shortName === "unpowered_comparator") {
+    const tex = shortName === "powered_comparator" ? "comparator_on" : "comparator_off";
+    faceTextures[0] = tex;
+    faceTextures[1] = "stone_slab_top";
+    faceTextures.fill("stone_slab_side", 2);
+  } else if (shortName === "enchanting_table") {
+    faceTextures[0] = "enchanting_table_top";
+    faceTextures[1] = "enchanting_table_bottom";
+    faceTextures.fill("enchanting_table_side", 2);
+  } else if (shortName === "cauldron" || shortName === "lava_cauldron") {
+    faceTextures[0] = "cauldron_top";
+    faceTextures[1] = "cauldron_bottom";
+    faceTextures.fill("cauldron_side", 2);
+  } else if (shortName === "hopper") {
+    faceTextures[0] = "hopper_top";
+    faceTextures[1] = "hopper_outside";
+    faceTextures.fill("hopper_outside", 2);
+  } else if (shortName === "anvil") {
+    const dmg = typeof properties?.damage === "string" ? properties.damage : "undamaged";
+    faceTextures[0] =
+      dmg === "very_damaged"
+        ? "anvil_top_damaged_2"
+        : dmg === "slightly_damaged"
+          ? "anvil_top_damaged_1"
+          : "anvil_top_damaged_0";
+    faceTextures.fill("anvil_base", 1);
+  }
+
   const baseKind =
-    materialDef
+    overrideKind ??
+    (materialDef
       ? materialDef.renderKind === "cross" ||
         materialDef.renderKind === "liquid" ||
         materialDef.renderKind === "torch"
         ? materialDef.renderKind
         : "cube"
-      : catalogSpec?.[3] ?? "cube";
+      : catalogSpec?.[3] ?? "cube");
 
   const kind: ResolvedBlockKind =
-    baseKind === "cross" || baseKind === "crop" || baseKind === "liquid" || baseKind === "torch"
+    baseKind === "cross" ||
+    baseKind === "crop" ||
+    baseKind === "liquid" ||
+    baseKind === "torch" ||
+    baseKind === "pane"
       ? baseKind
       : normalizedBoxes
         ? "boxes"
@@ -370,17 +645,29 @@ export function resolveBlockVisual(
   const isDoorOrTrapdoor =
     shortName.endsWith("_door") || shortName === "trapdoor" || shortName.endsWith("_trapdoor");
   const flags = catalogSpec?.[4] ?? 0;
-  const transparent = isDoorOrTrapdoor
-    ? true
-    : materialDef
-      ? Boolean(materialDef.transparent)
-      : (flags & 1) !== 0;
-  const alphaTest = isDoorOrTrapdoor
-    ? true
-    : materialDef
-      ? Boolean(materialDef.alphaTest)
-      : (flags & 2) !== 0;
-  const emissive = (flags & 4) !== 0 || shortName.includes("glowstone") || shortName.includes("sea_lantern") || shortName.includes("shroomlight");
+  const transparent =
+    overrideTransparent !== null
+      ? overrideTransparent
+      : isDoorOrTrapdoor
+        ? true
+        : materialDef
+          ? Boolean(materialDef.transparent)
+          : (flags & 1) !== 0;
+  const alphaTest =
+    overrideAlphaTest !== null
+      ? overrideAlphaTest
+      : isDoorOrTrapdoor
+        ? true
+        : materialDef
+          ? Boolean(materialDef.alphaTest)
+          : (flags & 2) !== 0;
+  const emissive =
+    overrideEmissive !== null
+      ? overrideEmissive
+      : (flags & 4) !== 0 ||
+        shortName.includes("glowstone") ||
+        shortName.includes("sea_lantern") ||
+        shortName.includes("shroomlight");
   const tint = materialDef?.tint ?? catalogSpec?.[5] ?? null;
   const sound: SoundType = materialDef?.soundType ?? catalogSpec?.[6] ?? legacyDef?.soundType ?? "stone";
 
@@ -402,7 +689,7 @@ export function resolveBlockVisual(
         .join(";")
     : "full";
 
-  const key = `${shortName}|${kind}|${faceTextures.join(",")}|${pillarAxis}|${transparent ? 1 : 0}${alphaTest ? 1 : 0}${emissive ? 1 : 0}|${tint ? tint.join(",") : "-"}|${boxKey}`;
+  const key = `${shortName}|${kind}|${torchFacing ?? ""}|${faceTextures.join(",")}|${pillarAxis}|${transparent ? 1 : 0}${alphaTest ? 1 : 0}${emissive ? 1 : 0}|${tint ? tint.join(",") : "-"}|${boxKey}`;
 
   return {
     key,
@@ -412,6 +699,7 @@ export function resolveBlockVisual(
     faceTextures,
     pillarAxis,
     kind,
+    torchFacing,
     transparent,
     alphaTest,
     emissive,

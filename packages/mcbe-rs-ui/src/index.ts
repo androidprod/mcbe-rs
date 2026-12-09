@@ -4,6 +4,8 @@ export {
   type ConnectionMode,
   type ConnectionSettings,
 } from "./components/MinecraftGame";
+export { StreamControlPanel } from "./components/StreamControlPanel";
+export { StreamViewport } from "./components/StreamViewport";
 export {
   OreButton,
   OrePanel,

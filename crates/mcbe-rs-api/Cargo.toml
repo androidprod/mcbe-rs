@@ -15,6 +15,7 @@ rust-embed = "8"
 tower-http = { version = "0.6", features = ["fs"] }
 mcbe-rs-core = { path = "../mcbe-rs-core" }
 mcbe-rs-runtime = { path = "../mcbe-rs-runtime" }
+mcbe-rs-stream = { path = "../mcbe-rs-stream" }
 mcbe-rs-types = { path = "../mcbe-rs-types" }
 serde.workspace = true
 serde_json.workspace = true

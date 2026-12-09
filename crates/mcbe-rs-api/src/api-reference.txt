@@ -1,10 +1,10 @@
 mcbe-rs-api — HTTP and WebSocket control for one Bedrock session
 
 USAGE
-  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online) [--no-auth]
-  mcbe-rs-api mcp   <bedrock-ip:port> (--offline <name> | --online) [--no-auth]
+  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online) [--no-auth] [--stream] [--stream-port <port>]
+  mcbe-rs-api mcp   <bedrock-ip:port> (--offline <name> | --online) [--no-auth] [--stream] [--stream-port <port>]
   mcbe-rs-api mcp --stdio [--no-auth]
-  mcbe-rs-api mcp --stdio <bedrock-ip:port> (--offline <name> | --online)
+  mcbe-rs-api mcp --stdio <bedrock-ip:port> (--offline <name> | --online) [--stream] [--stream-port <port>]
   mcbe-rs-api -h | --help
 
   Both serve and mcp start disconnected; call connect to log in to the configured
@@ -14,6 +14,8 @@ USAGE
   an already running API instance. The target/login form owns one in-process
   Controller and routes MCP tools directly, avoiding the local WS/HTTP proxy hop.
   --no-auth (or MCBE_API_NO_AUTH=1) bypasses token auth on loopback endpoints.
+  --stream (or MCBE_STREAM=1) starts mcbe-rs-stream on 127.0.0.1:8788 (or MCBE_STREAM_BIND / --stream-port)
+  serving the OBS streaming control panel (/) and OBS Browser Source viewport (/view).
 
 CONNECTION AND AUTHENTICATION
   MCBE_API_BIND defaults to 127.0.0.1:8787 and only accepts loopback addresses.

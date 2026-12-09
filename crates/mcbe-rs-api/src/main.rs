@@ -52,7 +52,43 @@ async fn main() -> Result<()> {
     let no_auth_env = std::env::var("MCBE_API_NO_AUTH")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let no_auth = no_auth_flag || no_auth_env;
-    let cmd_args: Vec<String> = args.into_iter().filter(|arg| arg != "--no-auth").collect();
+
+    let mut stream_enabled = std::env::var("MCBE_STREAM")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let mut stream_addr: SocketAddr = std::env::var("MCBE_STREAM_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8788".into())
+        .parse()
+        .context("MCBE_STREAM_BIND must be a valid IP:port")?;
+    ensure!(
+        stream_addr.ip().is_loopback(),
+        "MCBE_STREAM_BIND must be a loopback address"
+    );
+
+    let mut cmd_args: Vec<String> = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--no-auth" {
+            continue;
+        }
+        if arg == "--stream" {
+            stream_enabled = true;
+            continue;
+        }
+        if arg == "--stream-port" {
+            let port_str = iter.next().context("--stream-port requires a port number")?;
+            let port: u16 = port_str.parse().context("--stream-port must be a valid u16 port")?;
+            stream_addr.set_port(port);
+            stream_enabled = true;
+            continue;
+        }
+        if let Some(port_str) = arg.strip_prefix("--stream-port=") {
+            let port: u16 = port_str.parse().context("--stream-port must be a valid u16 port")?;
+            stream_addr.set_port(port);
+            stream_enabled = true;
+            continue;
+        }
+        cmd_args.push(arg);
+    }
     if let [mode, flag, target, auth_flag, name] = cmd_args.as_slice()
         && mode == "mcp"
         && flag == "--stdio"
@@ -61,14 +97,26 @@ async fn main() -> Result<()> {
     {
         let server = target.parse().context("use Bedrock IP:port")?;
         let controller = Controller::start(server, Login::Offline(name.clone()));
+        let stream_task = stream_enabled.then(|| {
+            let stream_bot = controller.clone();
+            tokio::spawn(async move {
+                if let Err(err) = mcbe_rs_stream::serve(stream_bot, stream_addr).await {
+                    eprintln!("mcbe-rs-stream error: {err:#}");
+                }
+            })
+        });
         let ctrl_bot = controller.clone();
-        return tokio::select! {
+        let res = tokio::select! {
             res = mcp::stdio_direct(controller) => res,
             _ = shutdown_signal() => {
                 disconnect_with_timeout(&ctrl_bot).await;
                 Ok(())
             }
         };
+        if let Some(task) = stream_task {
+            task.abort();
+        }
+        return res;
     }
     if let [mode, flag, target, auth_flag] = cmd_args.as_slice()
         && mode == "mcp"
@@ -77,14 +125,26 @@ async fn main() -> Result<()> {
     {
         let server = target.parse().context("use Bedrock IP:port")?;
         let controller = Controller::start(server, Login::CachedOnline);
+        let stream_task = stream_enabled.then(|| {
+            let stream_bot = controller.clone();
+            tokio::spawn(async move {
+                if let Err(err) = mcbe_rs_stream::serve(stream_bot, stream_addr).await {
+                    eprintln!("mcbe-rs-stream error: {err:#}");
+                }
+            })
+        });
         let ctrl_bot = controller.clone();
-        return tokio::select! {
+        let res = tokio::select! {
             res = mcp::stdio_direct(controller) => res,
             _ = shutdown_signal() => {
                 disconnect_with_timeout(&ctrl_bot).await;
                 Ok(())
             }
         };
+        if let Some(task) = stream_task {
+            task.abort();
+        }
+        return res;
     }
     let token = if no_auth {
         None
@@ -126,16 +186,30 @@ async fn main() -> Result<()> {
         eprintln!("mcbe-rs-api listening on http://{bound} (MCP: http://{bound}/mcp)");
     }
     let server_bot = bot.clone();
+    let stream_task = stream_enabled.then(|| {
+        let stream_bot = bot.clone();
+        tokio::spawn(async move {
+            if let Err(err) = mcbe_rs_stream::serve(stream_bot, stream_addr).await {
+                eprintln!("mcbe-rs-stream error: {err:#}");
+            }
+        })
+    });
     let mut server = tokio::spawn(async move {
         axum::serve(listener, web::router_with_auth(server_bot, token)).await
     });
     tokio::select! {
         res = &mut server => {
+            if let Some(task) = stream_task {
+                task.abort();
+            }
             res.context("API server task failed")??;
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal() => {
             eprintln!("\nShutting down mcbe-rs-api...");
             disconnect_with_timeout(&bot).await;
+            if let Some(task) = stream_task {
+                task.abort();
+            }
             server.abort();
         }
     }

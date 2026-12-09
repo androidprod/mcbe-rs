@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { isLiquidBlockName } from "./blockVisuals";
+import { isLiquidBlockName, type TorchFacing } from "./blockVisuals";
 import type { VoxelWorld } from "./world";
 import type { CollisionBox, Hit } from "./physics";
 import { ParticleManager } from "./particles";
@@ -53,7 +53,103 @@ const FACES: Face[] = [
 const SIDE_UVS = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
 const DEFAULT_UNIT_BOX: CollisionBox = [0, 0, 0, 1, 1, 1];
 const FULL_BOX_LIST: readonly CollisionBox[] = [DEFAULT_UNIT_BOX];
-const TORCH_BOX_LIST: readonly CollisionBox[] = [[0.4375, 0, 0.4375, 0.5625, 0.625, 0.5625]];
+
+// Exact 2x10 px torch texture region inside 16x16 torch_on / soul_torch / redstone_torch textures
+const TORCH_SIDE_UVS = [
+  [7 / 16, 0],
+  [9 / 16, 0],
+  [9 / 16, 10 / 16],
+  [7 / 16, 10 / 16],
+] as const;
+const TORCH_TOP_UVS = [
+  [7 / 16, 10 / 16],
+  [9 / 16, 10 / 16],
+  [9 / 16, 8 / 16],
+  [7 / 16, 8 / 16],
+] as const;
+
+function pushTorchGeometry(
+  bucket: Bucket,
+  x: number,
+  y: number,
+  z: number,
+  facing: TorchFacing,
+  tr: number,
+  tg: number,
+  tb: number,
+  emitQuad: (
+    b: Bucket,
+    corners: [number, number, number][],
+    normal: [number, number, number],
+    uvs: readonly (readonly [number, number])[],
+    r: number,
+    g: number,
+    bl: number,
+  ) => void,
+) {
+  const half = 1 / 16; // 2/16 wide stick
+  const h = 10 / 16;   // 10/16 tall stick
+  // Bedrock torch_facing_direction points away from the supporting wall.
+  let baseX = 0.5;
+  let baseY = 0;
+  let baseZ = 0.5;
+  let tiltX = 0;
+  let tiltZ = 0;
+  const tilt = 0.4; // ~23 deg wall angle
+  if (facing === "east") {
+    baseX = 0.14;
+    baseY = 0.2;
+    tiltZ = -tilt;
+  } else if (facing === "west") {
+    baseX = 0.86;
+    baseY = 0.2;
+    tiltZ = tilt;
+  } else if (facing === "south") {
+    baseZ = 0.14;
+    baseY = 0.2;
+    tiltX = tilt;
+  } else if (facing === "north") {
+    baseZ = 0.86;
+    baseY = 0.2;
+    tiltX = -tilt;
+  }
+
+  const cosX = Math.cos(tiltX);
+  const sinX = Math.sin(tiltX);
+  const cosZ = Math.cos(tiltZ);
+  const sinZ = Math.sin(tiltZ);
+  const xform = (lx: number, ly: number, lz: number): [number, number, number] => {
+    // Rotate around Z then X around local pivot (0, 0, 0)
+    const rx = lx * cosZ - ly * sinZ;
+    const ry1 = lx * sinZ + ly * cosZ;
+    const ry = ry1 * cosX - lz * sinX;
+    const rz = ry1 * sinX + lz * cosX;
+    return [x + baseX + rx, y + baseY + ry, z + baseZ + rz];
+  };
+
+  for (let faceIdx = 0; faceIdx < FACES.length; faceIdx++) {
+    if (faceIdx === 1) continue; // bottom hidden against floor/wall
+    const face = FACES[faceIdx]!;
+    const corners: [number, number, number][] = face.corners.map(([cx, cy, cz]) =>
+      xform(cx ? half : -half, cy ? h : 0, cz ? half : -half),
+    );
+    const uvs = faceIdx === 0 ? TORCH_TOP_UVS : TORCH_SIDE_UVS;
+    emitQuad(bucket, corners, face.dir, uvs, tr * face.shade, tg * face.shade, tb * face.shade);
+  }
+}
+
+function canPaneConnectTo(world: VoxelWorld, x: number, y: number, z: number): boolean {
+  if (world.isOpaqueFullCube(x, y, z)) return true;
+  const v = world.visualAt(x, y, z);
+  if (v.name === "air") return false;
+  return (
+    v.kind === "pane" ||
+    v.name === "glass" ||
+    v.name === "tinted_glass" ||
+    v.name.endsWith("_stained_glass") ||
+    v.name.endsWith("_wall")
+  );
+}
 
 function subBoxUVs(
   faceIndex: number,
@@ -150,17 +246,28 @@ function makeMaterialFromSpec(spec: MaterialSpec): THREE.MeshLambertMaterial {
   const tex = spec.texture;
   const isWater = spec.liquid === "water";
   const isLava = spec.liquid === "lava";
-  const isClearGlass = tex === "glass";
-  const isGlass = isClearGlass || tex.startsWith("glass_");
-  const opacity = isWater ? 0.78 : isClearGlass ? 0.45 : isGlass ? 0.72 : 1;
+  const isClearGlass = tex === "glass" || tex === "glass_pane_top";
+  const isTintedGlass = tex === "tinted_glass";
+  const isStainedGlass =
+    isTintedGlass ||
+    (tex.startsWith("glass_") && tex !== "glass_pane_top");
+  const isTranslucent = isWater || isStainedGlass || (spec.transparent && !spec.alphaTest);
+  const opacity = isWater
+    ? 0.78
+    : isTintedGlass
+      ? 0.78
+      : isStainedGlass
+        ? 0.72
+        : 1;
+  const alphaTest = isTranslucent ? 0 : spec.alphaTest || isClearGlass ? 0.5 : 0;
   const mat = new THREE.MeshLambertMaterial({
     color: new THREE.Color(isWater ? 0x3b76d4 : isLava ? 0xe85a1c : 0xcfcfcf),
     vertexColors: true,
-    transparent: spec.transparent || isWater || isGlass,
+    transparent: isTranslucent,
     opacity,
-    alphaTest: spec.alphaTest || spec.doubleSide ? 0.5 : 0,
-    depthWrite: !(isWater || isGlass),
-    side: spec.doubleSide || spec.transparent || spec.alphaTest ? THREE.DoubleSide : THREE.FrontSide,
+    alphaTest,
+    depthWrite: !isTranslucent,
+    side: spec.doubleSide || isTranslucent || alphaTest > 0 ? THREE.DoubleSide : THREE.FrontSide,
     emissive: isLava
       ? new THREE.Color(0xd04010)
       : spec.emissive
@@ -521,12 +628,71 @@ export class WorldRenderer {
               g,
               bl,
             );
+          } else if (visual.kind === "torch") {
+            const b = ensure({
+              texture: visual.faceTextures[2] || visual.textures[1] || "torch_on",
+              transparent: false,
+              alphaTest: true,
+              emissive: visual.emissive,
+              doubleSide: true,
+              liquid: null,
+            });
+            pushTorchGeometry(b, x, y, z, visual.torchFacing ?? "top", tr, tg, tb, pushQuad);
+          } else if (visual.kind === "pane") {
+            const p0 = 7 / 16;
+            const p1 = 9 / 16;
+            const connN = canPaneConnectTo(world, x, y, z - 1);
+            const connS = canPaneConnectTo(world, x, y, z + 1);
+            const connE = canPaneConnectTo(world, x + 1, y, z);
+            const connW = canPaneConnectTo(world, x - 1, y, z);
+            const paneBoxes: CollisionBox[] = [];
+            if (!connN && !connS && !connE && !connW) {
+              paneBoxes.push([p0, 0, p0, p1, 1, p1]);
+            } else {
+              if (connN || connS) {
+                paneBoxes.push([p0, 0, connN ? 0 : p0, p1, 1, connS ? 1 : p1]);
+              }
+              if (connE || connW) {
+                paneBoxes.push([connW ? 0 : p0, 0, p0, connE ? 1 : p1, 1, p1]);
+              }
+            }
+            const doubleSide = visual.transparent || visual.alphaTest;
+            for (const [x0, y0, z0, x1, y1, z1] of paneBoxes) {
+              for (let faceIdx = 0; faceIdx < FACES.length; faceIdx++) {
+                const face = FACES[faceIdx]!;
+                const [dx, dy, dz] = face.dir;
+                const neighborVisual = world.visualAt(x + dx, y + dy, z + dz);
+                // Cull shared top/bottom seam between vertically stacked panes of the same kind
+                if ((faceIdx === 0 || faceIdx === 1) && neighborVisual.name === visual.name) continue;
+                const b = ensure({
+                  texture: visual.faceTextures[faceIdx] || visual.textures[1],
+                  transparent: visual.transparent,
+                  alphaTest: visual.alphaTest,
+                  emissive: visual.emissive,
+                  doubleSide,
+                  liquid: null,
+                });
+                const uvs = subBoxUVs(faceIdx, x0, y0, z0, x1, y1, z1);
+                const corners: [number, number, number][] = face.corners.map(([cx, cy, cz]) => [
+                  x + (cx === 0 ? x0 : x1),
+                  y + (cy === 0 ? y0 : y1),
+                  z + (cz === 0 ? z0 : z1),
+                ]);
+                pushQuad(
+                  b,
+                  corners,
+                  face.dir,
+                  uvs,
+                  tr * face.shade,
+                  tg * face.shade,
+                  tb * face.shade,
+                );
+              }
+            }
           } else {
             const liquidKind = isLiquidBlockName(visual.name);
             let boxes: readonly CollisionBox[];
-            if (visual.kind === "torch") {
-              boxes = TORCH_BOX_LIST;
-            } else if (visual.kind === "liquid") {
+            if (visual.kind === "liquid") {
               const above = world.visualAt(x, y + 1, z);
               const aboveSame =
                 isLiquidBlockName(above.name) === liquidKind ||
@@ -538,8 +704,7 @@ export class WorldRenderer {
               boxes = FULL_BOX_LIST;
             }
 
-            const doubleSide =
-              visual.kind === "torch" || visual.transparent || visual.alphaTest;
+            const doubleSide = visual.transparent || visual.alphaTest;
 
             for (const [x0, y0, z0, x1, y1, z1] of boxes) {
               const isFull =
@@ -563,7 +728,7 @@ export class WorldRenderer {
                     (world.isWaterloggedAt(x + dx, y + dy, z + dz) ? "water" : null);
                   if (neighborLiquid === liquidKind) continue;
                 }
-                if (visual.transparent && neighborVisual.name === visual.name) continue;
+                if ((visual.transparent || visual.name === "glass") && neighborVisual.name === visual.name) continue;
 
                 const b = ensure({
                   texture: visual.faceTextures[faceIdx] || visual.textures[1],
