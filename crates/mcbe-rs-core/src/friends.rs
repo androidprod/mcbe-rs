@@ -537,7 +537,7 @@ async fn join_mpsd_handle_with_rta(
     services: &mut Minecraft,
     handle: Uuid,
     timeout: Duration,
-) -> Result<JoinHandle<()>> {
+) -> Result<(JoinHandle<()>, Option<String>)> {
     let mut key_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut key_bytes);
     let ws_key = STANDARD.encode(key_bytes);
@@ -637,28 +637,35 @@ async fn join_mpsd_handle_with_rta(
 
     // Wait briefly for the friend host to admit our XUID by publishing an admission nonce
     // into MPSD `properties.custom.nonces[our_xuid]` (notified via RTA SessionsChanged).
+    let mut admission_nonce: Option<String> = None;
     if let Some(mut session) = joined_session {
         let our_xuid = services
             .xbox_authorization()
             .await
             .map(|a| a.xuid().to_owned())
             .unwrap_or_default();
-        let has_nonce = |s: &bedrock_services::xbox::mpsd::Session, xuid: &str| -> bool {
-            if xuid.is_empty() {
-                return false;
+        let extract_nonce = |s: &bedrock_services::xbox::mpsd::Session, xuid: &str| -> Option<String> {
+            let custom = s.description().properties.as_ref()?.custom.as_ref()?;
+            if !xuid.is_empty() {
+                if let Some(v) = custom
+                    .get("nonces")
+                    .and_then(|n| n.get(xuid))
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                {
+                    return Some(v.to_owned());
+                }
             }
-            s.description()
-                .properties
-                .as_ref()
-                .and_then(|p| p.custom.as_ref())
-                .and_then(|c| c.get("nonces"))
-                .and_then(|n| n.get(xuid))
+            custom
+                .get("nonce")
                 .and_then(Value::as_str)
-                .is_some_and(|v| !v.is_empty())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
         };
-        if !our_xuid.is_empty() && !has_nonce(&session, &our_xuid) {
+        admission_nonce = extract_nonce(&session, &our_xuid);
+        if admission_nonce.is_none() && !our_xuid.is_empty() {
             eprintln!("[friend-join] [1/6] Waiting for host MPSD admission nonce...");
-            let admit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let admit_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
             while tokio::time::Instant::now() < admit_deadline {
                 match tokio::time::timeout(Duration::from_millis(600), ws.next()).await {
                     Ok(Some(Ok(WsMessage::Text(text)))) => {
@@ -668,9 +675,11 @@ async fn join_mpsd_handle_with_rta(
                             let changed = events
                                 .iter()
                                 .any(|e| matches!(e, rta::Event::SessionsChanged { .. }));
-                            if changed && services.mpsd().sync(&mut session).await.is_ok() && has_nonce(&session, &our_xuid) {
-                                eprintln!("[friend-join] [1/6] Host published admission nonce!");
-                                break;
+                            if changed && services.mpsd().sync(&mut session).await.is_ok() {
+                                if let Some(n) = extract_nonce(&session, &our_xuid) {
+                                    admission_nonce = Some(n);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -680,15 +689,28 @@ async fn join_mpsd_handle_with_rta(
                     Ok(Some(Ok(_))) => {}
                     Ok(_) => break,
                     Err(_) => {
-                        if services.mpsd().sync(&mut session).await.is_ok()
-                            && has_nonce(&session, &our_xuid)
-                        {
-                            eprintln!("[friend-join] [1/6] Host published admission nonce!");
-                            break;
+                        if services.mpsd().sync(&mut session).await.is_ok() {
+                            if let Some(n) = extract_nonce(&session, &our_xuid) {
+                                admission_nonce = Some(n);
+                                break;
+                            }
                         }
                     }
                 }
             }
+        }
+        if let Some(ref n) = admission_nonce {
+            eprintln!("[friend-join] [1/6] Host admission nonce acquired ({} chars)!", n.len());
+        } else {
+            let keys: Vec<String> = session
+                .description()
+                .properties
+                .as_ref()
+                .and_then(|p| p.custom.as_ref())
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            eprintln!("[friend-join] [1/6] Warning: no MPSD admission nonce found (custom keys={keys:?})");
         }
     }
 
@@ -704,7 +726,7 @@ async fn join_mpsd_handle_with_rta(
             }
         }
     });
-    Ok(keepalive)
+    Ok((keepalive, admission_nonce))
 }
 
 /// Connect to a friend world (Xbox Live NetherNet, LAN NetherNet, or direct IP:port).
@@ -775,22 +797,23 @@ pub async fn connect_friend_world(
             })?;
 
             // Join the MPSD session handle via RTA when a handle is supplied
-            // (required for invite-only friend worlds so the host admits us).
-            let rta_keepalive = if let Some(handle) = handle_id {
+            // (required for invite-only and modern Bedrock 1.26+ friend worlds so the host
+            // publishes our admission nonce into `properties.custom.nonces[our_xuid]`).
+            let (rta_keepalive, admission_nonce) = if let Some(handle) = handle_id {
                 match join_mpsd_handle_with_rta(svc, *handle, Duration::from_secs(12)).await {
-                    Ok(task) => Some(task),
+                    Ok((task, nonce)) => (Some(task), nonce),
                     Err(err) => {
                         eprintln!("Warning: MPSD handle join failed ({err:#}); continuing with NetherNet signaling");
                         let _ = svc.mpsd().read_handle(*handle).await;
-                        None
+                        (None, None)
                     }
                 }
             } else {
-                None
+                (None, None)
             };
 
             let (identity, chat_identity, multiplayer_token) =
-                build_online_identity_with_token(options, svc).await?;
+                build_online_identity_with_token(options, svc, admission_nonce.as_deref()).await?;
             let signing_key = p384::ecdsa::SigningKey::from(identity.key().clone());
             eprintln!("[friend-join] [2/6] Online Bedrock identity ready ({}); acquiring signaling...", chat_identity.player_name);
             let signaling_req = svc

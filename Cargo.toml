@@ -30,6 +30,25 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signa
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.rtc]
+opt-level = 2
+[profile.dev.package.rtc-dtls]
+opt-level = 2
+[profile.dev.package.rtc-sctp]
+opt-level = 2
+[profile.dev.package.rtc-ice]
+opt-level = 2
+[profile.dev.package.rtc-crypto]
+opt-level = 2
+[profile.dev.package.nethernet]
+opt-level = 2
+[profile.dev.package.nbtx]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

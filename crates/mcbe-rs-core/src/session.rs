@@ -329,6 +329,7 @@ pub struct Session {
     actor_identifiers: Vec<ActorIdentifierInfo>,
     last_transfer: Option<TransferTarget>,
     last_server_latency_ts: Option<u64>,
+    logged_decode_errors: std::collections::HashSet<u16>,
     events: EventCursor,
     lifecycle: Lifecycle,
     chat_identity: ChatIdentity,
@@ -417,6 +418,7 @@ impl Session {
             actor_identifiers: Vec::new(),
             last_transfer: None,
             last_server_latency_ts: None,
+            logged_decode_errors: std::collections::HashSet::new(),
             events: EventCursor::new(SessionSnapshot {
                 status: SessionStatus::Active,
                 phase: SessionPhase::ResourcePacks,
@@ -5064,16 +5066,87 @@ impl Session {
 
     async fn recv_active(&mut self, notify: bool) -> Result<(Protocol, Vec<SessionEvent>)> {
         while self.pending.is_empty() {
-            let batch = self
+            let raw_batch = self
                 .connection
-                .recv()
+                .recv_batch()
                 .await
                 .context("receiving Bedrock packets")?;
-            self.pending.extend(batch);
+            let frames = bedrock::network::codec::split_batch(&raw_batch)
+                .context("splitting Bedrock packet batch")?;
+            for frame in frames {
+                match bedrock::network::codec::decode_packet::<Protocol>(
+                    frame,
+                    bedrock::network::codec::UnreadBytes::Warn,
+                ) {
+                    Ok((_, pkt)) => self.pending.push_back(pkt),
+                    Err(err) => {
+                        let packet_id = <bedrock::protocol::codec::PacketHeader as bedrock::protocol::codec::ProtoCodec>::deserialize(
+                            &mut std::io::Cursor::new(frame),
+                        )
+                        .map(|h| h.packet_id)
+                        .unwrap_or(0);
+                        if packet_id == 11 {
+                            match decode_start_game_tolerant(frame) {
+                                Ok(pkt) => {
+                                    eprintln!(
+                                        "[bedrock-session] Decoded StartGamePacket via tolerant fallback (world={:?}, runtime_id={})",
+                                        pkt.level_name, pkt.target_runtime_id.0
+                                    );
+                                    self.pending.push_back(Protocol::StartGamePacket(Box::new(pkt)));
+                                    continue;
+                                }
+                                Err(fallback_err) => {
+                                    eprintln!(
+                                        "[bedrock-session] StartGamePacket tolerant decode failed ({fallback_err:#}); frame_len={}",
+                                        frame.len()
+                                    );
+                                }
+                            }
+                        }
+                        if self.logged_decode_errors.insert(packet_id) {
+                            eprintln!(
+                                "[bedrock-session] Skipped undecodable packet id={packet_id} (len={}): {err:?}",
+                                frame.len()
+                            );
+                        }
+                    }
+                }
+            }
         }
         // The CLI's 20 Hz timer may cancel recv(). Keep the packet queued
         // until every required async response has completed successfully.
         let packet = self.pending.front().expect("non-empty pending packets").clone();
+        if !self.world_init.initialized {
+            match &packet {
+                Protocol::ResourcePacksInfoPacket(p) => eprintln!(
+                    "[bedrock-session] Received ResourcePacksInfo (required={}, packs={})",
+                    p.resource_pack_required,
+                    p.resource_packs.len()
+                ),
+                Protocol::ResourcePackStackPacket(p) => eprintln!(
+                    "[bedrock-session] Received ResourcePackStack (required={}, addons={})",
+                    p.texture_pack_required,
+                    p.addon_list.len()
+                ),
+                Protocol::StartGamePacket(p) => eprintln!(
+                    "[bedrock-session] Received StartGame (world={:?}, runtime_id={})",
+                    p.level_name, p.target_runtime_id.0
+                ),
+                Protocol::PlayStatusPacket(p) => eprintln!(
+                    "[bedrock-session] Received PlayStatus ({:?})",
+                    p.status
+                ),
+                Protocol::ChunkRadiusUpdatedPacket(p) => eprintln!(
+                    "[bedrock-session] Received ChunkRadiusUpdated (radius={})",
+                    p.chunk_radius
+                ),
+                Protocol::DisconnectPacket(p) => eprintln!(
+                    "[bedrock-session] Received DisconnectPacket (reason={:?}, message={:?})",
+                    p.reason, p.message
+                ),
+                _ => {}
+            }
+        }
         // Disconnect must bypass world-init responses, even if a previous
         // packet left enough state to generate an initialization ACK.
         if let Protocol::DisconnectPacket(disconnect) = &packet {
@@ -5087,15 +5160,20 @@ impl Session {
                 .await
                 .context("sending NetworkStackLatency reply")?;
         }
-        let mut resource_packs = self.resource_packs.clone();
-        let pack_outcome = resource_packs.handle(&packet)?;
-        if !pack_outcome.responses.is_empty() {
-            self.connection
-                .send(&pack_outcome.responses)
-                .await
-                .context("sending resource-pack response")?;
-        }
-        self.resource_packs = resource_packs;
+        let completed_pack_download = if !self.resource_packs.is_finished() {
+            let mut resource_packs = self.resource_packs.clone();
+            let outcome = resource_packs.handle(&packet)?;
+            if !outcome.responses.is_empty() {
+                self.connection
+                    .send(&outcome.responses)
+                    .await
+                    .context("sending resource-pack response")?;
+            }
+            self.resource_packs = resource_packs;
+            outcome.completed_download
+        } else {
+            None
+        };
         let mut world_init = self.world_init.clone();
         if let Some(responses) = world_init.response_batch(&packet) {
             self.connection
@@ -5121,8 +5199,12 @@ impl Session {
             self.teleport_ack = None;
             self.last_correction_tick = None;
         }
+        let was_initialized = self.world_init.initialized;
         let was_flying = self.world_init.possibly_flying();
         self.world_init = world_init;
+        if !was_initialized && self.world_init.initialized {
+            eprintln!("[bedrock-session] World initialized! Spawning player...");
+        }
         if matches!(packet, Protocol::UpdateAbilitiesPacket(_)) {
             if !self.is_creative()
                 && !self.is_spectator()
@@ -5146,7 +5228,7 @@ impl Session {
         self.scoreboard.observe(&packet);
         let mut events = if notify { self.actor_events(&packet) } else { Vec::new() };
         if notify
-            && let Some((resource_name, total_bytes)) = pack_outcome.completed_download
+            && let Some((resource_name, total_bytes)) = completed_pack_download
         {
             events.push(SessionEvent::ResourcePackDownloadCompleted {
                 resource_name,
@@ -5162,7 +5244,14 @@ impl Session {
                 synchronized: self.inventory.content_is_verified(),
             });
         }
+        let prev_actor_count = self.actors.iter().count();
         self.actors.observe(&packet, self.world_init.player.map(|player| player.runtime_id));
+        let new_actor_count = self.actors.iter().count();
+        if prev_actor_count == 0 && new_actor_count > 0 {
+            eprintln!(
+                "[bedrock-session] First remote entity observed (tracked_actors={new_actor_count})"
+            );
+        }
         self.blocks.observe_block_update(&packet);
         match packet {
             Protocol::SetActorMotionPacket(packet) => {
@@ -7173,6 +7262,116 @@ fn json_to_nbt_map(value: &Value) -> Result<std::collections::HashMap<String, nb
         out.insert(k.clone(), json_to_nbt_value(v)?);
     }
     Ok(out)
+}
+
+fn decode_start_game_tolerant(
+    frame: &[u8],
+) -> Result<bedrock::protocol::v2259::packets::StartGamePacket<Protocol>> {
+    use bedrock::protocol::codec::{PacketHeader, ProtoCodec, ProtoCodecLE, ProtoCodecVAR};
+    use bedrock::protocol::{ProtoVersionEnums, ProtoVersionTypes};
+    use std::io::Cursor;
+
+    let mut cur = Cursor::new(frame);
+    let _header = PacketHeader::deserialize(&mut cur).context("StartGame.header")?;
+    let target_actor_id =
+        <<Protocol as ProtoVersionTypes>::ActorUniqueID as ProtoCodec>::deserialize(&mut cur)
+            .context("StartGame.target_actor_id")?;
+    let target_runtime_id =
+        <<Protocol as ProtoVersionTypes>::ActorRuntimeID as ProtoCodec>::deserialize(&mut cur)
+            .context("StartGame.target_runtime_id")?;
+    let actor_game_type =
+        <<Protocol as ProtoVersionEnums>::GameType as ProtoCodec>::deserialize(&mut cur)
+            .context("StartGame.actor_game_type")?;
+    let position = <(f32, f32, f32) as ProtoCodecLE>::deserialize(&mut cur)
+        .context("StartGame.position")?;
+    let rotation =
+        <(f32, f32) as ProtoCodecLE>::deserialize(&mut cur).context("StartGame.rotation")?;
+    let settings =
+        <<Protocol as ProtoVersionTypes>::LevelSettings as ProtoCodec>::deserialize(&mut cur)
+            .with_context(|| {
+                let pos = cur.position() as usize;
+                let tail: Vec<u8> = frame[pos.min(frame.len())..].iter().take(24).copied().collect();
+                format!("StartGame.settings at offset {pos}/{} (next={tail:02x?})", frame.len())
+            })?;
+    let level_id = <String as ProtoCodec>::deserialize(&mut cur).context("StartGame.level_id")?;
+    let level_name =
+        <String as ProtoCodec>::deserialize(&mut cur).context("StartGame.level_name")?;
+    let template_content_identity = <String as ProtoCodec>::deserialize(&mut cur)
+        .context("StartGame.template_content_identity")?;
+    let is_trial = <bool as ProtoCodec>::deserialize(&mut cur).context("StartGame.is_trial")?;
+    let movement_settings =
+        <<Protocol as ProtoVersionTypes>::SyncedPlayerMovementSettings as ProtoCodec>::deserialize(
+            &mut cur,
+        )
+        .context("StartGame.movement_settings")?;
+    let current_level_time = <u64 as ProtoCodecLE>::deserialize(&mut cur)
+        .context("StartGame.current_level_time")?;
+    let enchantment_seed =
+        <i32 as ProtoCodecVAR>::deserialize(&mut cur).context("StartGame.enchantment_seed")?;
+    let block_properties =
+        <Vec<bedrock::protocol::v2168::packets::BlockProperty> as ProtoCodec>::deserialize(
+            &mut cur,
+        )
+        .context("StartGame.block_properties")?;
+    let multiplayer_correlation_id = <String as ProtoCodec>::deserialize(&mut cur)
+        .context("StartGame.multiplayer_correlation_id")?;
+    let enable_item_stack_net_manager = <bool as ProtoCodec>::deserialize(&mut cur)
+        .context("StartGame.enable_item_stack_net_manager")?;
+    let server_version =
+        <String as ProtoCodec>::deserialize(&mut cur).context("StartGame.server_version")?;
+    let player_property_data: std::collections::HashMap<String, nbtx::Value> =
+        nbtx::from_varint_bytes(&mut cur).context("StartGame.player_property_data")?;
+    let server_block_type_registry_checksum = <u64 as ProtoCodecLE>::deserialize(&mut cur)
+        .context("StartGame.server_block_type_registry_checksum")?;
+    let world_template_id =
+        <uuid::Uuid as ProtoCodec>::deserialize(&mut cur).context("StartGame.world_template_id")?;
+    let server_enabled_client_side_generation = <bool as ProtoCodec>::deserialize(&mut cur)
+        .context("StartGame.server_enabled_client_side_generation")?;
+    let block_network_ids_are_hashes = <bool as ProtoCodec>::deserialize(&mut cur)
+        .context("StartGame.block_network_ids_are_hashes")?;
+    let network_permissions =
+        <<Protocol as ProtoVersionTypes>::NetworkPermissions as ProtoCodec>::deserialize(&mut cur)
+            .context("StartGame.network_permissions")?;
+
+    let tail_pos = cur.position() as usize;
+    let remaining = frame.len().saturating_sub(tail_pos);
+    if remaining > 0 {
+        let tail: Vec<u8> = frame[tail_pos..].iter().take(32).copied().collect();
+        eprintln!(
+            "[bedrock-session] StartGamePacket trailing {remaining} bytes ignored (head={tail:02x?})"
+        );
+    }
+
+    Ok(bedrock::protocol::v2259::packets::StartGamePacket {
+        target_actor_id,
+        target_runtime_id,
+        actor_game_type,
+        position,
+        rotation,
+        settings,
+        level_id,
+        level_name,
+        template_content_identity,
+        is_trial,
+        movement_settings,
+        current_level_time,
+        enchantment_seed,
+        block_properties,
+        multiplayer_correlation_id,
+        enable_item_stack_net_manager,
+        server_version,
+        player_property_data,
+        server_block_type_registry_checksum,
+        world_template_id,
+        server_enabled_client_side_generation,
+        block_network_ids_are_hashes,
+        network_permissions,
+        server_join_information: None,
+        server_id: String::new(),
+        scenario_id: String::new(),
+        world_id: String::new(),
+        owner_id: String::new(),
+    })
 }
 
 #[cfg(test)]

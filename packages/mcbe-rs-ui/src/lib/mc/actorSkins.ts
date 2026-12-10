@@ -63,6 +63,15 @@ export function parseCustomSkinGeometry(
       // ignore malformed resource patch
     }
   }
+  // Standard Bedrock humanoid geometries (including 128x128 / 256x256 HD skins)
+  // are rendered cleanly by our built-in `humanoid(slim, legacy)` model, which
+  // normalizes UVs across any 64x64 / 128x128 / 256x256 texture.
+  if (
+    preferredName === "geometry.humanoid.custom" ||
+    preferredName === "geometry.humanoid.customSlim"
+  ) {
+    return undefined;
+  }
 
   let rawBones: unknown[] | undefined;
   let texW = fallbackWidth;
@@ -154,7 +163,16 @@ export function parseCustomSkinGeometry(
     });
   }
 
-  return bones.length > 0 && totalCubes > 0 ? { width: texW, height: texH, bones } : undefined;
+  const hasCoreBody = bones.some(
+    (b) =>
+      (b.name === "head" || b.name === "body") &&
+      Array.isArray(b.cubes) &&
+      b.cubes.length > 0 &&
+      !b.neverRender,
+  );
+  return bones.length > 0 && totalCubes > 0 && hasCoreBody
+    ? { width: texW, height: texH, bones }
+    : undefined;
 }
 
 function humanoid(slim: boolean, legacy: boolean): ActorGeometry {
@@ -322,12 +340,19 @@ function buildSkin(
 
 function fromServer(skin: SkinPayload) {
   const { skin_width: width, skin_height: height, skin_rgba_base64: rgba } = skin;
-  if ((width !== 64 && width !== 128) || (height !== width && height !== width / 2) || !rgba) return;
+  if (
+    (width !== 64 && width !== 128 && width !== 256) ||
+    (height !== width && height !== width / 2) ||
+    !rgba
+  ) {
+    return;
+  }
   const raw = atob(rgba);
   if (raw.length !== width * height * 4) return;
   const data = Uint8Array.from(raw, (value) => value.charCodeAt(0));
-  const texture = new THREE.DataTexture(data, width, height);
+  const texture = new THREE.DataTexture(data, width, height, THREE.RGBAFormat);
   texture.flipY = true;
+  texture.generateMipmaps = false;
   texture.needsUpdate = true;
 
   const customGeometry = parseCustomSkinGeometry(

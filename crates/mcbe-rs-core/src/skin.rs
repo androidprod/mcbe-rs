@@ -51,8 +51,8 @@ pub fn custom_skin_file_path() -> PathBuf {
 
 pub fn validate_stored_skin(skin: &StoredSkin) -> Result<Vec<u8>> {
     ensure!(
-        skin.width == 64 || skin.width == 128,
-        "skin width must be 64 or 128"
+        skin.width == 64 || skin.width == 128 || skin.width == 256,
+        "skin width must be 64, 128, or 256"
     );
     ensure!(
         skin.height == skin.width || skin.height == skin.width / 2,
@@ -145,7 +145,22 @@ pub(crate) fn apply_default(data: &mut ClientData) {
         } else {
             "wide".to_owned()
         };
-        data.skin_geometry = STANDARD.encode(GEOMETRY);
+        let geom_name = if custom.slim_arms {
+            "geometry.humanoid.customSlim"
+        } else {
+            "geometry.humanoid.custom"
+        };
+        data.skin_resource_patch = STANDARD.encode(format!(
+            r#"{{"geometry":{{"default":"{geom_name}"}}}}"#
+        ));
+        // Only attach the bundled 64x64 wide geometry for 64x64 non-slim skins;
+        // for 128x128 / 256x256 HD skins or slim skins, let Bedrock use its built-in
+        // humanoid geometry so UVs scale properly to the full HD atlas.
+        if custom.width == 64 && custom.height == 64 && !custom.slim_arms {
+            data.skin_geometry = STANDARD.encode(GEOMETRY);
+        } else {
+            data.skin_geometry.clear();
+        }
         return;
     }
     data.skin_image_width = 64;

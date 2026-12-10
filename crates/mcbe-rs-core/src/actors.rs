@@ -331,8 +331,8 @@ fn game_type_to_mode_name(gt: &bedrock::protocol::v662::enums::GameType) -> Opti
 fn infer_mode_from_abilities(
     layers: &[bedrock::protocol::v776::types::SerializedLayer],
 ) -> Option<&'static str> {
-    const NO_CLIP: u32 = 1 << 11;
-    const INSTABUILD: u32 = 1 << 12;
+    const INSTABUILD: u32 = 1 << 11;
+    const NO_CLIP: u32 = 1 << 17;
     let mut no_clip = false;
     let mut instabuild = false;
     for layer in layers {
@@ -447,8 +447,8 @@ impl Actors {
         let w = skin.skin_image_width;
         let h = skin.skin_image_height;
         let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-        if (w == 64 || w == 128)
-            && (h == 32 || h == 64 || h == 128)
+        if (w == 64 || w == 128 || w == 256)
+            && (h == w || h == w / 2)
             && expected > 0
             && skin.skin_image_bytes.len() == expected
             && (self.player_skins.len() < 256 || self.player_skins.contains_key(&uuid))
@@ -457,7 +457,7 @@ impl Actors {
             let ch = skin.cape_image_height;
             let cape_expected = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
             let (cape_rgba_base64, cape_width, cape_height) =
-                if cw > 0 && ch > 0 && cw <= 128 && ch <= 128 && skin.cape_image_bytes.len() == cape_expected {
+                if cw > 0 && ch > 0 && cw <= 256 && ch <= 256 && skin.cape_image_bytes.len() == cape_expected {
                     (Some(STANDARD.encode(&skin.cape_image_bytes)), Some(cw), Some(ch))
                 } else {
                     (None, None, None)
@@ -491,11 +491,21 @@ impl Actors {
             };
             if self.player_skins.get(&uuid) != Some(&record) {
                 self.skin_revision = self.skin_revision.wrapping_add(1);
+                eprintln!(
+                    "[bedrock-skin] Recorded skin for {uuid}: {w}x{h} (slim={slim}, geom={}B, patch={}B)",
+                    record.skin_geometry_json.as_deref().map_or(0, str::len),
+                    record.skin_resource_patch_json.as_deref().map_or(0, str::len),
+                );
                 self.player_skins.insert(uuid, PlayerSkinRecord {
                     revision: self.skin_revision,
                     ..record
                 });
             }
+        } else {
+            eprintln!(
+                "[bedrock-skin] Ignored skin for {uuid}: {w}x{h} (bytes={}, expected={expected})",
+                skin.skin_image_bytes.len()
+            );
         }
     }
 

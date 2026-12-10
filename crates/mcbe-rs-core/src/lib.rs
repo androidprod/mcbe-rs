@@ -141,13 +141,14 @@ pub(crate) async fn build_online_identity(
     services: &mut Minecraft,
 ) -> Result<(ClientIdentity, crate::chat::ChatIdentity)> {
     let (identity, chat_identity, _token) =
-        build_online_identity_with_token(options, services).await?;
+        build_online_identity_with_token(options, services, None).await?;
     Ok((identity, chat_identity))
 }
 
 pub(crate) async fn build_online_identity_with_token(
     options: &ConnectOptions,
     services: &mut Minecraft,
+    admission_nonce: Option<&str>,
 ) -> Result<(ClientIdentity, crate::chat::ChatIdentity, String)> {
     let authorization = services.xbox_authorization().await?;
     let chat_identity = crate::chat::ChatIdentity {
@@ -168,7 +169,10 @@ pub(crate) async fn build_online_identity_with_token(
         auth_type: AuthType::Online,
         auth_payload: AuthPayload::Token(token_str.clone()),
     };
-    let client_data = client_data(options, &chat_identity.player_name);
+    let mut client_data = client_data(options, &chat_identity.player_name);
+    if let Some(nonce) = admission_nonce.filter(|n| !n.is_empty()) {
+        client_data.nonce = nonce.to_owned();
+    }
     client_data
         .validate()
         .context("invalid authenticated client metadata")?;
@@ -241,6 +245,7 @@ async fn connect_with_identity(
     // The server binds the key asserted in NetherNet signaling to the one
     // provided in Login. Do not call NetherNetConnection::connect_http here:
     // it generates an independent key for every transport connection.
+    eprintln!("[server-connect] Connecting to Bedrock server {} (player={})...", options.server, chat_identity.player_name);
     let signaling = HttpSignaling::new(rand::random::<u64>().to_string())?;
     let transport_identity = signaling_identity(identity)?;
     let config = ConnectionConfig {
@@ -254,11 +259,14 @@ async fn connect_with_identity(
     .await
     .context("NetherNet connection timed out")?
     .context("NetherNet connection failed")?;
+    eprintln!("[server-connect] NetherNet transport ready; starting Bedrock login...");
     let transport = NetherNetConnection::accepted(client.into_accepted()).await;
     let connection = Connection::<Protocol, transport::BotTransport>::from_transport_conn(
         transport::BotTransport::Standard(TransportLayerConnection::NetherNet(transport)),
     );
-    complete_login(connection, identity, chat_identity, options).await
+    let session = complete_login(connection, identity, chat_identity, options).await?;
+    eprintln!("[server-connect] Bedrock login succeeded!");
+    Ok(session)
 }
 
 pub(crate) async fn complete_login(
@@ -356,6 +364,7 @@ async fn login(
     )?;
     connection.enable_compression(settings.compression);
 
+    let request_len = identity.request().len();
     tokio::time::timeout_at(
         deadline,
         connection.send(&[Protocol::LoginPacket(Box::new(LoginPacket {
@@ -365,6 +374,7 @@ async fn login(
     )
     .await
     .context("timed out sending Login")??;
+    eprintln!("[bedrock-login] LoginPacket sent (request={request_len} bytes); waiting for server response...");
 
     let mut awaiting = "first server response after Login";
     loop {
@@ -412,6 +422,10 @@ async fn login(
                 }
             }
             Protocol::PacketViolationWarningPacket(packet) => {
+                eprintln!(
+                    "[bedrock-login] Received PacketViolationWarning: id={:?}, severity={:?}, context={:?}",
+                    packet.violating_packet_id, packet.violation_severity, packet.violation_context
+                );
                 bail!(
                     "server rejected the {:?} packet ({:?}): {}. The server could not parse or accept this Login request; check protocol and authentication compatibility",
                     packet.violating_packet_id,
@@ -419,7 +433,10 @@ async fn login(
                     packet.violation_context
                 );
             }
-            other => bail!("unexpected packet during Bedrock login: {other:?}"),
+            other => {
+                eprintln!("[bedrock-login] Received unexpected packet during login: {other:?}");
+                bail!("unexpected packet during Bedrock login: {other:?}");
+            }
         }
     }
 }
@@ -443,7 +460,13 @@ async fn next_packet(
         if let Some(packet) = pending.pop_front() {
             return Ok(packet);
         }
-        pending.extend(connection.recv().await.context("receiving login packets")?);
+        match connection.recv().await {
+            Ok(batch) => pending.extend(batch),
+            Err(err) => {
+                eprintln!("[bedrock-login] connection.recv() error during login: {err:?}");
+                return Err(err).context("receiving login packets");
+            }
+        }
     }
 }
 
