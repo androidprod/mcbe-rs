@@ -14,11 +14,12 @@ use crate::{Protocol, events::SessionUpdate, physics, subchunk};
 pub use crate::world_init::PlayerVitals;
 use anyhow::{Context, Result, bail, ensure};
 use crate::transport::BedrockConnection;
-use bedrock::protocol::v662::enums::{GameType, InputMode, PlayerActionType};
+use bedrock::protocol::v662::enums::{GameType, PlayerActionType};
+use bedrock::protocol::v2259::enums::{InputMode, PlayerAuthInputData};
 use bedrock::protocol::v662::types::{ActorRuntimeID, BlockPos, InventoryTransaction, InventoryTransactionData, ItemUseTransactionWithActions};
 use bedrock::protocol::v827::enums::PredictionType;
 use bedrock::protocol::v2168::enums::PlayerPositionMode;
-use bedrock::protocol::v2168::enums::{NewInteractionModel, PlayerAuthInputData};
+use bedrock::protocol::v2168::enums::NewInteractionModel;
 use bedrock::protocol::v2168::packets::MovePlayerPacket;
 use bedrock::protocol::v662::packets::{
     AvailableActorIdentifiersPacket, BlockActorDataPacket, NetworkStackLatencyPacket,
@@ -3664,7 +3665,7 @@ impl Session {
 
     /// Request respawn when dead or in credits.
     pub async fn respawn(&mut self) -> Result<Value> {
-        use bedrock::protocol::v662::{
+        use bedrock::protocol::v2259::{
             enums::PlayerActionType, packets::PlayerActionPacket,
         };
         use bedrock::protocol::v944::types::NetworkBlockPosition;
@@ -5581,7 +5582,7 @@ impl Session {
     /// the transport can flush it, and close the underlying connection.
     pub async fn disconnect_and_close(&mut self) {
         use bedrock::protocol::v712::packets::DisconnectPacket;
-        use bedrock::protocol::v2225::enums::ConnectionFailReason;
+        use bedrock::protocol::v2259::enums::ConnectionFailReason;
         if self.status() == SessionStatus::Active {
             let packet = Protocol::DisconnectPacket(Box::new(DisconnectPacket {
                 reason: ConnectionFailReason::Disconnected,
@@ -7627,7 +7628,6 @@ mod tests {
     use bedrock::protocol::v662::packets::{ChunkRadiusUpdatedPacket, PlayStatusPacket};
     use bedrock::protocol::v662::types::{BaseGameVersion, Experiments};
     use bedrock::protocol::v776::packets::ItemComponentPacket;
-    use bedrock::protocol::v898::packets::ResourcePackStackPacket;
     use bedrock::protocol::v2168::enums::PlayerPositionMode;
     use bedrock::protocol::v2168::packets::MovePlayerPacket;
     use bedrock::protocol::v2168::packets::ResourcePacksInfoPacket;
@@ -8078,16 +8078,18 @@ mod tests {
         assert_eq!(neg.phase(), PackPhase::AwaitingStack);
         assert!(neg.handle(&info).unwrap().responses.is_empty());
 
-        let stack = Protocol::ResourcePackStackPacket(Box::new(ResourcePackStackPacket {
-            texture_pack_required: false,
-            addon_list: vec![],
-            base_game_version: BaseGameVersion("1.26.63".into()),
-            experiments: Experiments {
-                experiments: vec![],
-                ever_toggled: false,
+        let stack = Protocol::ResourcePackStackPacket(Box::new(
+            bedrock::protocol::v2259::packets::ResourcePackStackPacket {
+                texture_pack_required: false,
+                addon_list: vec![],
+                base_game_version: BaseGameVersion(crate::GAME_VERSION.into()),
+                experiments: Experiments {
+                    experiments: vec![],
+                    ever_toggled: false,
+                },
+                editor_pack_types: 0,
             },
-            include_editor_packs: false,
-        }));
+        ));
         assert!(matches!(
             neg.handle(&stack).unwrap().responses.as_slice(),
             [Protocol::ResourcePackClientResponsePacket(response)]

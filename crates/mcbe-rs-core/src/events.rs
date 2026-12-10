@@ -542,7 +542,7 @@ mod tests {
     use bedrock::protocol::v712::packets::{DisconnectMessage, DisconnectPacket};
     use bedrock::protocol::v2168::types::SubChunkPos;
     use bedrock::protocol::v2193::packets::SubChunkPacket;
-    use bedrock::protocol::v2225::enums::ConnectionFailReason;
+    use bedrock::protocol::v2259::enums::ConnectionFailReason;
 
     fn initial() -> SessionSnapshot {
         SessionSnapshot {
@@ -561,7 +561,7 @@ mod tests {
     fn inventory_content_event_only_reports_main_inventory() {
         use bedrock::protocol::v1001::packets::InventoryContentPacket;
         use bedrock::protocol::v729::types::FullContainerName;
-        use bedrock::protocol::v2225::enums::ContainerEnumName;
+        use bedrock::protocol::v2259::enums::ContainerEnumName;
         let mut cursor = EventCursor::new(initial());
         let packet = |inventory_id| Protocol::InventoryContentPacket(Box::new(
             InventoryContentPacket {
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn received_text_produces_one_owned_filtered_event() {
         use bedrock::protocol::v898::packets::TextPacket;
-        use bedrock::protocol::v924::enums::TextPacketType;
+        use bedrock::protocol::v2259::enums::TextPacketType;
 
         let mut cursor = EventCursor::new(initial());
         let packet = Protocol::TextPacket(Box::new(TextPacket {
@@ -823,7 +823,7 @@ mod tests {
         };
         use bedrock::protocol::v662::types::{BlockPos, ChunkPos};
         use bedrock::protocol::v944::types::NetworkBlockPosition;
-        use bedrock::protocol::v2168::packets::TransferPlayerPacket;
+        use bedrock::protocol::v2259::packets::TransferPlayerPacket;
 
         let mut cursor = EventCursor::new(initial());
 
@@ -878,6 +878,7 @@ mod tests {
             server_port: 19132,
             reload_world: true,
             gatherings_config: None,
+            ui_options: None,
         }));
         assert_eq!(
             cursor.update(initial(), transfer).events,

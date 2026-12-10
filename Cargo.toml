@@ -16,7 +16,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
-bedrock = { git = "https://github.com/bedrock-crustaceans/bedrock-rs.git", default-features = false, features = ["network-nethernet-tokio", "protocol-v2225", "protocol-unknown", "level", "addon-std"] }
+bedrock = { git = "https://github.com/bedrock-crustaceans/bedrock-rs.git", rev = "48aa6133f956679866ba34b1a655f554368bf988", default-features = false, features = ["network-nethernet-tokio", "protocol-v2225", "protocol-v2259", "protocol-unknown", "level", "addon-std"] }
 bedrock-services = { git = "https://github.com/cinnabar-mc/bedrock-services.git", branch = "dev" }
 base64 = "0.22"
 libc = "0.2"

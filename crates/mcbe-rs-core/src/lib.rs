@@ -13,7 +13,7 @@ use bedrock::protocol::v662::packets::{
     ClientCacheStatusPacket, ClientToServerHandshakePacket, LoginPacket,
     NetworkStackLatencyPacket, RequestNetworkSettingsPacket,
 };
-use bedrock::protocol::{ProtoVersion, V2225};
+use bedrock::protocol::{ProtoVersion, V2259};
 use bedrock_services::minecraft::Minecraft;
 use nethernet_tokio::{ConnectionConfig, HttpSignaling, NetherClient, ServerIdentity};
 use p384::ecdsa::VerifyingKey;
@@ -32,8 +32,8 @@ pub mod inventory_requests;
 pub mod skin;
 pub use actors::RemoteActor;
 
-/// Bedrock protocol supported by this initial implementation.
-pub type Protocol = V2225;
+/// Bedrock protocol supported by this client.
+pub type Protocol = V2259;
 pub const GAME_VERSION: &str = Protocol::GAME_VERSION;
 pub const PROTOCOL_VERSION: u32 = Protocol::PROTOCOL_VERSION;
 
@@ -140,6 +140,15 @@ pub(crate) async fn build_online_identity(
     options: &ConnectOptions,
     services: &mut Minecraft,
 ) -> Result<(ClientIdentity, crate::chat::ChatIdentity)> {
+    let (identity, chat_identity, _token) =
+        build_online_identity_with_token(options, services).await?;
+    Ok((identity, chat_identity))
+}
+
+pub(crate) async fn build_online_identity_with_token(
+    options: &ConnectOptions,
+    services: &mut Minecraft,
+) -> Result<(ClientIdentity, crate::chat::ChatIdentity, String)> {
     let authorization = services.xbox_authorization().await?;
     let chat_identity = crate::chat::ChatIdentity {
         player_name: authorization.gamertag().to_owned(),
@@ -154,9 +163,10 @@ pub(crate) async fn build_online_identity(
     if !token.valid(services.service_time()) {
         bail!("Minecraft multiplayer token expired before connecting");
     }
+    let token_str = token.as_str().to_owned();
     let auth = AuthData {
         auth_type: AuthType::Online,
-        auth_payload: AuthPayload::Token(token.as_str().to_owned()),
+        auth_payload: AuthPayload::Token(token_str.clone()),
     };
     let client_data = client_data(options, &chat_identity.player_name);
     client_data
@@ -166,7 +176,7 @@ pub(crate) async fn build_online_identity(
         .context("creating authenticated Bedrock identity")?;
     let request = modern_online_request(identity.request())?;
     let identity = ClientIdentity::new(identity.key().clone(), request);
-    Ok((identity, chat_identity))
+    Ok((identity, chat_identity, token_str))
 }
 
 /// Mint a Minecraft multiplayer token for the connection's P-384 key and log in.
@@ -294,6 +304,7 @@ async fn login(
     deadline: tokio::time::Instant,
 ) -> Result<VecDeque<Protocol>> {
     let protocol_version = Protocol::PROTOCOL_VERSION.cast_signed();
+    eprintln!("[bedrock-login] Sending RequestNetworkSettings (protocol={protocol_version})...");
     tokio::time::timeout_at(
         deadline,
         connection.send(&[Protocol::RequestNetworkSettingsPacket(Box::new(
@@ -314,8 +325,31 @@ async fn login(
     )
     .await?;
     let Protocol::NetworkSettingsPacket(settings) = settings else {
+        if let Protocol::PlayStatusPacket(status) = settings {
+            match status.status {
+                PlayStatus::LoginFailedClientOld => {
+                    bail!(
+                        "プロトコルバージョン不一致 (LoginFailedClientOld): ホストの方が新しい Minecraft バージョンです (mcbe-rs は protocol {} / v{} 対応)",
+                        PROTOCOL_VERSION,
+                        GAME_VERSION
+                    );
+                }
+                PlayStatus::LoginFailedServerOld => {
+                    bail!(
+                        "プロトコルバージョン不一致 (LoginFailedServerOld): ホストの方が古い Minecraft バージョンです (mcbe-rs は protocol {} / v{} 対応)",
+                        PROTOCOL_VERSION,
+                        GAME_VERSION
+                    );
+                }
+                other => bail!("Bedrock login rejected before NetworkSettings: {other:?}"),
+            }
+        }
         bail!("expected NetworkSettingsPacket, received {settings:?}");
     };
+    eprintln!(
+        "[bedrock-login] Received NetworkSettings (compression={:?}, threshold={}); sending LoginPacket...",
+        settings.compression_algorithm, settings.compression_threshold
+    );
     let settings = NetworkSettings::from_wire(
         settings.compression_algorithm as u16,
         settings.compression_threshold,
@@ -336,6 +370,7 @@ async fn login(
     loop {
         match receive_before(connection, &mut pending, deadline, awaiting).await? {
             Protocol::ServerToClientHandshakePacket(handshake) => {
+                eprintln!("[bedrock-login] Received ServerToClientHandshake; sending ClientToServerHandshake...");
                 // NetherNet already encrypts traffic with DTLS. The dedicated
                 // server still sends a signed handshake, but its subsequent
                 // Bedrock batches use no additional application-layer cipher.
@@ -351,10 +386,14 @@ async fn login(
                 awaiting = "login status after encryption handshake";
             }
             Protocol::PlayStatusPacket(packet) => match packet.status {
-                PlayStatus::LoginSuccess => return Ok(pending),
+                PlayStatus::LoginSuccess => {
+                    eprintln!("[bedrock-login] Received PlayStatus::LoginSuccess!");
+                    return Ok(pending);
+                }
                 status => bail!("Bedrock login rejected: {status:?}"),
             },
             Protocol::DisconnectPacket(packet) => {
+                eprintln!("[bedrock-login] Received DisconnectPacket: reason={:?}, message={:?}", packet.reason, packet.message);
                 bail!("server disconnected during login: {:?}", packet.message);
             }
             Protocol::NetworkStackLatencyPacket(latency) => {

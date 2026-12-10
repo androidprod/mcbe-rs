@@ -356,7 +356,7 @@ mod tests {
         ResourcePackChunkDataPacket, ResourcePackDataInfoPacket,
     };
     use bedrock::protocol::v662::types::{BaseGameVersion, Experiments};
-    use bedrock::protocol::v898::packets::{PackEntry, ResourcePackStackPacket};
+    use bedrock::protocol::v2259::packets::{PackEntry, ResourcePackStackPacket};
     use bedrock::protocol::v2168::packets::{ResourcePackEntry, ResourcePacksInfoPacket};
     use uuid::Uuid;
 
@@ -391,12 +391,12 @@ mod tests {
         Protocol::ResourcePackStackPacket(Box::new(ResourcePackStackPacket {
             texture_pack_required: !entries.is_empty(),
             addon_list: entries,
-            base_game_version: BaseGameVersion("1.26.63".into()),
+            base_game_version: BaseGameVersion(crate::GAME_VERSION.into()),
             experiments: Experiments {
                 experiments: vec![],
                 ever_toggled: false,
             },
-            include_editor_packs: false,
+            editor_pack_types: 0,
         }))
     }
 
@@ -428,7 +428,7 @@ mod tests {
                 if matches!(**r, ResourcePackClientResponsePacket::ResourcePackStackFinished)
         ));
         let summary = neg.summary_json();
-        assert_eq!(summary["base_game_version"], "1.26.63");
+        assert_eq!(summary["base_game_version"], crate::GAME_VERSION);
         assert_eq!(summary["advertised"].as_array().unwrap().len(), 1);
         assert_eq!(summary["stack"].as_array().unwrap().len(), 1);
     }

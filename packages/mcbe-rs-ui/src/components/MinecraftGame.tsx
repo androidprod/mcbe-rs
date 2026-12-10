@@ -2879,7 +2879,11 @@ export function MinecraftGame({
         <div className="ore-loading-screen">
           <OrePanel style={{ width: "min(420px, 100%)", padding: 22, display: "flex", flexDirection: "column", gap: 14 }}>
             <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
-              {status?.connected ? "ワールドを読み込んでいます..." : "サーバーへ接続中..."}
+              {networkError && !status?.connected
+                ? "接続に失敗しました"
+                : status?.connected
+                  ? "ワールドを読み込んでいます..."
+                  : "サーバーへ接続中..."}
             </h2>
             <div style={{ fontSize: 13, color: "var(--ore-text-muted)" }}>
               フェーズ: {status?.phase ?? "Connecting"} / サブチャンク: {status?.loaded_sub_chunks ?? 0}
@@ -3366,6 +3370,7 @@ export function MinecraftGame({
                       setInvOpen(false);
                       setChatOpen(false);
                       setPractice(false);
+                      networkErrFacet.set("");
                       setPlaying(true);
                       await sendCommand({
                         op: "join_friend_world",

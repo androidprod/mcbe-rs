@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/rust-2024%20edition-orange" alt="Rust 2024 Edition" />
-    <img src="https://img.shields.io/badge/bedrock-protocol%20v2225-green" alt="Bedrock Protocol V2225" />
+    <img src="https://img.shields.io/badge/bedrock-protocol%20v2259-green" alt="Bedrock Protocol V2259" />
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
   </p>
 </div>
@@ -20,7 +20,7 @@
 
 `mcbe-rs` connects to Minecraft Bedrock Edition servers and friend worlds without running the official game client. You can control the player from a terminal, play or spectate in a browser-based 3D WebUI, drive the bot from an AI agent over MCP, or capture the player view in OBS.
 
-The client uses NetherNet as its primary transport (HTTP signaling for dedicated servers, LAN UDP discovery for local worlds, and Xbox Live Player Messaging WebSocket signaling for friend worlds). Protocol support is currently pinned to `V2225` from `bedrock-rs`.
+The client uses NetherNet as its primary transport (HTTP signaling for dedicated servers, LAN UDP discovery for local worlds, and Xbox Live Player Messaging WebSocket signaling for friend worlds). Protocol support is currently pinned to `V2259` (Bedrock `1.26.70`) from `bedrock-rs`.
 
 ## What it supports
 

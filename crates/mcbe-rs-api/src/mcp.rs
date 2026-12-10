@@ -55,7 +55,7 @@ const COMMAND_CATALOG: &[(&str, &str)] = &[
     ("join_friend_world", "Join an Xbox Live or LAN friend world by host/world name or explicit connection IDs."),
     ("clear_account", "Disconnect and clear the cached local authentication token."),
     ("terrain", "Read the initialized world's decoded local terrain voxel grid."),
-    ("block_state", "Look up a V2225 registered block state by unsigned 32-bit runtime_id (collision, outline, visual boxes, hardness, friction, break_seconds)."),
+    ("block_state", "Look up a V2259 registered block state by unsigned 32-bit runtime_id (collision, outline, visual boxes, hardness, friction, break_seconds)."),
     ("get_block", "Inspect a loaded block at [x,y,z] including official collision, outline, and visual boxes, hardness, friction, and break duration."),
     ("load_packs", "Load Bedrock Behavior Packs and Resource Packs (directories or .mcpack/.zip/.mcaddon) via bedrock-rs to register custom block collision/selection/visual shapes, voxel shapes, and entity hitboxes."),
     ("get_packs", "Inspect currently loaded Behavior Packs and Resource Packs, custom blocks, voxel shapes, entity hitboxes, and geometries."),
@@ -330,7 +330,7 @@ fn controller_command_schemas() -> &'static Value {
                     json!([]),
                 ),
                 "block_state" => (
-                    json!({"runtime_id":{"type":"integer","minimum":0,"description":"Unsigned 32-bit V2225 registered block runtime hash"}}),
+                    json!({"runtime_id":{"type":"integer","minimum":0,"description":"Unsigned 32-bit V2259 registered block runtime hash"}}),
                     json!(["runtime_id"]),
                 ),
                 "load_packs" => (

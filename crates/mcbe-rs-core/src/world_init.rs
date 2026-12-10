@@ -9,9 +9,8 @@ use bedrock::protocol::v662::packets::{
     RequestChunkRadiusPacket, RespawnPacket, SetLocalPlayerAsInitializedPacket,
 };
 use bedrock::protocol::v662::types::SubChunkPosOffset;
-use bedrock::protocol::v662::{
-    enums::PlayerActionType, packets::PlayerActionPacket, types::ActorRuntimeID,
-};
+use bedrock::protocol::v662::types::ActorRuntimeID;
+use bedrock::protocol::v2259::{enums::PlayerActionType, packets::PlayerActionPacket};
 use bedrock::protocol::v944::types::NetworkBlockPosition;
 use bedrock::protocol::v975::enums::ActorEvent;
 use bedrock::protocol::v1001::packets::SubChunkRequestPacket;

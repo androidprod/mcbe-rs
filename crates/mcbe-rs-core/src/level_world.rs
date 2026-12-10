@@ -108,7 +108,7 @@ pub fn inspect_level_block(
     let mut layers = Vec::new();
     let mut layer_idx = 0usize;
     while let Some(layer) = subchunk.get_layer(layer_idx) {
-        if let Some(block_def) = layer.get(BlockPosition(lx, ly, lz)) {
+        if let Some(block_def) = layer.get(BlockPosition(lx, ly, lz)).and_then(|entry| entry.as_block()) {
             layers.push(resolve_level_block_def(layer_idx, block_def, &world_overlay));
         }
         layer_idx += 1;
@@ -265,7 +265,7 @@ mod tests {
         let def = BlockDef {
             name: "minecraft:oak_slab".to_owned(),
             version: None,
-            states,
+            states: states.into_iter().collect(),
         };
         let layer = resolve_level_block_def(0, &def, &PackOverlay::default());
         assert_eq!(layer.runtime_id, 2_747_170_404);

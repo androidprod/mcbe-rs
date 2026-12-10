@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use bedrock::addon::families::block::component::{
+use bedrock::addon::families::block_server::component::{
     CollisionBox as BlockCollisionBox, DestructibleByMining, Friction, Geometry as BlockGeometry,
     LightDampening, LightEmission, SelectionBox, Transformation,
 };
-use bedrock::addon::families::block::{Block, StateValues};
-use bedrock::addon::families::entity::component::{
+use bedrock::addon::families::block_server::{Block, StateValues};
+use bedrock::addon::families::entity_server::component::{
     CollisionBox as EntityCollisionBox, EntityComponent,
 };
 use bedrock::addon::families::geometry::Geometry as ResourceGeometry;
@@ -220,7 +220,7 @@ pub fn extract_overlay_from_stacks(
     }
 
     // 3. Behavior Pack custom blocks (`blocks/**/*.json`)
-    for (id, block) in stacks.behavior.blocks() {
+    for (id, block) in stacks.behavior.blocks_server() {
         let states = extract_block_states(id.as_str(), block, &overlay.geometries);
         let hashes: Vec<u32> = states.iter().map(|s| s.runtime_id).collect();
         for st in states {
@@ -231,7 +231,7 @@ pub fn extract_overlay_from_stacks(
 
     // 4. Resource Pack client entities -> geometry lookup map
     let mut entity_geo_map: HashMap<String, String> = HashMap::new();
-    for (id, client_entity) in stacks.resource.client_entities() {
+    for (id, client_entity) in stacks.resource.entities_client() {
         let visuals = client_entity.visuals();
         if let Some(geo_map) = visuals.geometry {
             if let Some(default_geo) = geo_map.get("default").or_else(|| geo_map.values().next()) {
@@ -241,7 +241,7 @@ pub fn extract_overlay_from_stacks(
     }
 
     // 5. Behavior Pack entities (`entities/**/*.json`)
-    for (id, entity) in stacks.behavior.entities() {
+    for (id, entity) in stacks.behavior.entities_server() {
         let cb = entity.components.get::<EntityCollisionBox>();
         let scale = extract_entity_scale(&entity.components).unwrap_or(1.0);
         let geometry_id = entity_geo_map.get(id.as_str()).cloned();
@@ -348,7 +348,7 @@ fn extract_entity_scale(
         } = entry
         {
             if let Some(obj) = val.as_object() {
-                if let Some(f) = obj.get("value").and_then(|n| n.as_number()).and_then(|n| n.to_f64()) {
+                if let Some(f) = obj.get("value").and_then(|n| n.as_number()).map(|n| n.as_f64()) {
                     let f = f as f32;
                     if f.is_finite() && f > 0.0 {
                         return Some(f);
@@ -648,7 +648,7 @@ fn resolve_single_block_state(
     let (break_seconds, hardness) = match mining_comp {
         Some(DestructibleByMining::Enabled(false)) => (-1.0, -1.0),
         Some(DestructibleByMining::Enabled(true)) | None => (1.5, 1.0),
-        Some(DestructibleByMining::Params(p)) => (p.seconds_to_destroy, p.seconds_to_destroy / 1.5),
+        Some(DestructibleByMining::Params(p)) => (p.base_time_to_destroy, p.base_time_to_destroy / 1.5),
     };
 
     // Bedrock `minecraft:friction` is `1.0 - slipperiness` in block JSON (default 0.4 -> 0.6 friction),
@@ -1304,7 +1304,7 @@ mod tests {
         std::fs::write(
             bp.join("blocks/pedestal.json"),
             r#"{
-              "format_version": "1.26.60",
+              "format_version": "1.26.70",
               "minecraft:block": {
                 "description": {
                   "identifier": "demo:pedestal",
@@ -1328,7 +1328,7 @@ mod tests {
                     "*": { "texture": "stone" }
                   },
                   "minecraft:destructible_by_mining": {
-                    "seconds_to_destroy": 2.25
+                    "base_time_to_destroy": 2.25
                   },
                   "minecraft:friction": 0.4
                 },

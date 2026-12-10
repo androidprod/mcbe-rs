@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/rust-2024%20edition-orange" alt="Rust 2024 Edition" />
-    <img src="https://img.shields.io/badge/bedrock-protocol%20v2225-green" alt="Bedrock Protocol V2225" />
+    <img src="https://img.shields.io/badge/bedrock-protocol%20v2259-green" alt="Bedrock Protocol V2259" />
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
   </p>
 </div>
@@ -20,7 +20,7 @@
 
 `mcbe-rs` は、公式のゲームクライアントを起動せずに Minecraft 統合版のサーバーやフレンドワールドへ接続できるツール群です。ターミナルからの接続確認、ブラウザ上の 3D WebUI での操作や観戦、MCP 経由の AI エージェント操作、OBS 向けの配信画面表示に対応しています。
 
-主な通信経路には NetherNet を使用します（専用サーバー向けの HTTP シグナリング、ローカル向けの LAN UDP 探索、フレンドワールド向けの Xbox Live Player Messaging WebSocket シグナリング）。プロトコルバージョンは `bedrock-rs` の `V2225` に固定されています。
+主な通信経路には NetherNet を使用します（専用サーバー向けの HTTP シグナリング、ローカル向けの LAN UDP 探索、フレンドワールド向けの Xbox Live Player Messaging WebSocket シグナリング）。プロトコルバージョンは `bedrock-rs` の `V2259`（Bedrock `1.26.70`）に固定されています。
 
 ## 主な機能
 

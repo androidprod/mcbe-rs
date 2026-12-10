@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::transport::{BotTransport, XboxNetherNetTransport, connect_tls_websocket_with_headers};
 use crate::{
     ConnectOptions, GAME_VERSION, PROTOCOL_VERSION, Protocol, Session, build_offline_identity,
-    build_online_identity, complete_login, signaling_identity,
+    build_online_identity, build_online_identity_with_token, complete_login,
 };
 
 /// Where a discovered friend world came from.
@@ -556,6 +556,7 @@ async fn join_mpsd_handle_with_rta(
         http::HeaderValue::from_str(&ws_key).context("encoding RTA sec-websocket-key")?,
     );
 
+    eprintln!("[friend-join] [1/6] Joining MPSD handle {handle} via Xbox Live RTA...");
     let generation = rta::Generation::new(1).context("creating RTA generation")?;
     let mut rta_req = services
         .rta_connection(generation, upgrade_headers)
@@ -565,6 +566,7 @@ async fn join_mpsd_handle_with_rta(
     let mut ws = connect_tls_websocket_with_headers(rta_req.url().as_str(), rta_req.headers())
         .await
         .context("connecting Xbox Live RTA WebSocket")?;
+    eprintln!("[friend-join] [1/6] RTA WebSocket connected; subscribing to session directory...");
 
     let mut rta_conn = rta_req.start().context("starting RTA connection state")?;
     let now = Instant::now();
@@ -610,6 +612,7 @@ async fn join_mpsd_handle_with_rta(
         .mpsd()
         .join_attempt(handle, binding, MemberData::default())
         .context("creating MPSD handle join attempt")?;
+    let mut joined_session = None;
     loop {
         match services
             .mpsd()
@@ -617,7 +620,11 @@ async fn join_mpsd_handle_with_rta(
             .await
             .context("joining Xbox Live MPSD handle")?
         {
-            JoinOutcome::Joined(_session) => break,
+            JoinOutcome::Joined(session) => {
+                eprintln!("[friend-join] [1/6] Joined MPSD session handle successfully.");
+                joined_session = Some(session);
+                break;
+            }
             JoinOutcome::Precondition { retry_after, .. } => {
                 tokio::time::sleep(retry_after).await;
             }
@@ -625,6 +632,63 @@ async fn join_mpsd_handle_with_rta(
                 return Err(anyhow!("MPSD handle join exhausted retries"));
             }
             _ => break,
+        }
+    }
+
+    // Wait briefly for the friend host to admit our XUID by publishing an admission nonce
+    // into MPSD `properties.custom.nonces[our_xuid]` (notified via RTA SessionsChanged).
+    if let Some(mut session) = joined_session {
+        let our_xuid = services
+            .xbox_authorization()
+            .await
+            .map(|a| a.xuid().to_owned())
+            .unwrap_or_default();
+        let has_nonce = |s: &bedrock_services::xbox::mpsd::Session, xuid: &str| -> bool {
+            if xuid.is_empty() {
+                return false;
+            }
+            s.description()
+                .properties
+                .as_ref()
+                .and_then(|p| p.custom.as_ref())
+                .and_then(|c| c.get("nonces"))
+                .and_then(|n| n.get(xuid))
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+        };
+        if !our_xuid.is_empty() && !has_nonce(&session, &our_xuid) {
+            eprintln!("[friend-join] [1/6] Waiting for host MPSD admission nonce...");
+            let admit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < admit_deadline {
+                match tokio::time::timeout(Duration::from_millis(600), ws.next()).await {
+                    Ok(Some(Ok(WsMessage::Text(text)))) => {
+                        if let Ok(events) =
+                            rta_conn.receive(rta_conn.epoch(), text.as_bytes(), Instant::now())
+                        {
+                            let changed = events
+                                .iter()
+                                .any(|e| matches!(e, rta::Event::SessionsChanged { .. }));
+                            if changed && services.mpsd().sync(&mut session).await.is_ok() && has_nonce(&session, &our_xuid) {
+                                eprintln!("[friend-join] [1/6] Host published admission nonce!");
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(WsMessage::Ping(p)))) => {
+                        let _ = ws.send(WsMessage::Pong(p)).await;
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(_) => break,
+                    Err(_) => {
+                        if services.mpsd().sync(&mut session).await.is_ok()
+                            && has_nonce(&session, &our_xuid)
+                        {
+                            eprintln!("[friend-join] [1/6] Host published admission nonce!");
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -659,6 +723,7 @@ pub async fn connect_friend_world(
             }
         }
         FriendWorldTarget::Lan { network_id, .. } => {
+            eprintln!("[friend-join] Connecting to LAN NetherNet world (id={network_id})...");
             let (identity, chat_identity) = match services {
                 Some(svc) => build_online_identity(options, svc).await?,
                 None => build_offline_identity(options)?,
@@ -680,11 +745,9 @@ pub async fn connect_friend_world(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
-            let transport_identity = signaling_identity(&identity)?;
-            let config = ConnectionConfig {
-                identity: Some(Arc::new(transport_identity)),
-                ..Default::default()
-            };
+            // LAN NetherNet worlds hosted by official Minecraft clients do not use
+            // HTTP-signaling SDP identity extensions (`a=identity:`).
+            let config = ConnectionConfig::default();
             let client = tokio::time::timeout(
                 options.timeout,
                 NetherClient::connect_with(lan, network_id.clone(), config),
@@ -704,6 +767,9 @@ pub async fn connect_friend_world(
             handle_id,
             ..
         } => {
+            eprintln!(
+                "[friend-join] Connecting to Xbox Live friend world (nethernet_id={nethernet_id}, handle={handle_id:?})..."
+            );
             let svc = services.ok_or_else(|| {
                 anyhow!("Xbox Live friend worlds require an authenticated Microsoft (--online) account")
             })?;
@@ -723,28 +789,35 @@ pub async fn connect_friend_world(
                 None
             };
 
-            let (identity, chat_identity) = build_online_identity(options, svc).await?;
-            let transport_identity = signaling_identity(&identity)?;
+            let (identity, chat_identity, multiplayer_token) =
+                build_online_identity_with_token(options, svc).await?;
+            let signing_key = p384::ecdsa::SigningKey::from(identity.key().clone());
+            eprintln!("[friend-join] [2/6] Online Bedrock identity ready ({}); acquiring signaling...", chat_identity.player_name);
             let signaling_req = svc
                 .messaging_connection()
                 .await
                 .context("acquiring Xbox Live Player Messaging connection")?;
 
+            // Sign the SDP offer (`a=identity:`) with the player's real Minecraft multiplayer token
+            // and detached P-384 JWS signature over the DTLS fingerprints (required by Bedrock 1.26+).
             let xbox_transport = XboxNetherNetTransport::connect(
                 &signaling_req,
                 *pmsg_id,
                 nethernet_id.clone(),
-                Some(transport_identity),
+                Some((&signing_key, &multiplayer_token)),
                 options.timeout,
                 rta_keepalive,
             )
             .await
             .context("establishing NetherNet WebRTC session to friend world")?;
 
+            eprintln!("[friend-join] [6/6] NetherNet transport ready; starting Bedrock login...");
             let connection = Connection::<Protocol, BotTransport>::from_transport_conn(
                 BotTransport::XboxNetherNet(xbox_transport),
             );
-            complete_login(connection, &identity, chat_identity, options).await
+            let session = complete_login(connection, &identity, chat_identity, options).await?;
+            eprintln!("[friend-join] Bedrock login succeeded!");
+            Ok(session)
         }
     }
 }

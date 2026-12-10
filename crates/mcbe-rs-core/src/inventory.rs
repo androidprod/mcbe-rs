@@ -7,7 +7,7 @@ use bedrock::protocol::v1001::types::{InventoryAction, InventorySourceKind};
 use bedrock::protocol::v2168::types::NetworkItemStackDescriptorV2 as Stack;
 use bedrock::protocol::v2193::packets::InventoryTransactionPacket;
 use bedrock::protocol::v2193::types::InventorySource;
-use bedrock::protocol::v2225::enums::{ContainerEnumName, ContainerType};
+use bedrock::protocol::v2259::enums::{ContainerEnumName, ContainerType};
 use mcbe_rs_types::command::{ArmorSlot, EquipTarget, StationAction};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -569,7 +569,13 @@ impl Inventory {
                         "id": entry.enchant_net_id,
                         "name": entry.enchant_name,
                         "cost": entry.cost,
-                        "enchantments": entry.enchants.enchants_for_given_activation.iter().map(|enchantment| json!({
+                        "enchantments": entry
+                            .enchants
+                            .equip_enchantments
+                            .iter()
+                            .chain(&entry.enchants.held_enchantments)
+                            .chain(&entry.enchants.self_enchantments)
+                            .map(|enchantment| json!({
                             "type": format!("{:?}", enchantment.enchant_type),
                             "level": enchantment.enchant_level,
                         })).collect::<Vec<_>>(),
@@ -844,10 +850,10 @@ impl Inventory {
         from: TransferSlot,
         to: TransferSlot,
         count: Option<u8>,
-    ) -> Option<(bedrock::protocol::v2225::enums::ItemStackRequestActionType<Protocol>, PendingTransfer)> {
+    ) -> Option<(bedrock::protocol::v2259::enums::ItemStackRequestActionType<Protocol>, PendingTransfer)> {
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
         use bedrock::protocol::v729::types::FullContainerName;
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         if !self.ready || !self.requests.is_ready() || self.resync_requested || from == to {
             return None;
@@ -999,7 +1005,7 @@ impl Inventory {
         &self,
         from: usize,
         to: usize,
-    ) -> Option<bedrock::protocol::v2225::enums::ItemStackRequestActionType<Protocol>> {
+    ) -> Option<bedrock::protocol::v2259::enums::ItemStackRequestActionType<Protocol>> {
         self.prepare_transfer(TransferSlot::Inventory(from), TransferSlot::Inventory(to), None)
             .map(|(action, _)| action)
     }
@@ -1134,7 +1140,7 @@ impl Inventory {
         response: &bedrock::protocol::v2193::types::ItemStackResponseInfo<Protocol>,
     ) -> bool {
         use bedrock::protocol::v2168::enums::ItemStackNetResult;
-        use bedrock::protocol::v2225::enums::ContainerEnumName;
+        use bedrock::protocol::v2259::enums::ContainerEnumName;
 
         let op = match op {
             PendingStackOp::Drop { slot, remaining, original } => {
@@ -1918,7 +1924,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::{ContainerEnumName, ItemStackRequestActionType};
+        use bedrock::protocol::v2259::enums::{ContainerEnumName, ItemStackRequestActionType};
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         let src_slot = match slot {
@@ -2102,7 +2108,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::{ContainerEnumName, ItemStackRequestActionType};
+        use bedrock::protocol::v2259::enums::{ContainerEnumName, ItemStackRequestActionType};
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         let stack = self.slots.get(slot).and_then(Clone::clone).context("inventory slot is empty")?;
@@ -2195,7 +2201,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         let (slot, stack, drop_count) = self.drop_source(slot, count)?;
         let stack = stack.clone();
@@ -2478,7 +2484,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         let window = self.open_container.as_ref().context("crafting container is not open")?;
@@ -2572,7 +2578,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::{ContainerEnumName, ItemStackRequestActionType};
+        use bedrock::protocol::v2259::enums::{ContainerEnumName, ItemStackRequestActionType};
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         let window = self.open_container.as_ref().context("crafting container is not open")?;
@@ -2708,7 +2714,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
         ensure!(self.is_ready() && !self.resync_requested, "inventory is not ready");
         ensure!(self.slots.get(usize::from(destination_slot)).is_some_and(Option::is_none), "destination slot must be empty");
         let window = self.open_container.as_ref().context("open the workstation first")?;
@@ -3143,7 +3149,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         ensure!(from < INVENTORY_SIZE && to < INVENTORY_SIZE && from != to, "invalid swap slot indices");
@@ -3394,7 +3400,7 @@ impl Inventory {
         use bedrock::protocol::v662::packets::{ItemStackRequestPacket, RequestsEntry};
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         let dst_idx = usize::from(destination_slot);
@@ -3558,7 +3564,7 @@ mod tests {
     use bedrock::protocol::v729::types::FullContainerName;
     use bedrock::protocol::v975::packets::{InventorySlotPacket, MobEquipmentPacket};
     use bedrock::protocol::v1001::packets::InventoryContentPacket;
-    use bedrock::protocol::v2225::enums::ContainerEnumName;
+    use bedrock::protocol::v2259::enums::ContainerEnumName;
 
     #[test]
     fn successful_move_response_applies_only_without_intervening_inventory_updates() {
@@ -3730,7 +3736,7 @@ mod tests {
 
     #[test]
     fn prepare_full_stack_move_only_from_ready_known_inventory() {
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         let mut inventory = Inventory::default();
         assert!(inventory.prepare_move_to_empty(0, 1).is_none());
@@ -3799,7 +3805,7 @@ mod tests {
         use bedrock::protocol::v712::types::ItemStackResponseContainerInfo;
         use bedrock::protocol::v2168::{enums::ItemStackNetResult, types::RedactableString};
         use bedrock::protocol::v2193::types::{ItemStackResponseInfo, ItemStackResponseSlotInfo};
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
         let mut inventory = Inventory::default();
         inventory.replace(&[]);
         let mut window = OpenContainer::new(ContainerID(1), ContainerType::Anvil, Some([0, 64, 0]), -1);
@@ -4305,7 +4311,7 @@ mod tests {
             },
         };
         use bedrock::protocol::v2193::types::{ItemStackResponseInfo, ItemStackResponseSlotInfo};
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         let slot_info = |slot: i8, amount: i8, net: Option<i32>| ItemStackResponseSlotInfo {
             requested_slot: slot, slot, amount, item_stack_net_id: net,
@@ -4510,7 +4516,7 @@ mod tests {
         use bedrock::protocol::v729::types::FullContainerName;
         use bedrock::protocol::v2168::{enums::ItemStackNetResult, types::RedactableString};
         use bedrock::protocol::v2193::types::{ItemStackResponseInfo, ItemStackResponseSlotInfo};
-        use bedrock::protocol::v2225::enums::ItemStackRequestActionType;
+        use bedrock::protocol::v2259::enums::ItemStackRequestActionType;
 
         let mut inv = Inventory::default();
         inv.names.insert(55, "minecraft:stone".to_owned());

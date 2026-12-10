@@ -1379,12 +1379,18 @@ async fn login_to(target: &ConnectTarget, login: &Login) -> Result<Session> {
         },
         ConnectTarget::FriendWorld(friend_target) => {
             let placeholder: SocketAddr = "0.0.0.0:19132".parse().expect("valid placeholder");
-            match login {
-                Login::Offline(name) => {
+            let needs_online = matches!(
+                friend_target,
+                mcbe_rs_core::FriendWorldTarget::XboxLive { .. }
+            );
+            match (login, needs_online) {
+                (Login::Offline(name), false) => {
+                    // For LAN/Direct friend worlds in offline mode, still try online account if
+                    // available, otherwise fall back to offline identity cleanly.
                     let opts = ConnectOptions::new(placeholder, name);
                     mcbe_rs_core::connect_friend_world(friend_target, &opts, None).await
                 }
-                Login::CachedOnline => {
+                (_, true) | (Login::CachedOnline, false) => {
                     use mcbe_rs_core::storage::{load_account, open_default_store, save_account};
                     let mut store = open_default_store()?;
                     let (mut services, id) =
@@ -1480,6 +1486,42 @@ mod terrain_tests {
         assert!(!super::is_transient_reconnect_error(&anyhow::anyhow!(
             "no cached account"
         )));
+    }
+
+    #[test]
+    fn explicit_friend_target_prefers_lan_and_xbox_over_direct_addr() {
+        let lan = super::resolve_explicit_friend_target(
+            Some("lan"),
+            Some("123456"),
+            None,
+            None,
+            Some("192.168.1.20:7551"),
+            Some("Host".into()),
+            Some("LAN World".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            lan,
+            mcbe_rs_core::FriendWorldTarget::Lan { ref network_id, .. } if network_id == "123456"
+        ));
+
+        let pmsg = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let xbox = super::resolve_explicit_friend_target(
+            Some("xbox_invite"),
+            Some("999888"),
+            Some(pmsg),
+            None,
+            Some("192.168.1.30:19132"),
+            Some("Friend".into()),
+            Some("Invite World".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            xbox,
+            mcbe_rs_core::FriendWorldTarget::XboxLive { ref nethernet_id, .. } if nethernet_id == "999888"
+        ));
     }
 }
 
@@ -1748,6 +1790,68 @@ async fn login_with_reconnect_retry(target: &ConnectTarget, login: &Login) -> Re
     }
 }
 
+fn resolve_explicit_friend_target(
+    source: Option<&str>,
+    nethernet_id: Option<&str>,
+    pmsg_id: Option<&str>,
+    handle_id: Option<&str>,
+    direct_addr: Option<&str>,
+    host_name: Option<String>,
+    world_name: Option<String>,
+) -> Result<Option<mcbe_rs_core::FriendWorldTarget>> {
+    let parsed_addr = direct_addr
+        .map(|s| {
+            s.parse::<SocketAddr>()
+                .context("invalid direct_addr (expected IP:port)")
+                .context(Failure::Input)
+        })
+        .transpose()?;
+
+    // 1. LAN NetherNet worlds always carry both `source = "lan"` and `nethernet_id`
+    //    (along with a discovery UDP `direct_addr` which is NOT an HTTP signaling server).
+    if source == Some("lan")
+        && let Some(network_id) = nethernet_id
+    {
+        return Ok(Some(mcbe_rs_core::FriendWorldTarget::Lan {
+            network_id: network_id.to_owned(),
+            addr: parsed_addr,
+            host_name,
+            world_name,
+        }));
+    }
+
+    // 2. Xbox Live friend / invited worlds carry `nethernet_id` + `pmsg_id`
+    //    (even if SupportedConnections also reported a local HostIpAddress).
+    if let (Some(net_id), Some(pmsg_str)) = (nethernet_id, pmsg_id) {
+        let pmsg = uuid::Uuid::parse_str(pmsg_str)
+            .context("invalid pmsg_id UUID")
+            .context(Failure::Input)?;
+        let handle = handle_id
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .context("invalid handle_id UUID")
+            .context(Failure::Input)?;
+        return Ok(Some(mcbe_rs_core::FriendWorldTarget::XboxLive {
+            nethernet_id: net_id.to_owned(),
+            pmsg_id: pmsg,
+            handle_id: handle,
+            host_name,
+            world_name,
+        }));
+    }
+
+    // 3. Direct HTTP-signaling server fallback only when neither LAN nor Xbox Live matched.
+    if let Some(addr) = parsed_addr {
+        return Ok(Some(mcbe_rs_core::FriendWorldTarget::Direct {
+            addr,
+            host_name,
+            world_name,
+        }));
+    }
+
+    Ok(None)
+}
+
 async fn operate(
     cmd: Command,
     session: &mut Option<Session>,
@@ -1936,42 +2040,16 @@ async fn operate(
             host_name,
             world_name,
         } => {
-            let friend_target = if let Some(addr_str) = direct_addr.as_deref() {
-                let addr: SocketAddr = addr_str
-                    .parse()
-                    .context("invalid direct_addr (expected IP:port)")
-                    .context(Failure::Input)?;
-                mcbe_rs_core::FriendWorldTarget::Direct {
-                    addr,
-                    host_name,
-                    world_name,
-                }
-            } else if source.as_deref() == Some("lan")
-                && let Some(network_id) = nethernet_id.clone()
-            {
-                mcbe_rs_core::FriendWorldTarget::Lan {
-                    network_id,
-                    addr: None,
-                    host_name,
-                    world_name,
-                }
-            } else if let (Some(net_id), Some(pmsg_str)) = (nethernet_id.clone(), pmsg_id.as_deref()) {
-                let pmsg = uuid::Uuid::parse_str(pmsg_str)
-                    .context("invalid pmsg_id UUID")
-                    .context(Failure::Input)?;
-                let handle = handle_id
-                    .as_deref()
-                    .map(uuid::Uuid::parse_str)
-                    .transpose()
-                    .context("invalid handle_id UUID")
-                    .context(Failure::Input)?;
-                mcbe_rs_core::FriendWorldTarget::XboxLive {
-                    nethernet_id: net_id,
-                    pmsg_id: pmsg,
-                    handle_id: handle,
-                    host_name,
-                    world_name,
-                }
+            let friend_target = if let Some(explicit) = resolve_explicit_friend_target(
+                source.as_deref(),
+                nethernet_id.as_deref(),
+                pmsg_id.as_deref(),
+                handle_id.as_deref(),
+                direct_addr.as_deref(),
+                host_name.clone(),
+                world_name.clone(),
+            )? {
+                explicit
             } else {
                 let needle = query
                     .as_deref()

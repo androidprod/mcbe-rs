@@ -17,6 +17,7 @@ mcbe-rs-types = { path = "../mcbe-rs-types" }
 nethernet = { git = "https://github.com/bedrock-crustaceans/nethernet", branch = "main" }
 p384.workspace = true
 rand.workspace = true
+rsa = "=0.10.0-rc.19"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde.workspace = true

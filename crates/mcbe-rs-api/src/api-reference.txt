@@ -48,7 +48,7 @@ HTTP
   GET  /status              Same result as status
   GET  /observation         Same result as observation
   GET  /terrain             Same result as terrain
-  GET  /block-states/{id}     Same result as block_state; id is a V2225 block hash (vanilla, pack, or server)
+  GET  /block-states/{id}     Same result as block_state; id is a V2259 block hash (vanilla, pack, or server)
   GET  /entity-hitboxes/{kind} Official Bedrock entity hitbox, scale & Resource Pack visual bounds
   GET  /packs                 Summary of loaded Behavior Packs, Resource Packs, custom blocks & geometries
   POST /packs/load            Load Behavior/Resource Packs via bedrock-rs ({"paths":[...]})

@@ -11,10 +11,13 @@ use bedrock_services::signaling::{
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use nethernet::connection::{Connection as SansConnection, ConnectionInput, IceMode};
+use nethernet::identity::{
+    Assertion, Identity as SdpIdentity, Idp, fingerprint_payload, jws::Jws, sdp_fingerprints,
+};
 use nethernet::protocol::{Signal, SignalType};
 use nethernet::sans::Sans;
 use nethernet::session::{Channel, Session as SansSession, SessionEvent, SessionOutput};
-use nethernet_tokio::ServerIdentity;
+use p384::ecdsa::SigningKey;
 use rand::Rng;
 use rustls::pki_types::ServerName;
 use std::io;
@@ -23,7 +26,7 @@ use std::sync::{
     Arc, Once,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -165,6 +168,50 @@ impl Drop for TaskGuard {
     }
 }
 
+/// Sign an SDP offer with the player's real Microsoft-issued Minecraft multiplayer token
+/// and detached ES384 signature over the SDP DTLS fingerprints (`a=identity:`).
+pub(crate) fn augment_sdp_with_multiplayer_token(
+    sdp: &str,
+    signing_key: &SigningKey,
+    multiplayer_token: &str,
+) -> Result<String> {
+    let fingerprints =
+        sdp_fingerprints(sdp).map_err(|e| anyhow!("extracting SDP fingerprints: {e}"))?;
+    let payload = fingerprint_payload(&fingerprints);
+    let sig = Jws::sign_detached(signing_key, &payload)
+        .map_err(|e| anyhow!("signing SDP fingerprints: {e}"))?;
+    let encoded = SdpIdentity {
+        idp: Idp {
+            domain: "authorization.franchise.minecraft-services.net".to_owned(),
+            protocol: "default".to_owned(),
+        },
+        assertion: Assertion {
+            token: multiplayer_token.to_owned(),
+            fingerprints: sig,
+        },
+    }
+    .to_base64()
+    .map_err(|e| anyhow!("encoding SDP a=identity: {e}"))?;
+
+    let attribute = format!("a=identity:{encoded}");
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(sdp.len() + attribute.len() + eol.len());
+    let mut inserted = false;
+    for line in sdp.split_inclusive('\n') {
+        if !inserted && line.starts_with("m=") {
+            out.push_str(&attribute);
+            out.push_str(eol);
+            inserted = true;
+        }
+        out.push_str(line);
+    }
+    if !inserted {
+        out.push_str(&attribute);
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
 /// NetherNet WebRTC transport negotiated over Xbox Live Player Messaging WebSocket.
 pub struct XboxNetherNetTransport {
     cmd_tx: mpsc::UnboundedSender<SessionCmd>,
@@ -180,7 +227,7 @@ impl XboxNetherNetTransport {
         request: &SignalingConnectionRequest,
         remote_pmsg_id: Uuid,
         remote_network_id: String,
-        identity: Option<ServerIdentity>,
+        sdp_auth: Option<(&SigningKey, &str)>,
         timeout: Duration,
         rta_task: Option<JoinHandle<()>>,
     ) -> Result<Self> {
@@ -193,12 +240,14 @@ impl XboxNetherNetTransport {
             .to_owned();
         let ping_interval = request.ping_interval();
 
+        eprintln!("[friend-join] [3/6] Connecting to Xbox Player Messaging WebSocket...");
         let mut ws = connect_tls_websocket(
             request.url().as_str(),
             &[("Authorization".to_owned(), auth_value)],
         )
         .await
         .context("connecting to Xbox Live Player Messaging WebSocket")?;
+        eprintln!("[friend-join] [3/6] Player Messaging WebSocket connected; requesting TURN credentials...");
 
         let mut messaging = Messaging::new(local_network_id);
 
@@ -284,16 +333,20 @@ impl XboxNetherNetTransport {
             .next()
             .ok_or_else(|| anyhow!("NetherNet Connection::connect produced no offer"))?;
 
-        let offer_data = match identity {
-            Some(ref id) => id
-                .augment(&offer.data, SystemTime::now())
-                .map_err(|e| anyhow!("signing NetherNet SDP offer: {e}"))?,
+        let offer_data = match sdp_auth {
+            Some((signing_key, token)) => {
+                augment_sdp_with_multiplayer_token(&offer.data, signing_key, token)?
+            }
             None => offer.data,
         };
         let signed_offer = Signal::offer(connection_id, offer_data, remote_network_id.clone());
 
         // Send CONNECTREQUEST (offer) and initial trickled candidates via Player Messaging.
         let send_deadline = Instant::now() + timeout;
+        eprintln!(
+            "[friend-join] [4/6] Sending CONNECTREQUEST + {} candidates to pmsg={remote_pmsg_id} (conn_id={connection_id})...",
+            signals_iter.len()
+        );
         let out = messaging
             .send_signal(
                 remote_pmsg_id,
@@ -326,12 +379,13 @@ impl XboxNetherNetTransport {
             .context("sending CANDIDATEADD signal")?;
         }
 
-        // Wait for CONNECTRESPONSE (answer) and at least one remote candidate.
+        // Wait for CONNECTRESPONSE (answer). Any early CANDIDATEADD signals are applied
+        // immediately, and any later CANDIDATEADD signals are forwarded concurrently once
+        // the UDP/ICE driver starts right after CONNECTRESPONSE arrives.
         let deadline = tokio::time::Instant::now() + timeout;
         let mut got_answer = false;
-        let mut got_candidate = false;
 
-        while !(got_answer && got_candidate) {
+        while !got_answer {
             let msg = tokio::time::timeout_at(deadline, ws.next())
                 .await
                 .context("timed out waiting for friend host CONNECTRESPONSE")?
@@ -357,7 +411,7 @@ impl XboxNetherNetTransport {
                     SignalingEvent::Signal(received) => {
                         let parsed = Signal::from_string(
                             received.signal(),
-                            received.network_id().to_owned(),
+                            remote_network_id.clone(),
                         );
                         if let Ok(sig) = parsed {
                             if let Ok(ack) = messaging.acknowledge(
@@ -378,21 +432,19 @@ impl XboxNetherNetTransport {
                             }
                             match sig.signal_type {
                                 SignalType::Answer => {
+                                    eprintln!("[friend-join] [5/6] Received CONNECTRESPONSE from friend host!");
                                     sans_conn
                                         .handle(ConnectionInput::Signal(sig, Instant::now()))
                                         .map_err(|e| anyhow!("applying CONNECTRESPONSE: {e}"))?;
                                     got_answer = true;
-                                    if sans_conn.remote_addr().is_some() {
-                                        got_candidate = true;
-                                    }
                                 }
                                 SignalType::Candidate => {
-                                    sans_conn
-                                        .handle(ConnectionInput::Signal(sig, Instant::now()))
-                                        .map_err(|e| anyhow!("applying remote ICE candidate: {e}"))?;
-                                    got_candidate = true;
+                                    eprintln!("[friend-join] [5/6] Received remote CANDIDATEADD (pre-answer)");
+                                    let _ = sans_conn
+                                        .handle(ConnectionInput::Signal(sig, Instant::now()));
                                 }
                                 SignalType::Error => {
+                                    eprintln!("[friend-join] [5/6] Received CONNECTERROR: {}", sig.data);
                                     bail!("friend host rejected NetherNet connection: error {}", sig.data);
                                 }
                                 SignalType::Offer => {}
@@ -413,6 +465,7 @@ impl XboxNetherNetTransport {
 
         let ws_cmd_tx = cmd_tx.clone();
         let ws_closed = closed.clone();
+        let ws_remote_net_id = remote_network_id.clone();
         let ws_task = tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(ping_interval.max(Duration::from_secs(5)));
             loop {
@@ -440,7 +493,7 @@ impl XboxNetherNetTransport {
                                         SignalingEvent::Signal(received) => {
                                             if let Ok(sig) = Signal::from_string(
                                                 received.signal(),
-                                                received.network_id().to_owned(),
+                                                ws_remote_net_id.clone(),
                                             ) {
                                                 if let Ok(ack) = messaging.acknowledge(
                                                     &received,
@@ -536,6 +589,7 @@ impl XboxNetherNetTransport {
                             }
                         }
                         SessionOutput::Event(SessionEvent::Failed) => {
+                            eprintln!("[nethernet] SessionEvent::Failed — closing transport");
                             break 'drive;
                         }
                         SessionOutput::Message(Channel::Reliable, data) => {
@@ -561,10 +615,12 @@ impl XboxNetherNetTransport {
             rta_task,
         });
 
+        eprintln!("[friend-join] [5/6] Waiting for ICE/DTLS/SCTP data channel ready...");
         let remote_addr = tokio::time::timeout_at(deadline, ready_rx)
             .await
             .context("NetherNet ICE/DTLS/SCTP handshake with friend world timed out")?
             .map_err(|_| anyhow!("NetherNet session closed before becoming ready"))?;
+        eprintln!("[friend-join] [5/6] ICE/DTLS/SCTP ready (remote={remote_addr})!");
 
         Ok(Self {
             cmd_tx,

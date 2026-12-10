@@ -112,7 +112,7 @@ mod tests {
     use bedrock::protocol::codec::ProtoCodec;
     use bedrock::protocol::v729::types::FullContainerName;
     use bedrock::protocol::v2168::types::ItemStackRequestSlotInfo;
-    use bedrock::protocol::v2225::enums::{ContainerEnumName, ItemStackRequestActionType};
+    use bedrock::protocol::v2259::enums::{ContainerEnumName, ItemStackRequestActionType};
     use crate::Protocol;
 
     #[test]

@@ -1037,13 +1037,13 @@ mod tests {
         std::fs::write(
             bp.join("blocks/counter.json"),
             r#"{
-              "format_version": "1.26.60",
+              "format_version": "1.26.70",
               "minecraft:block": {
                 "description": { "identifier": "api_test:counter" },
                 "components": {
                   "minecraft:collision_box": [{ "min": [0, 0, 0], "max": [16, 12, 16] }],
                   "minecraft:selection_box": { "origin": [-8, 0, -8], "size": [16, 12, 16] },
-                  "minecraft:destructible_by_mining": { "seconds_to_destroy": 1.5 }
+                  "minecraft:destructible_by_mining": { "base_time_to_destroy": 1.5 }
                 }
               }
             }"#,

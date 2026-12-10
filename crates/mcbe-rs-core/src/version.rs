@@ -1,10 +1,10 @@
 //! The wire schema and compatibility policy shared by all frontends.
 
-use bedrock::protocol::{ProtoVersion, V2225};
+use bedrock::protocol::{ProtoVersion, V2259};
 use std::fmt;
 
 /// The only packet schema currently implemented by this client.
-pub type Protocol = V2225;
+pub type Protocol = V2259;
 
 /// Default game version declared by the selected wire schema.
 pub const GAME_VERSION: &str = Protocol::GAME_VERSION;

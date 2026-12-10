@@ -3,7 +3,7 @@
 use crate::Protocol;
 use anyhow::{Result, ensure};
 use bedrock::protocol::v898::packets::TextPacket;
-use bedrock::protocol::v924::enums::TextPacketType;
+use bedrock::protocol::v2259::enums::TextPacketType;
 
 /// Conservative local input policy, not a negotiated server/protocol limit.
 pub const MAX_CHAT_UTF16_UNITS: usize = 256;
@@ -75,6 +75,7 @@ impl TextMessage {
             TextPacketType::Translate {
                 message,
                 parameter_list,
+                ..
             } => (
                 TextKind::Translate,
                 None,
@@ -84,10 +85,12 @@ impl TextMessage {
             TextPacketType::Popup {
                 message,
                 parameter_list,
+                ..
             } => (TextKind::Popup, None, message, parameter_list.as_slice()),
             TextPacketType::JukeboxPopup {
                 message,
                 parameter_list,
+                ..
             } => (
                 TextKind::JukeboxPopup,
                 None,
@@ -236,6 +239,7 @@ mod tests {
             message_type: TextPacketType::Translate {
                 message: "chat.type.text".into(),
                 parameter_list: vec!["Alex".into(), "hello".into()],
+                queue: false,
             },
             sender_xuid: String::new(),
             platform_id: String::new(),
@@ -275,6 +279,7 @@ mod tests {
                 TextPacketType::Popup {
                     message: "popup".into(),
                     parameter_list: vec![],
+                    queue: false,
                 },
                 TextKind::Popup,
             ),
@@ -282,6 +287,7 @@ mod tests {
                 TextPacketType::JukeboxPopup {
                     message: "music".into(),
                     parameter_list: vec![],
+                    queue: false,
                 },
                 TextKind::JukeboxPopup,
             ),
