@@ -11,6 +11,8 @@ import type {
   Command,
   CreativeTakeResult,
   DrivePayload,
+  FriendWorldDto,
+  FriendWorldsResponse,
   RemoteActorPayload,
   SessionEventDto,
   StatusPayload,
@@ -469,6 +471,30 @@ export function MinecraftGame({
         playerName: "mcbe-rs",
       },
   );
+  const [friendsOpen, setFriendsOpen] = useState(false);
+  const [friendsLoading, setFriendsLoading] = useState(false);
+  const [friendWorlds, setFriendWorlds] = useState<FriendWorldDto[]>([]);
+  const [friendsXboxError, setFriendsXboxError] = useState<string | null>(null);
+
+  const refreshFriendWorlds = useCallback(async () => {
+    setFriendsLoading(true);
+    setFriendsXboxError(null);
+    try {
+      const res = (await client.sendCommand({
+        op: "list_friend_worlds",
+        include_lan: true,
+        lan_timeout_ms: 1000,
+      })) as FriendWorldsResponse | null;
+      setFriendWorlds(Array.isArray(res?.worlds) ? res.worlds : []);
+      setFriendsXboxError(res?.xbox_error ?? null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "フレンドワールドの取得に失敗しました";
+      setFriendsXboxError(msg);
+      setFriendWorlds([]);
+    } finally {
+      setFriendsLoading(false);
+    }
+  }, [client]);
 
   useEffect(() => {
     if (connectionSettings) {
@@ -626,6 +652,7 @@ export function MinecraftGame({
         cmd.op === "connect" ||
         cmd.op === "disconnect" ||
         cmd.op === "reconnect" ||
+        cmd.op === "join_friend_world" ||
         cmd.op === "clear_account";
       if (isLifecycle) setBusy(true);
       try {
@@ -639,7 +666,7 @@ export function MinecraftGame({
           statusFacet.set({ connected: false, loaded_sub_chunks: 0, terrain: null });
           externalMotionRef.current = null;
           worldTimeRef.current = null;
-        } else if (cmd.op === "connect" || cmd.op === "reconnect") {
+        } else if (cmd.op === "connect" || cmd.op === "reconnect" || cmd.op === "join_friend_world") {
           statusFacet.set({
             connected: true,
             phase: "ResourcePacks",
@@ -1008,6 +1035,19 @@ export function MinecraftGame({
         case "vitals_changed":
           statusFacet.set((prev) => (prev ? { ...prev, vitals: event.vitals } : prev));
           break;
+        case "sound_played": {
+          const cur = statusFacet.get();
+          const p = cur?.predicted_feet ?? cur?.server_eye;
+          const dist = p
+            ? Math.hypot(
+                event.position[0] - p[0],
+                event.position[1] - p[1],
+                event.position[2] - p[2],
+              )
+            : 0;
+          sound.playBedrockSound(event.name, event.volume, event.pitch, dist);
+          break;
+        }
         case "boss_bar_updated":
           statusFacet.set((prev) => {
             if (!prev) return prev;
@@ -1083,7 +1123,10 @@ export function MinecraftGame({
         case "entity_spawned":
         case "entity_removed":
         case "item_spawned":
+          scheduleObservationRefresh();
+          break;
         case "item_picked_up":
+          sound.playPop();
           scheduleObservationRefresh();
           break;
         case "motion_updated": {
@@ -1432,9 +1475,15 @@ export function MinecraftGame({
         }
       } else if (statusFacet.get()?.connected && onlineTerrain.current?.origin) {
         if (remoteId) {
-          void sendCommand({ op: "attack", runtime_id: remoteId, enforce_reach: false });
-          remoteActors?.hurt(remoteId, now);
-          sound.playHit();
+          const targetActor = statusFacet.get()?.actors?.find((a) => a.runtime_id === remoteId);
+          const targetMode = targetActor?.game_mode;
+          if (targetMode !== "spectator") {
+            void sendCommand({ op: "attack", runtime_id: remoteId, enforce_reach: false });
+          }
+          if (targetMode !== "creative" && targetMode !== "spectator") {
+            remoteActors?.hurt(remoteId, now);
+            sound.playHit();
+          }
         } else if (statusFacet.get()?.can_mine) {
           leftMouseDown = true;
           sound.playHit();
@@ -1668,6 +1717,8 @@ export function MinecraftGame({
     let sneakDrop = 0;
     let lastLiquid: "water" | "lava" | null = null;
     let lastAiBadge = false;
+    let lastUserControlAt = 0;
+    let lastAppliedExtMotionAt = 0;
 
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
@@ -1783,7 +1834,8 @@ export function MinecraftGame({
             }
           }
         }
-      } else if (practice || (driveReady && (userControlling || wasUserActive))) {
+      } else if (practice || (driveReady && (userControlling || wasUserActive || now - lastUserControlAt < 450))) {
+        if (userControlling) lastUserControlAt = now;
         const fixedStep = 1 / 120;
         physicsTime += dt;
         while (physicsTime >= fixedStep) {
@@ -1896,13 +1948,19 @@ export function MinecraftGame({
 
       const origin = onlineTerrain.current?.origin;
       const extMotion = externalMotionRef.current;
+      const recentlyControlled = userControlling || now - lastUserControlAt < 450;
+      const hasFreshExtMotion =
+        Boolean(extMotion) &&
+        now - (extMotion?.at ?? 0) < 350 &&
+        (extMotion?.at ?? 0) > lastAppliedExtMotionAt;
       const reconcileTarget = driveSample?.eye
         ? {
             eye: driveSample.eye,
             grounded: driveSample.grounded === true,
             blocked: Boolean(driveSample.blocked),
+            fromExtAt: 0,
           }
-        : extMotion && now - extMotion.at < 350
+        : hasFreshExtMotion && extMotion
           ? {
               eye: [
                 extMotion.feet[0],
@@ -1911,29 +1969,32 @@ export function MinecraftGame({
               ] as [number, number, number],
               grounded: extMotion.on_ground,
               blocked: Boolean(liveStatus?.walking_blocked),
+              fromExtAt: extMotion.at,
             }
           : null;
       if (driveReady && origin && reconcileTarget) {
-        const { eye, grounded, blocked: serverBlocked } = reconcileTarget;
+        const { eye, grounded, blocked: serverBlocked, fromExtAt } = reconcileTarget;
         driveSample = null;
+        if (fromExtAt > 0) lastAppliedExtMotionAt = fromExtAt;
         const [ox, oy, oz] = world.botOrigin;
         const dx = eye[0] - origin[0] + ox - body.pos.x;
         const dy = eye[1] - origin[1] + oy - body.pos.y;
         const dz = eye[2] - origin[2] + oz - body.pos.z;
-        const idle = !forward && !strafe;
+        const idle = !forward && !strafe && !recentlyControlled;
         const horizontal = Math.hypot(dx, dz);
-        if (Math.hypot(horizontal, dy) > 3.5) {
+        if (Math.hypot(horizontal, dy) > 4.5) {
           body.pos = { x: body.pos.x + dx, y: body.pos.y + dy, z: body.pos.z + dz };
           body.vel = { x: 0, y: 0, z: 0 };
           body.onGround = grounded;
         } else {
-          // Frame-rate-independent smooth Lerp reconciliation for jittery proxies
-          const alpha = 1 - Math.exp(-(idle ? 14 : 8) * dt);
-          if (horizontal > (idle || serverBlocked ? 0.04 : 0.45)) {
+          // Frame-rate-independent smooth Lerp reconciliation without fighting local movement prediction.
+          const alpha = 1 - Math.exp(-(idle ? 10 : 4) * dt);
+          const horizThreshold = idle ? 0.08 : serverBlocked ? 0.35 : 1.4;
+          if (horizontal > horizThreshold) {
             body.pos.x += dx * alpha;
             body.pos.z += dz * alpha;
           }
-          if (Math.abs(dy) > 0.1 && ((grounded && body.onGround) || Math.abs(dy) > 1.5)) {
+          if (Math.abs(dy) > 0.15 && ((grounded && body.onGround && !recentlyControlled) || Math.abs(dy) > 1.8)) {
             body.pos.y += dy * alpha;
           }
         }
@@ -2736,6 +2797,9 @@ export function MinecraftGame({
                   size="lg"
                   disabled={busy}
                   onClick={() => {
+                    setHeldLabel("");
+                    setInvOpen(false);
+                    setChatOpen(false);
                     if (status?.connected) {
                       setPractice(false);
                       setPlaying(true);
@@ -2747,6 +2811,15 @@ export function MinecraftGame({
                   }}
                 >
                   {status?.connected ? "サーバーのワールドに参加 (Play)" : "サーバーへ接続してプレイ"}
+                </OreButton>
+                <OreButton
+                  disabled={busy}
+                  onClick={() => {
+                    setFriendsOpen(true);
+                    void refreshFriendWorlds();
+                  }}
+                >
+                  フレンドワールド (Friends / LAN)
                 </OreButton>
                 <OreButton
                   disabled={busy}
@@ -3226,6 +3299,94 @@ export function MinecraftGame({
           </div>
         </OreDialog>
       )}
+
+      {/* Friend Worlds Dialog */}
+      <OreDialog
+        open={friendsOpen}
+        title="フレンドワールド (Xbox Live / LAN)"
+        onClose={() => setFriendsOpen(false)}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <span style={{ fontSize: 12, opacity: 0.85 }}>
+              {friendsLoading
+                ? "フレンド・LANワールドを検索中..."
+                : `${friendWorlds.length} 件のワールドが見つかりました`}
+            </span>
+            <OreButton
+              size="sm"
+              disabled={friendsLoading || busy}
+              onClick={() => void refreshFriendWorlds()}
+            >
+              更新
+            </OreButton>
+          </div>
+          {friendsXboxError && (
+            <div style={{ fontSize: 12, color: "#ffd580", background: "rgba(0,0,0,0.35)", padding: "6px 8px", borderRadius: 4 }}>
+              Xbox Live: {friendsXboxError}
+            </div>
+          )}
+          {friendWorlds.length === 0 && !friendsLoading ? (
+            <div style={{ fontSize: 12, opacity: 0.75, padding: "12px 4px", textAlign: "center" }}>
+              参加可能なフレンドワールド / LANワールドがありません。
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 300, overflowY: "auto" }}>
+              {friendWorlds.map((w, idx) => (
+                <div
+                  key={`${w.source}-${w.nethernet_id ?? w.direct_addr ?? idx}`}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "8px 10px",
+                    background: "rgba(0,0,0,0.35)",
+                    border: "1px solid rgba(255,255,255,0.16)",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                    <strong style={{ fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {w.world_name}
+                    </strong>
+                    <span style={{ fontSize: 11, opacity: 0.85 }}>
+                      ホスト: {w.host_name} / {w.player_count}/{w.max_players}人 / v{w.version}
+                    </span>
+                    <span style={{ fontSize: 10, opacity: 0.7 }}>
+                      {w.source === "xbox_live" ? "Xbox Live" : "LAN"} ({w.transport})
+                    </span>
+                  </div>
+                  <OreButton
+                    variant="primary"
+                    size="sm"
+                    disabled={busy || !w.joinable}
+                    onClick={async () => {
+                      setFriendsOpen(false);
+                      setHeldLabel("");
+                      setInvOpen(false);
+                      setChatOpen(false);
+                      setPractice(false);
+                      setPlaying(true);
+                      await sendCommand({
+                        op: "join_friend_world",
+                        source: w.source,
+                        nethernet_id: w.nethernet_id,
+                        pmsg_id: w.pmsg_id,
+                        handle_id: w.handle_id,
+                        direct_addr: w.direct_addr,
+                        host_name: w.host_name,
+                        world_name: w.world_name,
+                      });
+                    }}
+                  >
+                    {w.joinable ? "参加" : "満員/不可"}
+                  </OreButton>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </OreDialog>
 
       {/* Settings & Connection Dialog */}
       <OreDialog open={settingsOpen} title="設定・接続構成" onClose={() => setSettingsOpen(false)}>

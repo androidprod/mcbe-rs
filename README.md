@@ -1,96 +1,133 @@
-# mcbe-rs
+<div align="center">
+  <img src="assets/Bedrock.webp" alt="mcbe-rs" width="128" height="128" />
+  <h1>mcbe-rs</h1>
+  <p>A Minecraft Bedrock Edition client written in Rust, with a CLI, 3D WebUI, OBS stream view, and HTTP/WebSocket/MCP control API.</p>
+  <p>
+    <a href="README.md">English</a> |
+    <a href="README.ja.md">日本語</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/rust-2024%20edition-orange" alt="Rust 2024 Edition" />
+    <img src="https://img.shields.io/badge/bedrock-protocol%20v2225-green" alt="Bedrock Protocol V2225" />
+    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
+  </p>
+</div>
 
-Headless Minecraft Bedrock client foundation written in Rust. The workspace
-contains `mcbe-rs-core` (reusable client logic) and `mcbe-rs-cli` (terminal tool).
+## Overview
 
-## Current scope
+> [!WARNING]
+> Use `mcbe-rs` only for personal and experimental purposes. Do not use it on public servers.
 
-- NetherNet **direct HTTP signaling** server query and transport connection.
-- Bedrock network-settings negotiation, offline login, and interactive Microsoft
-  device-code sign-in using `bedrock-rs` and `bedrock-services`.
-- Print incoming packets in the CLI. Protocol version is currently pinned to
-  `V2225` from `bedrock-rs`; it is not automatically negotiated. For online
-  connections, the CLI queries the server first and uses its advertised game
-  version for Minecraft services and signed client metadata, rejecting servers
-  with a different protocol number.
+`mcbe-rs` connects to Minecraft Bedrock Edition servers and friend worlds without running the official game client. You can control the player from a terminal, play or spectate in a browser-based 3D WebUI, drive the bot from an AI agent over MCP, or capture the player view in OBS.
 
-This is an early client foundation, **not a fully compatible or playable
-client**. LAN discovery, Xbox Live sessions,
-resource packs, world initialization, chat, movement, and GUI are not yet
-implemented. Offline login only works on servers that accept offline identities.
-RakNet is not implemented; NetherNet is the primary transport.
+The client uses NetherNet as its primary transport (HTTP signaling for dedicated servers, LAN UDP discovery for local worlds, and Xbox Live Player Messaging WebSocket signaling for friend worlds). Protocol support is currently pinned to `V2225` from `bedrock-rs`.
+
+## What it supports
+
+- Direct server connections over NetherNet HTTP signaling (both offline login and Microsoft device-code online login).
+- Xbox Live friend world and LAN NetherNet world discovery and joining, from the CLI, HTTP/MCP API, or WebUI title screen.
+- World decoding and gameplay state tracking: sub-chunks, biome color blending, collision physics, inventory and containers, crafting, mining, block placement, entities, and creative flight.
+- Browser 3D WebUI built with Three.js and React, bundled directly into `mcbe-rs-api`, plus a Tauri desktop wrapper.
+- Local control API over HTTP (`POST /command`), WebSocket (`GET /ws`), and Streamable HTTP / stdio MCP (`/mcp`) for automation and LLM agents.
+- Optional OBS streaming sidecar (`mcbe-rs-stream`) with a control panel and clean Browser Source 3D viewport.
+
+## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `crates/mcbe-rs-core` | Bedrock session, NetherNet and Xbox Live friend transport, chunk decoding, physics, actors, and inventory |
+| `crates/mcbe-rs-runtime` | Shared session controller, command batching, terrain snapshots, and MCP execution logs |
+| `crates/mcbe-rs-api` | Loopback HTTP, WebSocket, and MCP server that also serves the embedded WebUI |
+| `crates/mcbe-rs-stream` | OBS control panel and Browser Source 3D viewport (`127.0.0.1:8788`) |
+| `crates/mcbe-rs-cli` | Terminal tool for server queries, direct login, and friend world joining |
+| `crates/mcbe-rs-types` | Shared command, state, and event types |
+| `apps/mcbe-rs-webui` | Browser 3D client source |
+| `apps/mcbe-rs-desktop` | Tauri desktop app |
+
+## Quick start
+
+### Prerequisites
+
+- Rust toolchain (Rust 1.93 or newer, Cargo)
+- Node.js 20+ and npm (only needed when building or developing the WebUI)
+- A Bedrock server with a NetherNet HTTP signaling endpoint, a LAN world, or a signed-in Microsoft account with an active friend world
+
+### 1. Query or connect from the CLI
 
 ```sh
+# Check server info (game version, protocol, player count)
 cargo run -p mcbe-rs-cli -- query 127.0.0.1:19132
+
+# Connect with an offline name (for servers with online-mode=false)
 cargo run -p mcbe-rs-cli -- connect 127.0.0.1:19132 PlayerName
-cargo run -p mcbe-rs-cli -- connect-online localhost:19132
+
+# Connect with a Microsoft account (opens a device-code sign-in on first run)
+cargo run -p mcbe-rs-cli -- connect-online 127.0.0.1:19132
 ```
 
-The address must be a hostname or IP address and port of a NetherNet
-HTTP-signaling endpoint. These commands do not work against a RakNet-only UDP
-endpoint. An `online-mode=true` server requires `connect-online`. On the first
-run, sign in using the displayed device code. Later runs reuse the saved
-account and refresh credentials as needed. The cache is an **unencrypted**
-`account.json` in `$XDG_STATE_HOME/mcbe-rs/` (or
-`~/.local/state/mcbe-rs/`), protected by Unix `0700` directory and `0600`
-file permissions. It contains a refresh credential: back it up and handle it
-as a password, never commit or share it. Only one CLI process can use this
-account cache at a time. Never share the sign-in code or paste account tokens
-into a command line. Do
-not disable authentication on a public server merely to use this experimental
-client. For token logins, the core sends an `AuthenticationType`/`Token`
-envelope without the legacy `Certificate` field. The NetherNet signaling and
-Bedrock Login use the same P-384 key. Signed client metadata uses the selected
-game version, a stable cached device ID and NetherNet's
-`http://host:port:port` address format. These compatibility adjustments have
-not yet been confirmed against a real dedicated server.
+Pass `--reauth` to `connect-online`, `friends`, or `join-friend` if you want to sign in with a different Microsoft account.
 
-## WebUI: Bedrock entity rendering
+### 2. List and join friend worlds
 
 ```sh
-npm run prepare-vanilla-packs
-npm run dev:webui
+# List joinable Xbox Live friend worlds and local LAN worlds
+cargo run -p mcbe-rs-cli -- friends
+
+# Join by host gamertag, world name, or NetherNet ID
+cargo run -p mcbe-rs-cli -- join-friend "FriendGamertag"
 ```
 
-The preparation script exports models, textures and Japanese translations from the
-pinned Bedrock 1.26.60 [Resource Pack][vanilla-rp]. It requires `tar` when downloading
-the pack; set `MCBE_RESOURCE_PACK_DIR` to use a local extracted copy. Generated
-assets go under `public/vanilla-packs/` in WebUI and desktop. Run preparation
-before building a production bundle that includes the vanilla assets.
+### 3. Run the API server, WebUI, and MCP endpoint
 
-The game view uses server hitboxes, movement, rotation and appearance metadata.
-Player skins are loaded on demand; dropped items, projectiles, vehicles and
-paintings are drawn in the same scene. The server decides gameplay outcomes.
-The renderer supports cuboid models and common render-controller selectors
-(such as variants, babies, tame textures and sheared models). Bedrock's full
-Molang and animation-controller runtime, persona geometry, and server add-on
-visuals are outside this renderer. Entities without compatible assets have a
-built-in fallback.
-The source repositories identify Mojang/Microsoft as the asset owners; check
-their terms before redistributing a build containing the assets.
+```sh
+# Direct server target (offline)
+cargo run -p mcbe-rs-api -- serve 127.0.0.1:19132 --offline BotName
 
-[vanilla-rp]: https://github.com/YozakuraStudios/MCBVanillaResourcePack
-[vanilla-bp]: https://github.com/YozakuraStudios/MCBVanillaBehaviorPack
+# Direct server target (using saved Microsoft account)
+cargo run -p mcbe-rs-api -- serve 127.0.0.1:19132 --online
 
-## HTTP and WebSocket API
+# Start in friend-world mode (pick a friend or LAN world later from the WebUI or API)
+cargo run -p mcbe-rs-api -- serve --friends --online
+```
 
-Run `mcbe-rs-api --help` (or `cargo run -p mcbe-rs-api -- --help`) for the
-[operation reference](crates/mcbe-rs-api/src/api-reference.txt), authentication,
-request IDs, error codes and events. The same commands work over `POST /command`
-and `GET /ws`. After authenticating, send `{"id":"check","op":"ping"}` and
-`{"id":"ops","op":"api_info"}` to check an integration without logging in to
-Bedrock.
+Open `http://127.0.0.1:8787/` in your browser to use the WebUI. From the title screen you can connect to the configured server, open the Friends / LAN dialog to join a friend world, or try the local creative practice world without a server.
 
-The API only binds to loopback. Use an SSH forward or an authenticated TLS
-reverse proxy for remote access. For an external API-only endpoint, set
-`MCBE_API_DISABLE_SESSION_TOKEN=1` and also block `/session-token` at the
-proxy; supply the API token explicitly from the client.
+To also start the OBS stream server on `http://127.0.0.1:8788`, add `--stream` (and optionally `--stream-port <port>`).
 
-## Roadmap
+## WebUI and vanilla assets
 
-1. Verify authenticated Login against a real server and add an OS keychain or
-   encrypted storage backend for stronger account protection.
-2. LAN discovery and additional NetherNet signaling modes.
-3. Resource-pack exchange, world initialization, and player lifecycle.
-4. Chat, input/movement, entities, inventory, and version-specific tests.
-5. Optional RakNet transport and GUI integration.
+The WebUI uses textures and entity models extracted from the pinned Bedrock 1.26.60 [vanilla Resource Pack](https://github.com/YozakuraStudios/MCBVanillaResourcePack). Run the preparation scripts before building the WebUI bundle:
+
+```sh
+npm install
+npm run prepare-vanilla-packs
+npm run build:webui
+```
+
+During frontend development, run `npm run dev:webui` alongside `mcbe-rs-api`. Set `MCBE_RESOURCE_PACK_DIR` if you want to read from a local extracted resource pack instead of downloading it.
+
+Mojang/Microsoft owns the vanilla game assets referenced by the preparation script. Check their terms before redistributing builds that bundle those files.
+
+## API, WebSocket, and MCP
+
+`mcbe-rs-api` listens on `127.0.0.1:8787` by default (`MCBE_API_BIND`, loopback only). All endpoints share the same Bearer token authentication unless `--no-auth` or `MCBE_API_NO_AUTH=1` is set.
+
+- `POST /command`: execute any controller command as JSON (for example `{"op":"observation"}`, `{"op":"list_friend_worlds"}`, or `{"op":"join_friend_world","query":"FriendName"}`).
+- `GET /ws`: send commands and receive real-time events (`text_received`, `motion_updated`, `block_updated`, `entity_spawned`, and others).
+- `GET /friends/worlds`: list discovered Xbox Live friend worlds and LAN worlds.
+- `POST /mcp`, `GET /mcp`, `DELETE /mcp`: Streamable HTTP MCP endpoint for AI clients.
+- `mcbe-rs-api mcp --stdio <target> (--offline <name> | --online)`: direct in-process stdio MCP server with no extra HTTP hop.
+
+Run `cargo run -p mcbe-rs-api -- --help` or read [api-reference.txt](crates/mcbe-rs-api/src/api-reference.txt) for the full list of operations, error codes, and event payloads.
+
+## Account cache and security notes
+
+- Online sign-in stores refresh credentials in an unencrypted `account.json` under `$XDG_STATE_HOME/mcbe-rs/` (or `~/.local/state/mcbe-rs/`) with `0700` directory and `0600` file permissions on Unix. Treat this file like a password and never commit or share it.
+- Only one process can open the account cache at a time.
+- The API token is created automatically next to `account.json` on Unix, or read from `MCBE_API_TOKEN` / `MCBE_API_TOKEN_FILE`.
+- `mcbe-rs-api` only binds to loopback addresses. For remote access, forward the port over SSH or place it behind an authenticated TLS reverse proxy. When exposing only the API externally, set `MCBE_API_DISABLE_SESSION_TOKEN=1` and block `/session-token` at the proxy.
+- Direct server commands expect a NetherNet HTTP signaling endpoint and do not work against RakNet-only UDP servers. Do not disable `online-mode` on a public server just to test offline login.
+
+## License
+
+This project is licensed under the Apache-2.0 License. See [LICENSE](LICENSE) for details.

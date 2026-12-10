@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { deflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
@@ -219,6 +220,24 @@ async function main() {
     await cp(webuiVanillaPacks, desktopVanillaPacks, { recursive: true, force: true });
   } catch {
     // vanilla-packs is optional if not generated yet
+  }
+
+  // Apply procedural 16x16 Cherry Grove & End block/item textures on top of default pack.
+  execFileSync(process.execPath, [path.join(root, "tools/generate-cherry-textures.mjs")], {
+    stdio: "inherit",
+  });
+  execFileSync(process.execPath, [path.join(root, "tools/generate-end-textures.mjs")], {
+    stdio: "inherit",
+  });
+
+  // Sync cached vanilla Minecraft .ogg sounds to webui & desktop if available locally.
+  try {
+    await readFile(path.join(root, ".local/vanilla-sounds/manifest.json"), "utf8");
+    execFileSync(process.execPath, [path.join(root, "tools/prepare-vanilla-sounds.mjs")], {
+      stdio: "inherit",
+    });
+  } catch {
+    // Sounds not yet fetched locally; run `npm run prepare-sounds` when online.
   }
 
   console.log(

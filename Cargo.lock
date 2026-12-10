@@ -4505,15 +4505,24 @@ dependencies = [
  "base64 0.22.1",
  "bedrock",
  "bedrock-services",
+ "bytes",
+ "futures-util",
+ "http",
  "libc",
  "mcbe-rs-types",
  "nbtx",
+ "nethernet",
  "nethernet-tokio",
  "p384",
  "rand 0.10.4",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -4541,6 +4550,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

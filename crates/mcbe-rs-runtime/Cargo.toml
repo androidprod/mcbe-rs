@@ -11,3 +11,4 @@ mcbe-rs-types = { path = "../mcbe-rs-types" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros"] }
+uuid.workspace = true

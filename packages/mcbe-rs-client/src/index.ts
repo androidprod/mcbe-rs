@@ -174,7 +174,30 @@ export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayl
 
   const layersLen = view.getUint32(off, true); off += 4;
   const layersStr = textDecoder.decode(bytes.subarray(off, off + layersLen));
+  off += layersLen;
   const layers = JSON.parse(layersStr) as string[][];
+
+  let biome_palette: string[] | undefined;
+  let biomes: number[] | undefined;
+  if (off + 2 <= bytes.byteLength) {
+    const bCount = view.getUint16(off, true); off += 2;
+    if (bCount > 0) {
+      biome_palette = new Array(bCount);
+      for (let i = 0; i < bCount; i++) {
+        if (off + 2 > bytes.byteLength) break;
+        const nameLen = view.getUint16(off, true); off += 2;
+        biome_palette[i] = textDecoder.decode(bytes.subarray(off, off + nameLen));
+        off += nameLen;
+      }
+      const colCount = sizeX * sizeZ;
+      if (off + colCount * 2 <= bytes.byteLength) {
+        biomes = new Array(colCount);
+        for (let i = 0; i < colCount; i++) {
+          biomes[i] = view.getUint16(off, true); off += 2;
+        }
+      }
+    }
+  }
 
   return {
     y: anchorY,
@@ -186,6 +209,7 @@ export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayl
     cells,
     layers,
     rows: layers[5] ?? layers[0] ?? [],
+    ...(biome_palette && biomes ? { biome_palette, biomes } : {}),
   };
 }
 

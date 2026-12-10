@@ -13,7 +13,7 @@ use crate::world_init::WorldInit;
 use crate::{Protocol, events::SessionUpdate, physics, subchunk};
 pub use crate::world_init::PlayerVitals;
 use anyhow::{Context, Result, bail, ensure};
-use bedrock::network::tokio::Connection;
+use crate::transport::BedrockConnection;
 use bedrock::protocol::v662::enums::{GameType, InputMode, PlayerActionType};
 use bedrock::protocol::v662::types::{ActorRuntimeID, BlockPos, InventoryTransaction, InventoryTransactionData, ItemUseTransactionWithActions};
 use bedrock::protocol::v827::enums::PredictionType;
@@ -270,7 +270,7 @@ pub struct TransferTarget {
 
 /// A logged-in session. Packets received alongside login success are retained.
 pub struct Session {
-    connection: Connection<Protocol>,
+    connection: BedrockConnection,
     pending: VecDeque<Protocol>,
     resource_packs: crate::resource_packs::ResourcePackNegotiation,
     world_init: WorldInit,
@@ -310,6 +310,7 @@ pub struct Session {
     mining_swing_pending: bool,
     last_broadcast_held: Option<(u8, i16, u32)>,
     local_flying: bool,
+    flight_start_pending: bool,
     camera_mode: String,
     block_actions: Vec<PlayerBlockActionData<Protocol>>,
     using_item: Option<(u8, Instant)>,
@@ -338,7 +339,7 @@ impl Session {
     /// Take ownership after login, retaining packets received in the same batch.
     #[allow(dead_code)]
     pub(crate) fn new(
-        connection: Connection<Protocol>,
+        connection: BedrockConnection,
         pending: VecDeque<Protocol>,
         chat_identity: ChatIdentity,
     ) -> Self {
@@ -352,7 +353,7 @@ impl Session {
 
     /// Take ownership after login with an explicit resource-pack policy.
     pub(crate) fn new_with_policy(
-        mut connection: Connection<Protocol>,
+        mut connection: BedrockConnection,
         pending: VecDeque<Protocol>,
         chat_identity: ChatIdentity,
         resource_pack_policy: crate::resource_packs::ResourcePackPolicy,
@@ -397,6 +398,7 @@ impl Session {
             mining_swing_pending: false,
             last_broadcast_held: None,
             local_flying: false,
+            flight_start_pending: false,
             camera_mode: "first_person".to_owned(),
             block_actions: Vec::new(),
             using_item: None,
@@ -1041,6 +1043,7 @@ impl Session {
                         "category": actor.category().as_str(),
                         "name": identity.map(|(name, _)| name),
                         "uuid": identity.map(|(_, uuid)| uuid.to_string()),
+                        "game_mode": extra.and_then(|m| m.game_mode),
                         "skin_revision": identity.and_then(|(_, uuid)| self.actors.player_skin(&uuid)).map(|skin| skin.revision),
                         "nametag": extra.and_then(|m| m.nametag.as_deref()),
                         "feet": actor.feet,
@@ -2030,11 +2033,12 @@ impl Session {
         self.world_init.difficulty
     }
 
-    /// Whether received ability layers permit flight (or the player is in Creative mode).
+    /// Whether received ability layers permit flight (or the player is in Creative/Spectator mode).
     pub fn may_fly(&self) -> Option<bool> {
-        self.world_init
-            .unanimous_ability(1 << 10)
-            .or_else(|| self.is_creative().then_some(true))
+        if self.is_creative() || self.is_spectator() {
+            return Some(true);
+        }
+        self.world_init.unanimous_ability(1 << 10)
     }
 
     /// Whether the player is currently flying (either confirmed by server abilities or locally toggled when permitted).
@@ -4116,6 +4120,7 @@ impl Session {
             }
             self.client_tick = self.client_tick.saturating_add(1);
             self.local_flying = enabled;
+            self.flight_start_pending = false;
             if enabled {
                 let mut airborne = motion;
                 airborne.on_ground = false;
@@ -4138,8 +4143,21 @@ impl Session {
         Ok(())
     }
 
-    /// Replace the short-lived movement intent for server-confirmed ability flight.
+    /// Replace the short-lived movement intent for server-confirmed or creative ability flight.
+    /// In Creative mode (or when `may_fly` is granted), calling `drive_flight` automatically
+    /// activates local flight if not yet flying so bots can take off in one step.
     pub fn drive_flight(&mut self, axes: [f32; 3], pitch: f32, yaw: f32) -> Result<()> {
+        if !self.is_spectator()
+            && !self.local_flying
+            && (self.is_creative() || self.may_fly() == Some(true))
+        {
+            self.local_flying = true;
+            self.flight_start_pending = true;
+            if let Some(m) = &mut self.motion {
+                m.on_ground = false;
+                m.velocity_y = 0.0;
+            }
+        }
         self.drive_vertical(VerticalMedium::Flight, axes, pitch, yaw)
     }
 
@@ -4308,16 +4326,34 @@ impl Session {
                 input.input_data.push(PlayerAuthInputData::DescendBlock);
             }
         }
+        let start_flight_now = self.flight_start_pending && drive.medium == VerticalMedium::Flight;
+        if start_flight_now {
+            self.flight_start_pending = false;
+            input.input_data.push(PlayerAuthInputData::StartFlying);
+        }
         if touched_ground {
             input.input_data.push(PlayerAuthInputData::StopFlying);
             self.local_flying = false;
+            self.flight_start_pending = false;
             self.vertical_drive = None;
         }
         let placement = self.placement.take()
             .filter(|pending| pending.timing == PlacementTiming::Immediate
                 && self.placement_still_valid(pending, self.eye_position_for_motion(before)));
         self.attach_gameplay_actions(&mut input, before, placement);
-        let mut outbound = vec![Protocol::PlayerAuthInputPacket(Box::new(input))];
+        let mut outbound = Vec::with_capacity(3);
+        if start_flight_now {
+            use bedrock::protocol::v662::packets::{RequestAbilityPacket, RequestAbilityType};
+            use bedrock::protocol::v776::enums::AbilitiesIndex;
+            outbound.push(Protocol::RequestAbilityPacket(Box::new(RequestAbilityPacket {
+                ability: AbilitiesIndex::Flying,
+                value_type: RequestAbilityType::Bool {
+                    variable_value: true,
+                    default_value: 0.0,
+                },
+            })));
+        }
+        outbound.push(Protocol::PlayerAuthInputPacket(Box::new(input)));
         if touched_ground {
             use bedrock::protocol::v662::packets::{RequestAbilityPacket, RequestAbilityType};
             use bedrock::protocol::v776::enums::AbilitiesIndex;
@@ -5087,8 +5123,12 @@ impl Session {
         let was_flying = self.world_init.possibly_flying();
         self.world_init = world_init;
         if matches!(packet, Protocol::UpdateAbilitiesPacket(_)) {
-            if self.world_init.unanimous_ability(1 << 10) == Some(false) {
+            if !self.is_creative()
+                && !self.is_spectator()
+                && self.world_init.unanimous_ability(1 << 10) == Some(false)
+            {
                 self.local_flying = false;
+                self.flight_start_pending = false;
             } else if let Some(server_flying) = self.world_init.unanimous_ability(1 << 9) {
                 if server_flying {
                     self.local_flying = true;
@@ -5760,11 +5800,9 @@ fn sweep_single_axis_clear(
         return base;
     }
     let is_clear = |cand: &physics::VerticalMotion| -> bool {
-        match body_clear_with_height(cand.feet, world, height) {
-            Some(false) => true,
-            Some(true) => base.on_ground,
-            None => false,
-        }
+        // Passable blocks (vines, ladders, webs) have no solid collision box and must not trap
+        // the player horizontally, whether grounded or airborne.
+        body_clear_with_height(cand.feet, world, height).is_some()
     };
     let mut full = base;
     if axis_x {
@@ -6191,9 +6229,6 @@ fn standing_step_with_height(
     height: f32,
 ) -> Option<physics::VerticalMotion> {
     let current_passable = body_clear_with_height(current.feet, world, height)?;
-    if current_passable && !current.on_ground {
-        return None;
-    }
     let mut next = current;
     // Sweep each axis in short increments; never tunnel across a wall. A
     // blocked horizontal component must not freeze vertical gravity.
@@ -6215,8 +6250,8 @@ fn standing_step_with_height(
             };
             *axis += velocity / steps as f32;
             match body_clear_with_height(destination, world, height) {
-                Some(false) => next.feet = destination,
-                _ => {
+                Some(_) => next.feet = destination,
+                None => {
                     retained = 0.0;
                     break;
                 }
@@ -6233,8 +6268,11 @@ fn standing_step_with_height(
     }
     next.step_with_height(world, height).ok()?;
     let next_passable = body_clear_with_height(next.feet, world, height)?;
-    if next_passable && !next.on_ground {
-        return None;
+    if (current_passable || next_passable) && !next.on_ground {
+        // Clamp downward fall speed inside climbable vines/ladders without freezing movement.
+        next.velocity_y = next.velocity_y.max(-0.15);
+        next.velocity_xz.0 = next.velocity_xz.0.clamp(-0.15, 0.15);
+        next.velocity_xz.1 = next.velocity_xz.1.clamp(-0.15, 0.15);
     }
     Some(next)
 }
@@ -7875,7 +7913,11 @@ mod tests {
         );
         let mut airborne = near_edge;
         airborne.on_ground = false;
-        assert!(standing_step(airborne, &GroundedVines).is_none());
+        airborne.velocity_xz = (0.0, 0.2);
+        let airborne_next = standing_step(airborne, &GroundedVines)
+            .expect("airborne player in vines should not get stuck");
+        assert!(airborne_next.feet.2 > airborne.feet.2);
+        assert!(airborne_next.velocity_y >= -0.15);
         struct RaisedGrass;
         impl CollisionWorld for RaisedGrass {
             fn block(&self, _x: i32, y: i32, z: i32) -> BlockCollision {

@@ -104,6 +104,7 @@ export function actorLayers(
     "query.is_invisible": !!actor.invisible,
     "query.is_on_fire": !!actor.on_fire,
     "query.is_alive": actor.health !== 0,
+    "query.death_ticks": actor.health === 0 ? 2 : 0,
     "query.is_saddled": !!actor.saddled,
     "query.has_cape": false,
     "query.has_player_skin": false,

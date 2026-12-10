@@ -1,10 +1,10 @@
 mcbe-rs-api — HTTP and WebSocket control for one Bedrock session
 
 USAGE
-  mcbe-rs-api serve <bedrock-ip:port> (--offline <name> | --online) [--no-auth] [--stream] [--stream-port <port>]
-  mcbe-rs-api mcp   <bedrock-ip:port> (--offline <name> | --online) [--no-auth] [--stream] [--stream-port <port>]
+  mcbe-rs-api serve (<bedrock-ip:port> | --friends) (--offline <name> | --online) [--no-auth] [--stream] [--stream-port <port>]
+  mcbe-rs-api mcp   (<bedrock-ip:port> | --friends) (--offline <name> | --online) [--no-auth] [--stream] [--stream-port <port>]
   mcbe-rs-api mcp --stdio [--no-auth]
-  mcbe-rs-api mcp --stdio <bedrock-ip:port> (--offline <name> | --online) [--stream] [--stream-port <port>]
+  mcbe-rs-api mcp --stdio (<bedrock-ip:port> | --friends) (--offline <name> | --online) [--stream] [--stream-port <port>]
   mcbe-rs-api -h | --help
 
   Both serve and mcp start disconnected; call connect to log in to the configured
@@ -53,6 +53,7 @@ HTTP
   GET  /packs                 Summary of loaded Behavior Packs, Resource Packs, custom blocks & geometries
   POST /packs/load            Load Behavior/Resource Packs via bedrock-rs ({"paths":[...]})
   POST /level/block           Inspect a block directly in a Bedrock LevelDB world via bedrock-rs
+  GET  /friends/worlds        List joinable Xbox Live friend worlds and LAN NetherNet worlds
   Success: {"result":...}   Command error: {"code":"...","error":"..."}
   Authentication failures are HTTP 401. Command errors use HTTP 404 (not_found),
   409 (session_error), 422 (invalid_input), 502 (login_failed), or 503
@@ -141,6 +142,7 @@ OPERATIONS
                                            InventoryContent sync completion before returning.
   {"op":"move_inventory","from":9,"to":0}  Move a full stack from slot 0..35 into an empty slot 0..35.
   {"op":"place_block","position":[0,64,0],"face":1,"click":[0.5,1,0.5],"slot":4}
+  {"op":"place_block_at","position":[0,65,0],"item":"oak_planks"}
                                            Click a known full block using the selected slot.
                                            Click coordinates are relative to the clicked
                                            block (0..1). Bedrock decides the result.
@@ -290,6 +292,7 @@ OPERATIONS
                                            Aim at and move toward a tracked entity until within min_distance
   {"op":"avoid_obstacle"}                  Detect obstacles ahead and jump or sidestep around them
   {"op":"scan_area","min":[0,60,0],"max":[8,68,8]}
+  {"op":"scan_layer","y":64,"radius":8}
                                            Scan loaded non-air blocks inside box [min..max] (span <= 32 per axis)
   {"op":"get_combat_state"}                Read combat state (vitals, held weapon, nearby hostiles, in-reach targets)
   {"op":"get_player_list"}                 Read server player roster and currently visible players
@@ -356,6 +359,10 @@ OPERATIONS
   {"op":"get_transfer"}                    Read latest TransferPlayerPacket destination if server requested transfer
   {"op":"send_network_latency","timestamp":12345}
                                            Send client-initiated NetworkStackLatencyPacket ping probe
+  {"op":"list_friend_worlds","include_lan":true,"lan_timeout_ms":1000}
+                                           List joinable Xbox Live friend worlds and LAN NetherNet worlds
+  {"op":"join_friend_world","query":"FriendName"}
+                                           Join a discovered Xbox Live or LAN friend world by host/world name or explicit NetherNet/Pmsg IDs
 
   accepted:true acknowledges a request, not a confirmed game-world change.
   Inventory requests with a request_id emit inventory_request_result.

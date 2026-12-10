@@ -12,10 +12,10 @@ use mcbe_rs_types::command::{Command, MinePhase, OPERATIONS};
 use mcbe_rs_types::events::SessionEventDto;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::SocketAddr,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -29,12 +29,215 @@ pub enum Login {
     CachedOnline,
 }
 
+/// Target destination for a bot session: direct server IP:port, friend world, or unbound.
+#[derive(Clone, Debug)]
+pub enum ConnectTarget {
+    Server(SocketAddr),
+    FriendWorld(mcbe_rs_core::FriendWorldTarget),
+    Unbound,
+}
+
 enum Request {
     Command(Command, oneshot::Sender<Result<Value>>),
+    Batch {
+        steps: Vec<(String, Command)>,
+        stop_on_error: bool,
+        budget: Duration,
+        reply: oneshot::Sender<Result<Value>>,
+    },
     TerrainSnapshot {
         radius: i32,
         reply: oneshot::Sender<Result<Option<Value>>>,
     },
+}
+
+fn api_info_payload() -> &'static Value {
+    static INFO: OnceLock<Value> = OnceLock::new();
+    INFO.get_or_init(|| {
+        json!({
+            "version": 1,
+            "bedrock_protocol": mcbe_rs_core::PROTOCOL_VERSION,
+            "operations": OPERATIONS,
+            "websocket": "/ws",
+            "command_endpoint": "/command",
+            "observation_endpoint": "/observation",
+            "events": [
+                "text_received", "status_changed", "disconnected", "phase_changed",
+                "player_changed", "world_reset", "inventory_content_received",
+                "inventory_updated", "inventory_request_result", "player_roster_changed",
+                "entity_spawned", "entity_removed", "item_spawned", "item_picked_up",
+                "entity_died", "entity_hurt", "entity_animated", "command_output",
+                "vitals_changed", "respawning_changed", "motion_updated", "actors_updated", "local_swing",
+                "time_updated", "sub_chunks_received", "block_updated", "weather_changed",
+                "title_received", "toast_received", "sound_played", "particle_spawned",
+                "block_break_progress",
+                "boss_bar_updated", "modal_form_requested", "modal_forms_closed",
+                "container_opened", "container_closed", "container_data_updated",
+                "item_cooldown_started", "packet_violation_warning",
+                "network_stack_latency", "chunk_publisher_updated",
+                "available_commands_received", "available_actor_identifiers_received",
+                "transfer_requested", "resource_pack_download_completed",
+                "block_actor_data_updated", "events_lagged"
+            ],
+            "ai_guide": {
+                "coordinates": "Right-handed Bedrock world coordinates. Eye height is 1.62 above feet.",
+                "rotation": "pitch in [-90, 90] (-90 up, +90 down); yaw in degrees (0=+Z south, 90=-X west, 180=-Z north, 270=+X east).",
+                "faces": { "0": "bottom(-Y)", "1": "top(+Y)", "2": "north(-Z)", "3": "south(+Z)", "4": "west(-X)", "5": "east(+X)" },
+                "recommended_loop": "Subscribe to /ws events, call observation for lightweight state, scan_blocks or raycast for targeting, look_at/drive/jump/mine/place_block/use_item/attack/chat for actions."
+            }
+        })
+    })
+}
+
+fn try_call_local_sync(cmd: &Command) -> Option<Result<Value>> {
+    match cmd {
+        Command::Ping => Some(Ok(json!({"pong":true}))),
+        Command::ApiInfo => Some(Ok(api_info_payload().clone())),
+        Command::BlockState { runtime_id } => Some(
+            block_state_record(*runtime_id)
+                .context("unregistered block hash")
+                .context(Failure::NotFound),
+        ),
+        Command::GetPacks => {
+            let overlay = mcbe_rs_core::registry::pack_overlay_snapshot();
+            Some(Ok(pack_overlay_summary_value(&overlay)))
+        }
+        Command::EntityHitbox { kind } => Some(
+            entity_hitbox_record(kind)
+                .context("unknown entity kind")
+                .context(Failure::NotFound),
+        ),
+        _ => None,
+    }
+}
+
+fn is_batchable_in_owner(cmd: &Command) -> bool {
+    !matches!(
+        cmd,
+        Command::ExecuteSequence { .. }
+            | Command::WaitUntil { .. }
+            | Command::LoadPacks { .. }
+            | Command::LevelBlock { .. }
+            | Command::Connect
+            | Command::Reconnect
+            | Command::ListFriendWorlds { .. }
+            | Command::JoinFriendWorld { .. }
+            | Command::Mine { wait: Some(true), .. }
+            | Command::ConsumeItem { .. }
+            | Command::Craft { .. }
+            | Command::RepeatInteract { .. }
+            | Command::ResyncInventory { wait: Some(true), .. }
+    )
+}
+
+fn should_record_action(cmd: &Command) -> bool {
+    !matches!(
+        cmd,
+        Command::GetActionResult
+            | Command::GetActionStatus
+            | Command::GetActionHistory { .. }
+            | Command::Observation
+            | Command::Status
+            | Command::Terrain
+            | Command::Drive { .. }
+            | Command::DriveFlight { .. }
+            | Command::Ping
+            | Command::ApiInfo
+            | Command::GetWorldSnapshot { .. }
+            | Command::ScanBlocks { .. }
+            | Command::GetNearbyBlocks { .. }
+            | Command::ScanArea { .. }
+            | Command::ScanLayer { .. }
+            | Command::GetBlock { .. }
+            | Command::Raycast { .. }
+            | Command::GetInventory
+            | Command::GetInventorySummary
+            | Command::GetHotbar
+            | Command::GetPlayerState
+            | Command::GetPlayerPosition
+            | Command::GetPlayerRotation
+            | Command::GetPlayerVitals
+            | Command::GetPlayerStatus
+            | Command::GetPlayerList
+            | Command::PlayerList
+            | Command::PlayerInfo { .. }
+            | Command::GetNearbyEntities { .. }
+            | Command::GetEntityState { .. }
+            | Command::GetEntityEquipment { .. }
+            | Command::GetEntityAttributes { .. }
+            | Command::GetCombatState
+            | Command::GetWorldInfo
+            | Command::GetWorldState
+            | Command::GetWorldTime
+            | Command::GetTime
+            | Command::GetWeather
+            | Command::GetDimension
+            | Command::GetChunks { .. }
+            | Command::GetBiome { .. }
+            | Command::GetNavigationStatus
+            | Command::GetMovementState
+            | Command::GetViewState { .. }
+            | Command::GetInputState
+            | Command::GetCameraState
+            | Command::GetDebugState
+    )
+}
+
+fn fast_op_name(cmd: &Command) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    let static_name = match cmd {
+        Command::Connect => Some("connect"),
+        Command::Disconnect => Some("disconnect"),
+        Command::Reconnect => Some("reconnect"),
+        Command::ListFriendWorlds { .. } => Some("list_friend_worlds"),
+        Command::JoinFriendWorld { .. } => Some("join_friend_world"),
+        Command::Look { .. } => Some("look"),
+        Command::LookAt { .. } => Some("look_at"),
+        Command::LookAtActor { .. } => Some("look_at_actor"),
+        Command::LookDelta { .. } => Some("look_delta"),
+        Command::Walk { .. } => Some("walk"),
+        Command::WalkX { .. } => Some("walk_x"),
+        Command::Navigate { .. } => Some("navigate"),
+        Command::Navigate3d { .. } => Some("navigate_3d"),
+        Command::Jump => Some("jump"),
+        Command::Stop => Some("stop"),
+        Command::Mine { .. } => Some("mine"),
+        Command::PlaceBlock { .. } => Some("place_block"),
+        Command::PlaceBlockAt { .. } => Some("place_block_at"),
+        Command::JumpPlaceBlock { .. } => Some("jump_place_block"),
+        Command::UseItem { .. } => Some("use_item"),
+        Command::ReleaseItem { .. } => Some("release_item"),
+        Command::Attack { .. } => Some("attack"),
+        Command::AttackNearest { .. } => Some("attack_nearest"),
+        Command::InteractActor { .. } => Some("interact_actor"),
+        Command::Chat { .. } => Some("chat"),
+        Command::SelectHotbar { .. } => Some("select_hotbar"),
+        Command::EquipItem { .. } => Some("equip_item"),
+        Command::EquipArmor { .. } => Some("equip_armor"),
+        Command::EquipBestWeapon => Some("equip_best_weapon"),
+        Command::UnequipItem { .. } => Some("unequip_item"),
+        Command::Craft { .. } => Some("craft"),
+        Command::ConsumeItem { .. } => Some("consume_item"),
+        Command::PickupItems { .. } => Some("pickup_items"),
+        Command::DropItem { .. } => Some("drop_item"),
+        Command::OpenContainer { .. } => Some("open_container"),
+        Command::CloseContainer => Some("close_container"),
+        Command::TransferContainer { .. } => Some("transfer_container"),
+        Command::CancelAction { .. } => Some("cancel_action"),
+        Command::CancelAllActions => Some("cancel_all_actions"),
+        Command::ExecuteCommand { .. } => Some("execute_command"),
+        _ => None,
+    };
+    if let Some(name) = static_name {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(
+            serde_json::to_value(cmd)
+                .ok()
+                .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned()),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -85,11 +288,16 @@ pub struct Controller {
 impl Controller {
     /// Start disconnected. Dropping all handles shuts down the owner.
     pub fn start(server: SocketAddr, login: Login) -> Self {
+        Self::start_target(ConnectTarget::Server(server), login)
+    }
+
+    /// Start disconnected with a generalized connection target (server, friend world, or unbound).
+    pub fn start_target(target: ConnectTarget, login: Login) -> Self {
         // Larger command & event buffers prevent spurious 503/lag drops on high-latency servers.
         let (tx, rx) = mpsc::channel(256);
         let (events, _) = broadcast::channel(1024);
         let (mcp_log_tx, _) = broadcast::channel(128);
-        tokio::spawn(owner(rx, events.clone(), server, login));
+        tokio::spawn(owner(rx, events.clone(), target, login));
         Self {
             tx,
             events,
@@ -159,45 +367,10 @@ impl Controller {
     }
 
     pub async fn call(&self, cmd: Command) -> Result<Value> {
+        if let Some(local) = try_call_local_sync(&cmd) {
+            return local;
+        }
         let cmd = match cmd {
-            Command::Ping => return Ok(json!({"pong":true})),
-            Command::ApiInfo => return Ok(json!({
-                "version": 1,
-                "bedrock_protocol": mcbe_rs_core::PROTOCOL_VERSION,
-                "operations": OPERATIONS,
-                "websocket": "/ws",
-                "command_endpoint": "/command",
-                "observation_endpoint": "/observation",
-                "events": [
-                    "text_received", "status_changed", "disconnected", "phase_changed",
-                    "player_changed", "world_reset", "inventory_content_received",
-                    "inventory_updated", "inventory_request_result", "player_roster_changed",
-                    "entity_spawned", "entity_removed", "item_spawned", "item_picked_up",
-                    "entity_died", "entity_hurt", "entity_animated", "command_output",
-                    "vitals_changed", "respawning_changed", "motion_updated", "actors_updated", "local_swing",
-                    "time_updated", "sub_chunks_received", "block_updated", "weather_changed",
-                    "title_received", "toast_received", "sound_played", "particle_spawned",
-                    "block_break_progress",
-                    "boss_bar_updated", "modal_form_requested", "modal_forms_closed",
-                    "container_opened", "container_closed", "container_data_updated",
-                    "item_cooldown_started", "packet_violation_warning",
-                    "network_stack_latency", "chunk_publisher_updated",
-                    "available_commands_received", "available_actor_identifiers_received",
-                    "transfer_requested", "resource_pack_download_completed",
-                    "block_actor_data_updated", "events_lagged"
-                ],
-                "ai_guide": {
-                    "coordinates": "Right-handed Bedrock world coordinates. Eye height is 1.62 above feet.",
-                    "rotation": "pitch in [-90, 90] (-90 up, +90 down); yaw in degrees (0=+Z south, 90=-X west, 180=-Z north, 270=+X east).",
-                    "faces": { "0": "bottom(-Y)", "1": "top(+Y)", "2": "north(-Z)", "3": "south(+Z)", "4": "west(-X)", "5": "east(+X)" },
-                    "recommended_loop": "Subscribe to /ws events, call observation for lightweight state, scan_blocks or raycast for targeting, look_at/drive/jump/mine/place_block/use_item/attack/chat for actions."
-                }
-            })),
-            Command::BlockState { runtime_id } => {
-                return block_state_record(runtime_id)
-                    .context("unregistered block hash")
-                    .context(Failure::NotFound);
-            }
             Command::LoadPacks { paths } => {
                 if paths.is_empty() {
                     return Err(anyhow::anyhow!("paths must not be empty"))
@@ -211,15 +384,6 @@ impl Controller {
                 .context(Failure::Unavailable)?
                 .context(Failure::Input)?;
                 return Ok(pack_overlay_summary_value(&overlay));
-            }
-            Command::GetPacks => {
-                let overlay = mcbe_rs_core::registry::pack_overlay_snapshot();
-                return Ok(pack_overlay_summary_value(&overlay));
-            }
-            Command::EntityHitbox { kind } => {
-                return entity_hitbox_record(&kind)
-                    .context("unknown entity kind")
-                    .context(Failure::NotFound);
             }
             Command::LevelBlock {
                 world_dir,
@@ -250,10 +414,6 @@ impl Controller {
                     return Err(anyhow::anyhow!("steps must contain 1..=64 commands"))
                         .context(Failure::Input);
                 }
-                let stop_err = stop_on_error.unwrap_or(true);
-                let delay = Duration::from_millis(step_delay_ms.unwrap_or(0).min(5_000));
-                let budget = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(100, 120_000));
-                let started = Instant::now();
                 let mut parsed: Vec<(String, Command)> = Vec::with_capacity(steps.len());
                 for (idx, raw) in steps.into_iter().enumerate() {
                     let op = raw
@@ -272,66 +432,111 @@ impl Controller {
                     }
                     parsed.push((op, step_cmd));
                 }
-                let total_steps = parsed.len();
-                let mut results = Vec::with_capacity(total_steps);
-                let mut overall_status = "completed";
-                for (index, (op, step_cmd)) in parsed.into_iter().enumerate() {
-                    if started.elapsed() >= budget {
-                        overall_status = "timed_out";
+                return self
+                    .call_sequence(
+                        parsed,
+                        stop_on_error.unwrap_or(true),
+                        step_delay_ms.unwrap_or(0),
+                        timeout_ms.unwrap_or(60_000),
+                    )
+                    .await;
+            }
+            Command::Mine {
+                phase: phase @ (None | Some(MinePhase::Start)),
+                position,
+                face,
+                aim,
+                enforce_reach,
+                wait: Some(true),
+                timeout_ms,
+            } => {
+                // Start mining via owner, then wait outside the owner task so WebUI drive/input
+                // and other requests are never blocked while the block breaks.
+                let start_res = Box::pin(self.call(Command::Mine {
+                    phase,
+                    position,
+                    face,
+                    aim,
+                    enforce_reach,
+                    wait: Some(false),
+                    timeout_ms: None,
+                }))
+                .await?;
+                if start_res["accepted"].as_bool() != Some(true)
+                    || start_res["instant"].as_bool() == Some(true)
+                    || start_res["completed"].as_bool() == Some(true)
+                {
+                    return Ok(start_res);
+                }
+                let Some(pos_arr) = start_res["position"].as_array().filter(|a| a.len() == 3) else {
+                    return Ok(start_res);
+                };
+                let pos = [
+                    pos_arr[0].as_i64().unwrap_or(0) as i32,
+                    pos_arr[1].as_i64().unwrap_or(0) as i32,
+                    pos_arr[2].as_i64().unwrap_or(0) as i32,
+                ];
+                let resolved_face = start_res["face"].as_u64().map(|v| v as u8);
+                let expected_secs = start_res["break_seconds"]
+                    .as_f64()
+                    .map(|v| v as f32)
+                    .unwrap_or(1.0)
+                    .clamp(0.05, 30.0);
+                let budget = Duration::from_millis(
+                    timeout_ms
+                        .unwrap_or(((expected_secs * 1000.0) as u64).saturating_add(2500))
+                        .clamp(200, 60_000),
+                );
+                let expected_dur = Duration::from_secs_f32(expected_secs);
+                let started = Instant::now();
+                let mut finished = false;
+                while started.elapsed() < budget {
+                    if started.elapsed() >= expected_dur {
+                        let _ = Box::pin(self.call(Command::Mine {
+                            phase: Some(MinePhase::Finish),
+                            position: Some(pos),
+                            face: resolved_face,
+                            aim,
+                            enforce_reach,
+                            wait: Some(false),
+                            timeout_ms: None,
+                        }))
+                        .await;
+                        finished = true;
                         break;
                     }
-                    let step_start = Instant::now();
-                    let remaining = budget.saturating_sub(started.elapsed());
-                    let step_res =
-                        tokio::time::timeout(remaining, Box::pin(self.call(step_cmd))).await;
-                    let step_ms = step_start.elapsed().as_millis() as u64;
-                    match step_res {
-                        Ok(Ok(val)) => {
-                            results.push(json!({
-                                "index": index,
-                                "op": op,
-                                "status": "completed",
-                                "duration_ms": step_ms,
-                                "result": val
-                            }));
-                        }
-                        Ok(Err(err)) => {
-                            results.push(json!({
-                                "index": index,
-                                "op": op,
-                                "status": "failed",
-                                "duration_ms": step_ms,
-                                "error": format!("{err:#}")
-                            }));
-                            overall_status = "failed";
-                            if stop_err {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            results.push(json!({
-                                "index": index,
-                                "op": op,
-                                "status": "timed_out",
-                                "duration_ms": step_ms,
-                                "error": "sequence timeout exceeded"
-                            }));
-                            overall_status = "timed_out";
-                            break;
-                        }
+                    if let Ok(st) = Box::pin(self.call(Command::GetActionStatus)).await
+                        && st["mining"]["active"].as_bool() == Some(false)
+                    {
+                        finished = true;
+                        break;
                     }
-                    if !delay.is_zero() && index + 1 < total_steps && started.elapsed() < budget {
-                        tokio::time::sleep(delay.min(budget.saturating_sub(started.elapsed())))
-                            .await;
-                    }
+                    let sleep_for = Duration::from_millis(50)
+                        .min(expected_dur.saturating_sub(started.elapsed()).max(Duration::from_millis(10)))
+                        .min(budget.saturating_sub(started.elapsed()));
+                    tokio::time::sleep(sleep_for).await;
+                }
+                if !finished {
+                    let _ = Box::pin(self.call(Command::Mine {
+                        phase: Some(MinePhase::Abort),
+                        position: Some(pos),
+                        face: resolved_face,
+                        aim,
+                        enforce_reach,
+                        wait: Some(false),
+                        timeout_ms: None,
+                    }))
+                    .await;
                 }
                 return Ok(json!({
-                    "completed": overall_status == "completed",
-                    "status": overall_status,
-                    "total_steps": total_steps,
-                    "executed_steps": results.len(),
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                    "steps": results
+                    "accepted": true,
+                    "mining": false,
+                    "completed": finished,
+                    "timed_out": !finished,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                    "phase": if finished { MinePhase::Finish } else { MinePhase::Abort },
+                    "position": pos,
+                    "face": resolved_face
                 }));
             }
             Command::WaitUntil {
@@ -497,6 +702,171 @@ impl Controller {
             .await
             .context("bot controller stopped")
             .context(Failure::Unavailable)?
+    }
+
+    /// Execute a pre-validated sequence of typed commands without redundant JSON round-trips.
+    /// When `step_delay_ms == 0` and all steps can run directly inside the owner task, the entire
+    /// batch is dispatched in a single mpsc round-trip (or zero round-trips for local-only commands).
+    pub async fn call_sequence(
+        &self,
+        steps: Vec<(String, Command)>,
+        stop_on_error: bool,
+        step_delay_ms: u64,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        if steps.is_empty() || steps.len() > 64 {
+            return Err(anyhow::anyhow!("steps must contain 1..=64 commands"))
+                .context(Failure::Input);
+        }
+        let delay = Duration::from_millis(step_delay_ms.min(5_000));
+        let budget = Duration::from_millis(timeout_ms.clamp(100, 120_000));
+        let started = Instant::now();
+
+        // Fast path 1: all steps are synchronous local commands and no inter-step delay is requested.
+        if delay.is_zero()
+            && steps.iter().all(|(_, cmd)| {
+                matches!(
+                    cmd,
+                    Command::Ping
+                        | Command::ApiInfo
+                        | Command::BlockState { .. }
+                        | Command::GetPacks
+                        | Command::EntityHitbox { .. }
+                )
+            })
+        {
+            let total_steps = steps.len();
+            let mut results = Vec::with_capacity(total_steps);
+            let mut overall_status = "completed";
+            for (index, (op, step_cmd)) in steps.into_iter().enumerate() {
+                if started.elapsed() >= budget {
+                    overall_status = "timed_out";
+                    break;
+                }
+                let step_start = Instant::now();
+                let res = try_call_local_sync(&step_cmd).unwrap_or_else(|| {
+                    Err(anyhow::anyhow!("unexpected non-local command")).context(Failure::Input)
+                });
+                let step_ms = step_start.elapsed().as_millis() as u64;
+                match res {
+                    Ok(val) => {
+                        results.push(json!({
+                            "index": index,
+                            "op": op,
+                            "status": "completed",
+                            "duration_ms": step_ms,
+                            "result": val
+                        }));
+                    }
+                    Err(err) => {
+                        results.push(json!({
+                            "index": index,
+                            "op": op,
+                            "status": "failed",
+                            "duration_ms": step_ms,
+                            "error": format!("{err:#}")
+                        }));
+                        overall_status = "failed";
+                        if stop_on_error {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Ok(json!({
+                "completed": overall_status == "completed",
+                "status": overall_status,
+                "total_steps": total_steps,
+                "executed_steps": results.len(),
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "steps": results
+            }));
+        }
+
+        // Fast path 2: single mpsc round-trip batch directly inside the owner task.
+        if delay.is_zero() && steps.iter().all(|(_, cmd)| is_batchable_in_owner(cmd)) {
+            let (reply, result) = oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.tx.send(Request::Batch {
+                    steps,
+                    stop_on_error,
+                    budget,
+                    reply,
+                }),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("bot busy (command queue timed out)"))
+            .context(Failure::Unavailable)?
+            .map_err(|_| anyhow::anyhow!("bot controller stopped"))
+            .context(Failure::Unavailable)?;
+            return result
+                .await
+                .context("bot controller stopped")
+                .context(Failure::Unavailable)?;
+        }
+
+        // Fallback path: inter-step delay or async/blocking steps (e.g., WaitUntil, LoadPacks).
+        let total_steps = steps.len();
+        let mut results = Vec::with_capacity(total_steps);
+        let mut overall_status = "completed";
+        for (index, (op, step_cmd)) in steps.into_iter().enumerate() {
+            if started.elapsed() >= budget {
+                overall_status = "timed_out";
+                break;
+            }
+            let step_start = Instant::now();
+            let remaining = budget.saturating_sub(started.elapsed());
+            let step_res =
+                tokio::time::timeout(remaining, Box::pin(self.call(step_cmd))).await;
+            let step_ms = step_start.elapsed().as_millis() as u64;
+            match step_res {
+                Ok(Ok(val)) => {
+                    results.push(json!({
+                        "index": index,
+                        "op": op,
+                        "status": "completed",
+                        "duration_ms": step_ms,
+                        "result": val
+                    }));
+                }
+                Ok(Err(err)) => {
+                    results.push(json!({
+                        "index": index,
+                        "op": op,
+                        "status": "failed",
+                        "duration_ms": step_ms,
+                        "error": format!("{err:#}")
+                    }));
+                    overall_status = "failed";
+                    if stop_on_error {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    results.push(json!({
+                        "index": index,
+                        "op": op,
+                        "status": "timed_out",
+                        "duration_ms": step_ms,
+                        "error": "sequence timeout exceeded"
+                    }));
+                    overall_status = "timed_out";
+                    break;
+                }
+            }
+            if !delay.is_zero() && index + 1 < total_steps && started.elapsed() < budget {
+                tokio::time::sleep(delay.min(budget.saturating_sub(started.elapsed()))).await;
+            }
+        }
+        Ok(json!({
+            "completed": overall_status == "completed",
+            "status": overall_status,
+            "total_steps": total_steps,
+            "executed_steps": results.len(),
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "steps": results
+        }))
     }
 
     /// Return a terrain snapshot centered on the player with a configurable horizontal radius (`16..=64` blocks).
@@ -978,31 +1348,105 @@ mod event_conversion_tests {
     }
 }
 
-async fn login_to(server: SocketAddr, login: &Login) -> Result<Session> {
-    match login {
-        Login::Offline(name) => {
-            mcbe_rs_core::connect_offline(&ConnectOptions::new(server, name)).await
+async fn login_to(target: &ConnectTarget, login: &Login) -> Result<Session> {
+    match target {
+        ConnectTarget::Unbound => {
+            bail!("no server or friend world selected yet; call join_friend_world first")
         }
-        Login::CachedOnline => {
-            use mcbe_rs_core::storage::{load_account, open_default_store, save_account};
-            let info = mcbe_rs_core::query_server_info(server, Duration::from_secs(10)).await?;
-            mcbe_rs_core::version::check_protocol(info.protocol)?;
-            let mut store = open_default_store()?;
-            let (mut services, id) = load_account(store.as_mut(), &info.game_version)?
-                .context("no cached account: sign in with mcbe-rs-cli connect-online first")?;
-            let mut opts = ConnectOptions::new(server, "");
-            opts.device_id = Some(id);
-            opts.game_version = info.game_version;
-            let connected = mcbe_rs_core::connect_online(&opts, &mut services).await;
-            if let Err(error) = save_account(store.as_mut(), &services, id) {
-                if let Ok(session) = connected {
-                    session.close().await;
-                }
-                return Err(error).context("saving account after connection attempt");
+        ConnectTarget::Server(server) => match login {
+            Login::Offline(name) => {
+                mcbe_rs_core::connect_offline(&ConnectOptions::new(*server, name)).await
             }
-            connected
+            Login::CachedOnline => {
+                use mcbe_rs_core::storage::{load_account, open_default_store, save_account};
+                let info = mcbe_rs_core::query_server_info(*server, Duration::from_secs(10)).await?;
+                mcbe_rs_core::version::check_protocol(info.protocol)?;
+                let mut store = open_default_store()?;
+                let (mut services, id) = load_account(store.as_mut(), &info.game_version)?
+                    .context("no cached account: sign in with mcbe-rs-cli connect-online first")?;
+                let mut opts = ConnectOptions::new(*server, "");
+                opts.device_id = Some(id);
+                opts.game_version = info.game_version;
+                let connected = mcbe_rs_core::connect_online(&opts, &mut services).await;
+                if let Err(error) = save_account(store.as_mut(), &services, id) {
+                    if let Ok(session) = connected {
+                        session.close().await;
+                    }
+                    return Err(error).context("saving account after connection attempt");
+                }
+                connected
+            }
+        },
+        ConnectTarget::FriendWorld(friend_target) => {
+            let placeholder: SocketAddr = "0.0.0.0:19132".parse().expect("valid placeholder");
+            match login {
+                Login::Offline(name) => {
+                    let opts = ConnectOptions::new(placeholder, name);
+                    mcbe_rs_core::connect_friend_world(friend_target, &opts, None).await
+                }
+                Login::CachedOnline => {
+                    use mcbe_rs_core::storage::{load_account, open_default_store, save_account};
+                    let mut store = open_default_store()?;
+                    let (mut services, id) =
+                        load_account(store.as_mut(), mcbe_rs_core::GAME_VERSION)?.context(
+                            "no cached account: sign in with mcbe-rs-cli friends or connect-online first",
+                        )?;
+                    let mut opts = ConnectOptions::new(placeholder, "");
+                    opts.device_id = Some(id);
+                    let connected =
+                        mcbe_rs_core::connect_friend_world(friend_target, &opts, Some(&mut services))
+                            .await;
+                    if let Err(error) = save_account(store.as_mut(), &services, id) {
+                        if let Ok(session) = connected {
+                            session.close().await;
+                        }
+                        return Err(error).context("saving account after friend world connection");
+                    }
+                    connected
+                }
+            }
         }
     }
+}
+
+async fn discover_friend_worlds(
+    include_lan: bool,
+    lan_timeout: Duration,
+) -> (Vec<mcbe_rs_core::FriendWorld>, bool, Option<String>) {
+    let mut worlds = Vec::new();
+    let mut xbox_signed_in = false;
+    let mut xbox_error = None;
+
+    match mcbe_rs_core::storage::open_default_store().and_then(|mut store| {
+        let loaded = mcbe_rs_core::storage::load_account(store.as_mut(), mcbe_rs_core::GAME_VERSION)?;
+        Ok((store, loaded))
+    }) {
+        Ok((mut store, Some((mut services, id)))) => {
+            xbox_signed_in = true;
+            match mcbe_rs_core::list_xbox_friend_worlds(&mut services).await {
+                Ok(xbox_worlds) => worlds.extend(xbox_worlds),
+                Err(err) => xbox_error = Some(format!("{err:#}")),
+            }
+            let _ = mcbe_rs_core::storage::save_account(store.as_mut(), &services, id);
+        }
+        Ok((_, None)) => {
+            xbox_error = Some(
+                "not signed in to Xbox Live (run mcbe-rs-cli friends or connect-online to sign in)"
+                    .to_owned(),
+            );
+        }
+        Err(err) => {
+            xbox_error = Some(format!("{err:#}"));
+        }
+    }
+
+    if include_lan {
+        if let Ok(lan_worlds) = mcbe_rs_core::list_lan_worlds(lan_timeout).await {
+            worlds.extend(lan_worlds);
+        }
+    }
+
+    (worlds, xbox_signed_in, xbox_error)
 }
 
 fn terrain_anchor(coordinate: f32) -> i32 {
@@ -1164,6 +1608,31 @@ fn build_terrain_payload(s: &Session, sample_radius: i32) -> Option<Value> {
                         .collect()
                 })
                 .collect();
+            let mut biome_palette: Vec<String> = Vec::new();
+            let mut biome_to_idx: HashMap<String, u16> = HashMap::new();
+            let mut biomes: Vec<u16> = Vec::with_capacity(width * width);
+            for dz in -sample_radius..=sample_radius {
+                for dx in -sample_radius..=sample_radius {
+                    let bx = cx.saturating_add(dx);
+                    let bz = cz.saturating_add(dz);
+                    if let Some(name) = s.blocks().biome_name_at(bx, y, bz) {
+                        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                        let idx = if let Some(&existing) = biome_to_idx.get(short) {
+                            existing
+                        } else if biome_palette.len() < 0xFFFE {
+                            let next_idx = biome_palette.len() as u16;
+                            biome_palette.push(short.to_owned());
+                            biome_to_idx.insert(short.to_owned(), next_idx);
+                            next_idx
+                        } else {
+                            0xFFFF
+                        };
+                        biomes.push(idx);
+                    } else {
+                        biomes.push(0xFFFF);
+                    }
+                }
+            }
             json!({
                 "y": y,
                 "rows": layers[5],
@@ -1176,6 +1645,8 @@ fn build_terrain_payload(s: &Session, sample_radius: i32) -> Option<Value> {
                 ],
                 "cells": cells,
                 "palette": palette,
+                "biome_palette": biome_palette,
+                "biomes": biomes,
                 "registry_size": mcbe_rs_core::registry::state_count(),
                 "player": [
                     x - cx.saturating_sub(sample_radius) as f32,
@@ -1262,11 +1733,11 @@ fn is_transient_reconnect_error(err: &anyhow::Error) -> bool {
         || msg.contains("server query")
 }
 
-async fn login_with_reconnect_retry(server: SocketAddr, login: &Login) -> Result<Session> {
+async fn login_with_reconnect_retry(target: &ConnectTarget, login: &Login) -> Result<Session> {
     let backoffs = [Duration::from_millis(1000), Duration::from_millis(2000)];
     let mut attempt = 0;
     loop {
-        match login_to(server, login).await {
+        match login_to(target, login).await {
             Ok(session) => return Ok(session),
             Err(err) if attempt < backoffs.len() && is_transient_reconnect_error(&err) => {
                 tokio::time::sleep(backoffs[attempt]).await;
@@ -1280,7 +1751,7 @@ async fn login_with_reconnect_retry(server: SocketAddr, login: &Login) -> Result
 async fn operate(
     cmd: Command,
     session: &mut Option<Session>,
-    server: SocketAddr,
+    target: &mut ConnectTarget,
     login: &Login,
     last_error: &mut Option<String>,
     last_action: &Option<Value>,
@@ -1411,7 +1882,7 @@ async fn operate(
                 stale.disconnect_and_close().await;
             }
             if session.is_none() {
-                *session = Some(login_to(server, login).await.context(Failure::Login)?);
+                *session = Some(login_to(target, login).await.context(Failure::Login)?);
             }
             *last_error = None;
             Ok(json!({"connected":true}))
@@ -1437,8 +1908,104 @@ async fn operate(
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
             *last_error = None;
-            *session = Some(login_with_reconnect_retry(server, login).await.context(Failure::Login)?);
+            *session = Some(login_with_reconnect_retry(target, login).await.context(Failure::Login)?);
             Ok(json!({"connected":true}))
+        }
+        Command::ListFriendWorlds {
+            include_lan,
+            lan_timeout_ms,
+        } => {
+            let include_lan = include_lan.unwrap_or(true);
+            let lan_timeout = Duration::from_millis(lan_timeout_ms.unwrap_or(1000).clamp(200, 5000));
+            let (worlds, xbox_signed_in, xbox_error) =
+                discover_friend_worlds(include_lan, lan_timeout).await;
+            Ok(json!({
+                "worlds": worlds,
+                "count": worlds.len(),
+                "xbox_signed_in": xbox_signed_in,
+                "xbox_error": xbox_error,
+            }))
+        }
+        Command::JoinFriendWorld {
+            source,
+            nethernet_id,
+            pmsg_id,
+            handle_id,
+            direct_addr,
+            query,
+            host_name,
+            world_name,
+        } => {
+            let friend_target = if let Some(addr_str) = direct_addr.as_deref() {
+                let addr: SocketAddr = addr_str
+                    .parse()
+                    .context("invalid direct_addr (expected IP:port)")
+                    .context(Failure::Input)?;
+                mcbe_rs_core::FriendWorldTarget::Direct {
+                    addr,
+                    host_name,
+                    world_name,
+                }
+            } else if source.as_deref() == Some("lan")
+                && let Some(network_id) = nethernet_id.clone()
+            {
+                mcbe_rs_core::FriendWorldTarget::Lan {
+                    network_id,
+                    addr: None,
+                    host_name,
+                    world_name,
+                }
+            } else if let (Some(net_id), Some(pmsg_str)) = (nethernet_id.clone(), pmsg_id.as_deref()) {
+                let pmsg = uuid::Uuid::parse_str(pmsg_str)
+                    .context("invalid pmsg_id UUID")
+                    .context(Failure::Input)?;
+                let handle = handle_id
+                    .as_deref()
+                    .map(uuid::Uuid::parse_str)
+                    .transpose()
+                    .context("invalid handle_id UUID")
+                    .context(Failure::Input)?;
+                mcbe_rs_core::FriendWorldTarget::XboxLive {
+                    nethernet_id: net_id,
+                    pmsg_id: pmsg,
+                    handle_id: handle,
+                    host_name,
+                    world_name,
+                }
+            } else {
+                let needle = query
+                    .as_deref()
+                    .or(host_name.as_deref())
+                    .or(world_name.as_deref())
+                    .or(nethernet_id.as_deref())
+                    .context("specify query, host_name, world_name, direct_addr, or nethernet_id + pmsg_id")
+                    .context(Failure::Input)?;
+                let (worlds, _, xbox_error) =
+                    discover_friend_worlds(true, Duration::from_millis(1200)).await;
+                let matched = mcbe_rs_core::find_friend_world(&worlds, needle)
+                    .ok_or_else(|| {
+                        let extra = xbox_error
+                            .map(|e| format!(" (Xbox: {e})"))
+                            .unwrap_or_default();
+                        anyhow::anyhow!("no friend world matched '{needle}'{extra}")
+                    })
+                    .context(Failure::NotFound)?;
+                matched
+                    .to_target()
+                    .context("matched friend world has no supported connection details")
+                    .context(Failure::Input)?
+            };
+
+            if let Some(mut s) = session.take() {
+                s.disconnect_and_close().await;
+            }
+            *target = ConnectTarget::FriendWorld(friend_target.clone());
+            *last_error = None;
+            *session = Some(login_to(target, login).await.context(Failure::Login)?);
+            Ok(json!({
+                "connected": true,
+                "target": friend_target,
+            }))
         }
         Command::ClearAccount => {
             if let Some(mut s) = session.take() {
@@ -1828,6 +2395,176 @@ async fn operate(
                     s.place_block(position, face, click, slot).context(Failure::Input)?;
                     let _ = events.send(SessionEventDto::LocalSwing);
                 }
+                Command::PlaceBlockAt { position, slot, item } => {
+                    let resolved_slot = if let Some(slot_idx) = slot {
+                        if slot_idx > 8 {
+                            anyhow::bail!(Failure::Input);
+                        }
+                        slot_idx
+                    } else if let Some(item_name) = item.as_deref() {
+                        s.equip_item(
+                            None,
+                            Some(item_name),
+                            Some(mcbe_rs_types::command::EquipTarget::MainHand),
+                            None,
+                        )
+                        .await?;
+                        let _ = events.send(SessionEventDto::InventoryUpdated);
+                        s.inventory_selected()
+                    } else {
+                        s.inventory_selected()
+                    };
+                    let [tx, ty, tz] = position;
+                    let candidates: [([i32; 3], u8); 6] = [
+                        ([tx, ty.saturating_sub(1), tz], 1), // top face of block below
+                        ([tx, ty, tz.saturating_sub(1)], 3), // south face of north neighbor
+                        ([tx, ty, tz.saturating_add(1)], 2), // north face of south neighbor
+                        ([tx.saturating_sub(1), ty, tz], 5), // east face of west neighbor
+                        ([tx.saturating_add(1), ty, tz], 4), // west face of east neighbor
+                        ([tx, ty.saturating_add(1), tz], 0), // bottom face of block above
+                    ];
+                    let support = candidates.into_iter().find(|([nx, ny, nz], _)| {
+                        !matches!(
+                            s.blocks().block(*nx, *ny, *nz),
+                            BlockCollision::Air
+                                | BlockCollision::Fluid
+                                | BlockCollision::Passable
+                                | BlockCollision::Unknown
+                        )
+                    });
+                    let Some((support_pos, face)) = support else {
+                        return Err(anyhow::anyhow!(
+                            "no adjacent solid support block around [{tx}, {ty}, {tz}]"
+                        ))
+                        .context(Failure::Input);
+                    };
+                    let _ = s.look_at([
+                        support_pos[0] as f32 + 0.5,
+                        support_pos[1] as f32 + 0.5,
+                        support_pos[2] as f32 + 0.5,
+                    ]);
+                    s.place_block(support_pos, face, [0.5, 0.5, 0.5], resolved_slot)
+                        .context(Failure::Input)?;
+                    let _ = events.send(SessionEventDto::LocalSwing);
+                    return Ok(json!({
+                        "accepted": true,
+                        "position": position,
+                        "support": support_pos,
+                        "face": face,
+                        "slot": resolved_slot
+                    }));
+                }
+                Command::ScanLayer {
+                    y,
+                    min_x,
+                    max_x,
+                    min_z,
+                    max_z,
+                    radius,
+                } => {
+                    let feet = s
+                        .simulated_position()
+                        .map(|m| m.feet)
+                        .or_else(|| s.eye_position())
+                        .unwrap_or((0.0, 64.0, 0.0));
+                    let px = feet.0.floor() as i32;
+                    let py = feet.1.floor() as i32;
+                    let pz = feet.2.floor() as i32;
+                    let layer_y = y.unwrap_or(py);
+                    let r = i32::from(radius.unwrap_or(8).clamp(1, 32));
+                    let mut x0 = min_x.unwrap_or(px.saturating_sub(r));
+                    let mut x1 = max_x.unwrap_or(px.saturating_add(r));
+                    let mut z0 = min_z.unwrap_or(pz.saturating_sub(r));
+                    let mut z1 = max_z.unwrap_or(pz.saturating_add(r));
+                    if x0 > x1 {
+                        std::mem::swap(&mut x0, &mut x1);
+                    }
+                    if z0 > z1 {
+                        std::mem::swap(&mut z0, &mut z1);
+                    }
+                    let width = x1.saturating_sub(x0).saturating_add(1);
+                    let depth = z1.saturating_sub(z0).saturating_add(1);
+                    if width > 65 || depth > 65 {
+                        return Err(anyhow::anyhow!(
+                            "scan_layer bounds too large ({width}x{depth}); max 65x65"
+                        ))
+                        .context(Failure::Input);
+                    }
+                    const SYMBOLS: &[u8] =
+                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#@$%&*+=-~^";
+                    let mut name_to_sym: HashMap<String, char> = HashMap::new();
+                    let mut legend: BTreeMap<String, String> = BTreeMap::new();
+                    let mut id_cache: HashMap<u32, String> = HashMap::new();
+                    let mut next_sym = 0usize;
+                    let mut rows = Vec::with_capacity(depth as usize);
+                    for bz in z0..=z1 {
+                        let mut row = String::with_capacity(width as usize);
+                        for bx in x0..=x1 {
+                            let Some(ids) = s.blocks().runtime_ids(bx, layer_y, bz) else {
+                                row.push('?');
+                                continue;
+                            };
+                            let mut block_id: Option<u32> = None;
+                            for &id in &ids {
+                                let name = id_cache.entry(id).or_insert_with(|| {
+                                    mcbe_rs_core::registry::resolve_block(id)
+                                        .map(|st| {
+                                            st.name
+                                                .strip_prefix("minecraft:")
+                                                .unwrap_or(&st.name)
+                                                .to_owned()
+                                        })
+                                        .unwrap_or_else(|| format!("#{id}"))
+                                });
+                                if name != "air" {
+                                    block_id = Some(id);
+                                    break;
+                                }
+                            }
+                            let Some(found_id) = block_id else {
+                                row.push('.');
+                                continue;
+                            };
+                            let short_name = id_cache[&found_id].as_str();
+                            let ch = if let Some(&sym) = name_to_sym.get(short_name) {
+                                sym
+                            } else {
+                                let sym = SYMBOLS
+                                    .get(next_sym)
+                                    .map(|&b| b as char)
+                                    .unwrap_or('!');
+                                next_sym += 1;
+                                name_to_sym.insert(short_name.to_owned(), sym);
+                                legend.insert(sym.to_string(), short_name.to_owned());
+                                sym
+                            };
+                            row.push(ch);
+                        }
+                        rows.push(row);
+                    }
+                    let player_grid = if py == layer_y
+                        && (x0..=x1).contains(&px)
+                        && (z0..=z1).contains(&pz)
+                    {
+                        Some([px - x0, pz - z0])
+                    } else {
+                        None
+                    };
+                    return Ok(json!({
+                        "y": layer_y,
+                        "min_x": x0,
+                        "max_x": x1,
+                        "min_z": z0,
+                        "max_z": z1,
+                        "width": width,
+                        "depth": depth,
+                        "air": ".",
+                        "unloaded": "?",
+                        "player_grid": player_grid,
+                        "legend": legend,
+                        "rows": rows
+                    }));
+                }
                 Command::JumpPlaceBlock { slot } => {
                     let position = s.jump_place_block(slot)?;
                     let _ = events.send(SessionEventDto::LocalSwing);
@@ -1840,7 +2577,15 @@ async fn operate(
                 Command::ReleaseItem { slot, consume } => {
                     s.release_item(slot, consume.unwrap_or(false)).await?;
                 }
-                Command::Mine { phase, position, face, aim, enforce_reach } => {
+                Command::Mine {
+                    phase,
+                    position,
+                    face,
+                    aim,
+                    enforce_reach,
+                    wait: _,
+                    timeout_ms: _,
+                } => {
                     let phase = phase.unwrap_or(MinePhase::Start);
                     let auto_aim = aim.unwrap_or(true);
                     let strict = enforce_reach.unwrap_or(true);
@@ -1918,6 +2663,17 @@ async fn operate(
                                     }
                                 }
                             };
+                            let break_seconds = s
+                                .blocks()
+                                .runtime_ids(pos[0], pos[1], pos[2])
+                                .and_then(|ids| {
+                                    ids.into_iter().find_map(|id| {
+                                        mcbe_rs_core::registry::resolve_block(id)
+                                            .filter(|st| st.name != "minecraft:air")
+                                            .map(|st| st.break_seconds)
+                                    })
+                                })
+                                .unwrap_or(1.0);
                             s.mine_with_options(MinePhase::Start, pos, resolved_face, auto_aim, strict)
                                 .context(Failure::Input)?;
                             let _ = events.send(SessionEventDto::LocalSwing);
@@ -1925,6 +2681,8 @@ async fn operate(
                                 "accepted": true,
                                 "mining": !s.is_creative(),
                                 "instant": s.is_creative(),
+                                "completed": s.is_creative(),
+                                "break_seconds": if s.is_creative() { 0.0 } else { break_seconds },
                                 "phase": phase,
                                 "position": pos,
                                 "face": resolved_face
@@ -3112,7 +3870,7 @@ async fn operate(
                         .or_else(|| s.eye_position())
                         .map(|(x, y, z)| [x.floor() as i32, y.floor() as i32, z.floor() as i32])
                         .unwrap_or([0, 64, 0]);
-                    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut id_counts: HashMap<u32, usize> = HashMap::with_capacity(64);
                     for dy in -3..=4 {
                         for dz in -r..=r {
                             for dx in -r..=r {
@@ -3120,14 +3878,24 @@ async fn operate(
                                     continue;
                                 };
                                 for &id in &ids {
+                                    if let Some(count) = id_counts.get_mut(&id) {
+                                        *count += 1;
+                                        break;
+                                    }
                                     if let Some(st) = mcbe_rs_core::registry::resolve_block(id)
                                         && st.name != "minecraft:air"
                                     {
-                                        *block_counts.entry(st.name).or_insert(0) += 1;
+                                        id_counts.insert(id, 1);
                                         break;
                                     }
                                 }
                             }
+                        }
+                    }
+                    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for (id, count) in id_counts {
+                        if let Some(st) = mcbe_rs_core::registry::resolve_block(id) {
+                            *block_counts.entry(st.name).or_insert(0) += count;
                         }
                     }
                     let entities = s.nearby_entities(er, None, None, true, 64).ok();
@@ -3512,7 +4280,7 @@ fn emit_state_deltas(s: &Session, obs: &mut ObservedState, events: &broadcast::S
 async fn owner(
     mut rx: mpsc::Receiver<Request>,
     events: broadcast::Sender<SessionEventDto>,
-    server: SocketAddr,
+    mut target: ConnectTarget,
     login: Login,
 ) {
     let mut session: Option<Session> = None;
@@ -3523,8 +4291,11 @@ async fn owner(
     let mut observed = ObservedState::default();
     let mut timer = tokio::time::interval(Duration::from_millis(50));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending_request: Option<Request> = None;
     loop {
-        let request = if let Some(s) = &mut session {
+        let request = if let Some(req) = pending_request.take() {
+            Some(req)
+        } else if let Some(s) = &mut session {
             enum Step {
                 Request(Option<Request>),
                 Network(Result<()>),
@@ -3563,7 +4334,171 @@ async fn owner(
             rx.recv().await
         };
         let (cmd, reply) = match request {
-            Some(Request::Command(cmd, reply)) => (cmd, reply),
+            Some(Request::Command(mut cmd, mut reply)) => {
+                // Coalesce bursty movement input frames in the owner queue so high-rate
+                // WebUI/stream movement never builds a backlog.
+                if matches!(cmd, Command::Drive { .. } | Command::DriveFlight { .. }) {
+                    while let Ok(next_req) = rx.try_recv() {
+                        match next_req {
+                            Request::Command(next_cmd, next_reply)
+                                if matches!(
+                                    next_cmd,
+                                    Command::Drive { .. } | Command::DriveFlight { .. }
+                                ) =>
+                            {
+                                let _ = reply.send(Ok(json!({"accepted": true, "coalesced": true})));
+                                cmd = next_cmd;
+                                reply = next_reply;
+                            }
+                            other => {
+                                pending_request = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                }
+                (cmd, reply)
+            }
+            Some(Request::Batch {
+                steps,
+                stop_on_error,
+                budget,
+                reply,
+            }) => {
+                let batch_started = Instant::now();
+                let total_steps = steps.len();
+                let mut results = Vec::with_capacity(total_steps);
+                let mut overall_status = "completed";
+                for (index, (op, step_cmd)) in steps.into_iter().enumerate() {
+                    if batch_started.elapsed() >= budget {
+                        overall_status = "timed_out";
+                        break;
+                    }
+                    let step_start = Instant::now();
+                    let remaining = budget.saturating_sub(batch_started.elapsed());
+                    let record_action = should_record_action(&step_cmd);
+                    let is_cancel = matches!(
+                        step_cmd,
+                        Command::CancelAction { .. } | Command::CancelAllActions
+                    );
+                    let started_at_ms = if record_action {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let step_res = if let Some(local) = try_call_local_sync(&step_cmd) {
+                        Ok(local)
+                    } else {
+                        tokio::time::timeout(
+                            remaining,
+                            operate(
+                                step_cmd,
+                                &mut session,
+                                &mut target,
+                                &login,
+                                &mut last_error,
+                                &last_action,
+                                &action_history,
+                                &events,
+                            ),
+                        )
+                        .await
+                    };
+                    let step_ms = step_start.elapsed().as_millis() as u64;
+                    match step_res {
+                        Ok(Ok(val)) => {
+                            if record_action {
+                                let action_id = next_action_id;
+                                next_action_id = next_action_id.saturating_add(1);
+                                let record = json!({
+                                    "has_result": true,
+                                    "action_id": action_id,
+                                    "op": op,
+                                    "ok": true,
+                                    "status": if is_cancel { "cancelled" } else { "completed" },
+                                    "started_at_ms": started_at_ms,
+                                    "duration_ms": step_ms,
+                                    "result": val
+                                });
+                                last_action = Some(record.clone());
+                                if action_history.len() >= 256 {
+                                    action_history.pop_front();
+                                }
+                                action_history.push_back(record);
+                            }
+                            results.push(json!({
+                                "index": index,
+                                "op": op,
+                                "status": "completed",
+                                "duration_ms": step_ms,
+                                "result": val
+                            }));
+                        }
+                        Ok(Err(err)) => {
+                            let err_str = format!("{err:#}");
+                            last_error = Some(err_str.clone());
+                            if record_action {
+                                let action_id = next_action_id;
+                                next_action_id = next_action_id.saturating_add(1);
+                                let record = json!({
+                                    "has_result": true,
+                                    "action_id": action_id,
+                                    "op": op,
+                                    "ok": false,
+                                    "status": "failed",
+                                    "started_at_ms": started_at_ms,
+                                    "duration_ms": step_ms,
+                                    "error": err_str
+                                });
+                                last_action = Some(record.clone());
+                                if action_history.len() >= 256 {
+                                    action_history.pop_front();
+                                }
+                                action_history.push_back(record);
+                            }
+                            results.push(json!({
+                                "index": index,
+                                "op": op,
+                                "status": "failed",
+                                "duration_ms": step_ms,
+                                "error": err_str
+                            }));
+                            overall_status = "failed";
+                            if stop_on_error {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            results.push(json!({
+                                "index": index,
+                                "op": op,
+                                "status": "timed_out",
+                                "duration_ms": step_ms,
+                                "error": "sequence timeout exceeded"
+                            }));
+                            overall_status = "timed_out";
+                            break;
+                        }
+                    }
+                }
+                if let Some(s) = &session {
+                    emit_state_deltas(s, &mut observed, &events);
+                } else {
+                    observed = ObservedState::default();
+                }
+                let _ = reply.send(Ok(json!({
+                    "completed": overall_status == "completed",
+                    "status": overall_status,
+                    "total_steps": total_steps,
+                    "executed_steps": results.len(),
+                    "duration_ms": batch_started.elapsed().as_millis() as u64,
+                    "steps": results
+                })));
+                continue;
+            }
             Some(Request::TerrainSnapshot { radius, reply }) => {
                 let res = match session.as_mut() {
                     Some(s) => {
@@ -3578,27 +4513,12 @@ async fn owner(
             }
             None => break,
         };
-        let record_action = !matches!(
-            cmd,
-            Command::GetActionResult
-                | Command::GetActionStatus
-                | Command::GetActionHistory { .. }
-                | Command::Observation
-                | Command::Status
-                | Command::Terrain
-                | Command::Drive { .. }
-                | Command::DriveFlight { .. }
-                | Command::Ping
-                | Command::ApiInfo
-        );
+        let record_action = should_record_action(&cmd);
         let is_cancel = matches!(cmd, Command::CancelAction { .. } | Command::CancelAllActions);
         let op_name = if record_action {
-            serde_json::to_value(&cmd)
-                .ok()
-                .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| "unknown".to_owned())
+            fast_op_name(&cmd)
         } else {
-            String::new()
+            std::borrow::Cow::Borrowed("")
         };
         let started_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3608,7 +4528,7 @@ async fn owner(
         let result = operate(
             cmd,
             &mut session,
-            server,
+            &mut target,
             &login,
             &mut last_error,
             &last_action,

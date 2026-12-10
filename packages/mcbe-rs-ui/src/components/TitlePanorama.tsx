@@ -1,7 +1,14 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
-import { WorldRenderer } from "../lib/mc/renderer";
-import { VoxelWorld } from "../lib/mc/world";
+
+const PANORAMA_FACES = [
+  "/mc-textures/ui/panorama_3.png", // +X (Three.js flips X on CubeTexture background -> world -X / left)
+  "/mc-textures/ui/panorama_1.png", // -X (world +X / right)
+  "/mc-textures/ui/panorama_4.png", // +Y (top)
+  "/mc-textures/ui/panorama_5.png", // -Y (bottom)
+  "/mc-textures/ui/panorama_2.png", // +Z (back)
+  "/mc-textures/ui/panorama_0.png", // -Z (front)
+];
 
 export function TitlePanorama() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -11,38 +18,37 @@ export function TitlePanorama() {
     if (!canvas) return;
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "low-power" });
+      renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "low-power" });
     } catch {
       return;
     }
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x78a7ff);
-    scene.fog = new THREE.Fog(0x78a7ff, 22, 60);
+
+    const loader = new THREE.CubeTextureLoader();
+    const cubeTexture = loader.load(PANORAMA_FACES);
+    cubeTexture.colorSpace = THREE.SRGBColorSpace;
+    cubeTexture.minFilter = THREE.LinearFilter;
+    cubeTexture.magFilter = THREE.LinearFilter;
+    scene.background = cubeTexture;
 
     const camera = new THREE.PerspectiveCamera(
-      70,
+      82,
       Math.max(1, canvas.clientWidth) / Math.max(1, canvas.clientHeight),
       0.1,
-      140,
+      100,
     );
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x444455, 0.9);
-    scene.add(hemi);
-    const sun = new THREE.DirectionalLight(0xfff5e0, 0.85);
-    scene.add(sun);
-
-    const world = new VoxelWorld();
-    const worldRenderer = new WorldRenderer();
-    worldRenderer.setWorldTime(4500);
-    worldRenderer.rebuild(world);
-    scene.add(worldRenderer.group);
+    // Stand at a single fixed point and pan 360 degrees in place like Minecraft's title screen.
+    camera.position.set(0, 0, 0);
+    camera.rotation.order = "YXZ";
 
     const resize = () => {
       const w = canvas.clientWidth || window.innerWidth;
       const h = canvas.clientHeight || window.innerHeight;
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
       renderer.setSize(w, h, false);
     };
     resize();
@@ -51,34 +57,15 @@ export function TitlePanorama() {
     let raf = 0;
     let angle = 0;
     let last = performance.now();
-    const center = { x: 32, y: 18, z: 32 };
 
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop);
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
       last = now;
-      angle += dt * 0.08;
+      angle += dt * 0.06;
 
-      const camPos = {
-        x: center.x + Math.cos(angle) * 14,
-        y: center.y + Math.sin(angle * 0.5) * 1.5,
-        z: center.z + Math.sin(angle) * 14,
-      };
-      camera.position.set(camPos.x, camPos.y, camPos.z);
-      camera.lookAt(center.x, center.y - 4, center.z);
-
-      const sky = worldRenderer.computeSky(camPos);
-      (scene.background as THREE.Color).copy(sky.skyColor);
-      if (scene.fog instanceof THREE.Fog) {
-        scene.fog.color.copy(sky.fogColor);
-        scene.fog.near = 20;
-        scene.fog.far = 56;
-      }
-      hemi.intensity = sky.hemiIntensity;
-      sun.intensity = sky.sunIntensity;
-      sun.position.copy(sky.sunPosition);
-
-      worldRenderer.update(dt);
+      camera.rotation.y = -angle;
+      camera.rotation.x = Math.sin(angle * 0.35) * 0.06 - 0.12;
       renderer.render(scene, camera);
     };
     raf = requestAnimationFrame(loop);
@@ -86,7 +73,7 @@ export function TitlePanorama() {
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", resize);
-      worldRenderer.dispose();
+      cubeTexture.dispose();
       renderer.dispose();
     };
   }, []);

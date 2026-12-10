@@ -4,6 +4,7 @@ import { BoxGeometry } from "three";
 import { blockClick, blockFace, bridgePlaceTarget, movementDirection, playerAabb, raycast, stepPlayer } from "../src/lib/mc/physics.ts";
 import { applyBoxUV, applySkinUV } from "../src/lib/mc/skin.ts";
 import { AIR, blockByName, itemTexturePath } from "../src/lib/mc/blocks.ts";
+import { buildBlendedBiomeMap, resolveBiomeColors } from "../src/lib/mc/biomeColors.ts";
 import { BLOCK_CATALOG } from "../src/lib/mc/blockCatalog.ts";
 import {
   DEFAULT_UI_SETTINGS,
@@ -405,4 +406,20 @@ test("itemTexturePath resolves Bedrock item overrides and patterns", () => {
   assert.equal(itemTexturePath("minecraft:zombie_spawn_egg"), "/mc-textures/items/egg_zombie.png");
   assert.equal(itemTexturePath("minecraft:chest_minecart"), "/mc-textures/items/minecart_chest.png");
   assert.equal(itemTexturePath("minecraft:sugar_cane"), "/mc-textures/items/reeds.png");
+});
+
+test("biome color blending produces smooth gradients across biome borders", () => {
+  const desert = resolveBiomeColors("minecraft:desert");
+  const jungle = resolveBiomeColors("minecraft:jungle");
+  assert.ok(desert.grass[0] > jungle.grass[0]);
+
+  // 10x1 strip: left half desert (0), right half jungle (1)
+  const biomes = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+  const map = buildBlendedBiomeMap(0, 0, 10, 1, ["desert", "jungle"], biomes, 2);
+  assert.ok(map);
+  const rAt = (x) => map.grass[x * 3];
+  // Far interior keeps pure biome tint; border columns transition monotonically.
+  assert.equal(rAt(0), desert.grass[0]);
+  assert.equal(rAt(9), jungle.grass[0]);
+  assert.ok(rAt(3) > rAt(4) && rAt(4) > rAt(5) && rAt(5) > rAt(6));
 });

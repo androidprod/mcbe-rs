@@ -23,8 +23,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Notify, broadcast::error::RecvError, oneshot};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::{Mutex, Notify, broadcast::error::RecvError, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{
     Message as WsMessage,
     client::IntoClientRequest,
@@ -51,6 +51,8 @@ const COMMAND_CATALOG: &[(&str, &str)] = &[
     ("connect", "Log in to the configured Bedrock server."),
     ("disconnect", "Close the current bot session."),
     ("reconnect", "Disconnect and log in again."),
+    ("list_friend_worlds", "List joinable Xbox Live friend worlds and LAN NetherNet worlds."),
+    ("join_friend_world", "Join an Xbox Live or LAN friend world by host/world name or explicit connection IDs."),
     ("clear_account", "Disconnect and clear the cached local authentication token."),
     ("terrain", "Read the initialized world's decoded local terrain voxel grid."),
     ("block_state", "Look up a V2225 registered block state by unsigned 32-bit runtime_id (collision, outline, visual boxes, hardness, friction, break_seconds)."),
@@ -88,11 +90,13 @@ const COMMAND_CATALOG: &[(&str, &str)] = &[
     ("player_list", "Read the server roster and currently visible players. Players outside tracking range have no live position."),
     ("get_player_inventory", "Read the local player's inventory or another player's visible equipment. Remote private slots are unavailable."),
     ("give_item", "Face a named player within 3 blocks and drop an existing inventory item for them to collect. Watch item_picked_up for collection."),
-    ("place_block", "Place the selected block against a target block face."),
+    ("place_block", "Place the selected block against a target reference block face (face defaults to 1=top, click defaults to [0.5,0.5,0.5])."),
+    ("place_block_at", "Place a block at exact target coordinates [x,y,z], automatically resolving an adjacent solid support block, face, [0.5,0.5,0.5] click offset, and optional item selection."),
+    ("scan_layer", "Return a compact 2D ASCII grid + block legend for one horizontal Y layer (up to 65x65) to verify building shapes, gaps, and alignment with minimal tokens."),
     ("jump_place_block", "Jump in place and queue one placement under the player's feet. Uses the selected hotbar block."),
     ("use_item", "Use or start charging the held item in air (bow/food/shield) or interact with a block."),
     ("release_item", "Release or consume a charged held item (shoot bow, throw trident, finish eating)."),
-    ("mine", "Start, abort, or finish mining a block. Only blocks currently visible (unobstructed line of sight) within 3 blocks can be mined; the player faces the block."),
+    ("mine", "Start, abort, or finish mining a block. Set wait=true to mine to completion in one step. Only visible blocks within 3 blocks can be mined; the player auto-aims."),
     ("attack", "Attack a living, unobstructed tracked actor within 3 blocks by runtime_id."),
     ("attack_nearest", "Attack the nearest visible actor in melee range once, with a client-side minimum interval."),
     ("equip_best_weapon", "Equip the highest base-damage recognized melee weapon in the hotbar."),
@@ -254,6 +258,7 @@ fn is_read_only_tool(name: &str) -> bool {
             | "get_block_at_view"
             | "get_container_contents"
             | "scan_area"
+            | "scan_layer"
             | "get_combat_state"
             | "get_player_list"
             | "get_world_info"
@@ -304,6 +309,26 @@ fn controller_command_schemas() -> &'static Value {
         .iter()
         .map(|(name, description)| {
             let (props, required) = match *name {
+                "list_friend_worlds" => (
+                    json!({
+                        "include_lan":{"type":"boolean","description":"Also discover local LAN NetherNet worlds (default true)"},
+                        "lan_timeout_ms":{"type":"integer","minimum":200,"maximum":5000,"description":"LAN discovery wait window in ms (default 1000)"}
+                    }),
+                    json!([]),
+                ),
+                "join_friend_world" => (
+                    json!({
+                        "query":{"type":"string","description":"Host gamertag, world name, or NetherNet ID to match from discovered friend worlds"},
+                        "source":{"type":"string","enum":["xbox_live","lan"],"description":"Optional explicit source"},
+                        "nethernet_id":{"type":"string","description":"Explicit NetherNet network ID"},
+                        "pmsg_id":{"type":"string","description":"Explicit Xbox Live Player Messaging UUID (for xbox_live)"},
+                        "handle_id":{"type":"string","description":"Optional Xbox Live MPSD activity handle UUID"},
+                        "direct_addr":{"type":"string","description":"Optional direct IP:port address"},
+                        "host_name":{"type":"string","description":"Optional host display name"},
+                        "world_name":{"type":"string","description":"Optional world display name"}
+                    }),
+                    json!([]),
+                ),
                 "block_state" => (
                     json!({"runtime_id":{"type":"integer","minimum":0,"description":"Unsigned 32-bit V2225 registered block runtime hash"}}),
                     json!(["runtime_id"]),
@@ -517,11 +542,30 @@ fn controller_command_schemas() -> &'static Value {
                 "place_block" => (
                     json!({
                         "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Target reference block [x, y, z]"},
-                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Clicked block face: 0=bottom, 1=top, 2=north, 3=south, 4=west, 5=east"},
-                        "click":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Block-relative click offset [dx, dy, dz] in 0..1"},
+                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Optional clicked block face: 0=bottom, 1=top (default), 2=north, 3=south, 4=west, 5=east"},
+                        "click":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Optional block-relative click offset [dx, dy, dz] in 0..1 (default [0.5,0.5,0.5])"},
                         "slot":{"type":"integer","minimum":0,"maximum":8,"description":"Hotbar slot 0..8"}
                     }),
-                    json!(["position","face","click","slot"]),
+                    json!(["position","slot"]),
+                ),
+                "place_block_at" => (
+                    json!({
+                        "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Exact destination block coordinates [x, y, z] where the new block will be placed"},
+                        "slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional hotbar slot 0..8 (defaults to selected slot or item lookup)"},
+                        "item":{"type":"string","minLength":1,"description":"Optional block item name (e.g. cherry_planks) to auto-equip into main hand before placing"}
+                    }),
+                    json!(["position"]),
+                ),
+                "scan_layer" => (
+                    json!({
+                        "y":{"type":"integer","description":"World Y coordinate of the horizontal slice (defaults to player feet Y)"},
+                        "min_x":{"type":"integer","description":"Optional minimum world X bound"},
+                        "max_x":{"type":"integer","description":"Optional maximum world X bound"},
+                        "min_z":{"type":"integer","description":"Optional minimum world Z bound"},
+                        "max_z":{"type":"integer","description":"Optional maximum world Z bound"},
+                        "radius":{"type":"integer","minimum":1,"maximum":32,"description":"Half-size around player when explicit bounds are omitted (default 8, max 32; area max 65x65)"}
+                    }),
+                    json!([]),
                 ),
                 "jump_place_block" => (
                     json!({"slot":{"type":"integer","minimum":0,"maximum":8,"description":"Optional slot, which must already be selected (defaults to the selected slot)"}}),
@@ -547,7 +591,9 @@ fn controller_command_schemas() -> &'static Value {
                     json!({
                         "phase":{"type":"string","enum":["start","abort","finish"],"description":"Mining lifecycle phase (default start)"},
                         "position":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3,"description":"Target block [x, y, z] (optional for abort/finish or to mine block in view)"},
-                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Optional target block face: 0=bottom, 1=top, 2=north, 3=south, 4=west, 5=east (auto-detected if omitted)"}
+                        "face":{"type":"integer","minimum":0,"maximum":5,"description":"Optional target block face: 0=bottom, 1=top, 2=north, 3=south, 4=west, 5=east (auto-detected if omitted)"},
+                        "wait":{"type":"boolean","default":false,"description":"When true with phase=start, ticks and waits until the block finishes breaking in one step"},
+                        "timeout_ms":{"type":"integer","minimum":200,"maximum":60000,"description":"Optional max wait budget when wait=true"}
                     }),
                     json!([]),
                 ),
@@ -1013,11 +1059,11 @@ const MCP_TOOL_NAMES: &[&str] = &[
 /// Returns an actionable migration hint pointing the AI to the recommended ops.
 fn deprecated_mcp_op_guidance(op: &str) -> Option<&'static str> {
     match op {
-        "drive" | "drive_local" | "drive_flight" | "drive_swim" | "drive_climb"
+        "drive" | "drive_local" | "drive_swim" | "drive_climb"
         | "drive_vehicle" | "steer_glide" | "set_input" | "look_delta" | "sprint"
         | "sneak" | "jump" | "set_auto_jump" | "set_camera_mode" | "walk_x"
         | "avoid_obstacle" => Some(
-            "use `navigate`, `navigate_3d`, `follow_entity`, `walk`, `look_at`, `look_at_actor`, or `stop` (camera auto-aims automatically)",
+            "use `navigate_3d`, `drive_flight`, `set_locomotion`, `follow_entity`, `walk`, `look_at`, `look_at_actor`, or `stop` (camera auto-aims automatically)",
         ),
         "status" | "terrain" => Some(
             "use `observation`, `get_player_status`, `get_world_snapshot`, or `get_nearby_blocks` for compact AI-friendly state",
@@ -1041,7 +1087,33 @@ fn deprecated_mcp_op_guidance(op: &str) -> Option<&'static str> {
         ),
         "move_inventory" | "transfer_inventory" | "swap_inventory_slots" | "give_item"
         | "get_player_inventory" | "player_info" => Some(
-            "use `move_item`, `equip_item`, `equip_best_weapon`, `equip_armor`, `drop_item`, `get_inventory_summary`, `get_player_list`, or `get_entity_state` instead",
+            "use `move_item`, `equip_item`, `equip_best_weapon`, `equip_armor`, `drop_item`, `get_inventory`, `get_player_list`, or `get_entity_state` instead",
+        ),
+        "get_player_state" | "get_player_status" | "get_player_position"
+        | "get_player_rotation" | "get_player_vitals" | "get_hotbar"
+        | "get_inventory_summary" | "get_effects" | "get_entity_attributes"
+        | "get_navigation_status" | "get_combat_state" => Some(
+            "consolidated duplicate query; use `observation`, `get_inventory`, `get_entity_state`, `get_action_status`, or `get_world_snapshot` instead",
+        ),
+        "scan_blocks" | "scan_area" => Some(
+            "consolidated duplicate block scan; use `get_nearby_blocks` for block lists or `scan_layer` for compact 2D building grids",
+        ),
+        "get_world_info" | "get_world_time" | "get_time" | "get_weather" | "get_dimension" => Some(
+            "consolidated duplicate world query; use `get_world_state` (or `get_world_snapshot`) instead",
+        ),
+        "cancel_all_actions" => Some(
+            "consolidated duplicate stop op; use `stop` or `cancel_action` instead",
+        ),
+        "navigate" | "plan_path" | "plan_path_3d" | "look" => Some(
+            "consolidated movement/aim op; use `navigate_3d`, `walk`, `look_at`, or `look_at_actor` instead",
+        ),
+        "player_list" | "get_container_contents" | "list_recipes" | "get_item_info" => Some(
+            "consolidated alias; use `get_player_list`, `get_container`, `search_recipes`, or `get_inventory` instead",
+        ),
+        "get_actor_identifiers" | "get_server_commands" | "clear_account" | "reconnect"
+        | "resync_inventory" | "check_dragon_defeated" | "find_end_crystals"
+        | "track_ender_dragon" => Some(
+            "specialized/low-frequency op removed from MCP surface to reduce tool choice overhead; use `connect`, `disconnect`, `get_nearby_entities`, or `track_entity` instead",
         ),
         _ => None,
     }
@@ -1051,82 +1123,103 @@ fn is_mcp_ai_op(op: &str) -> bool {
     op != "execute_sequence" && deprecated_mcp_op_guidance(op).is_none()
 }
 
-fn tool_list() -> Value {
-    let operations = mcbe_rs_types::command::OPERATIONS
-        .iter()
-        .copied()
-        .filter(|op| is_mcp_ai_op(op))
-        .map(|op| json!(op))
-        .collect::<Vec<_>>();
-    json!({
-        "tools": [
-            {
-                "name":"api_ping",
-                "description":"Check whether the mcbe-rs Controller API is responsive; does not require a Bedrock login.",
-                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },
-            {
-                "name":"api_controller",
-                "description":"Queue and execute 1..=64 AI-friendly Controller API commands in order. Camera automatically aims at targets for place_block, mine, navigate, navigate_3d, walk, attack, interact_actor, open_container, and use_item. Equipment ops (equip_item, equip_armor, unequip_item, equip_best_weapon, get_entity_equipment, get_inventory) are fully supported. Low-level human-input/debug ops (drive, status, terrain, *_at_view, etc.) are removed; use api_command_help to see supported AI ops.",
-                "inputSchema":{
-                    "type":"object",
-                    "properties":{
-                        "commands":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"op":{"type":"string","enum":operations}},"required":["op"],"additionalProperties":true},"description":"Ordered AI-friendly Controller API command objects. Use api_command_help to inspect operations and their arguments."},
-                        "stop_on_error":{"type":"boolean","default":true,"description":"Stop at the first failed command; false continues with the remaining queue."},
-                        "step_delay_ms":{"type":"integer","minimum":0,"maximum":5000,"default":0,"description":"Optional delay between commands."},
-                        "timeout_ms":{"type":"integer","minimum":100,"maximum":120000,"default":60000,"description":"Overall queue execution budget."}
-                    },
-                    "required":["commands"],
-                    "additionalProperties":false
-                },
-                "annotations":{"readOnlyHint":false}
-            },
-            {
-                "name":"api_command_help",
-                "description":"List AI-friendly queueable Controller API commands and their argument schemas (deprecated human-control/raw-protocol ops are excluded). Optionally filter by operation name or description.",
-                "inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Optional case-insensitive substring filter"}},"additionalProperties":false},
-                "annotations":{"readOnlyHint":true}
-            },
-            {
-                "name":"api_disconnect",
-                "description":"Disconnect the active Bedrock session owned by this Controller.",
-                "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
-                "annotations":{"readOnlyHint":false}
-            },
-            {
-                "name":"manage_custom_prompts",
-                "description":"List, create/update (upsert), or delete custom MCP prompt commands (/mcbe-rs-api:<name>). Saved to MCBE_MCP_PROMPTS_FILE or ~/.config/mcbe-rs/mcp-prompts.json and immediately reflected in prompts/list and prompts/get.",
-                "inputSchema":{
-                    "type":"object",
-                    "properties":{
-                        "action":{"type":"string","enum":["list","upsert","delete"],"description":"Operation to perform on custom prompts"},
-                        "name":{"type":"string","description":"Prompt command name (1..=64 chars: ASCII alphanumeric, '_', or '-'). Required for upsert and delete."},
-                        "description":{"type":"string","description":"Short description shown in /mcbe-rs-api:<name> command list (for upsert)."},
-                        "prompt":{"type":"string","description":"Instruction text for the prompt. Supports {{arg_name}} placeholders (for upsert)."},
-                        "arguments":{
-                            "type":"array",
-                            "description":"Optional prompt arguments for {{arg_name}} substitution (for upsert).",
-                            "items":{
-                                "type":"object",
-                                "properties":{
-                                    "name":{"type":"string"},
-                                    "description":{"type":"string"},
-                                    "required":{"type":"boolean"},
-                                    "default":{"type":"string"}
-                                },
-                                "required":["name"],
-                                "additionalProperties":false
-                            }
-                        }
-                    },
-                    "required":["action"],
-                    "additionalProperties":false
-                },
-                "annotations":{"readOnlyHint":false}
-            }
-        ]
+fn allowed_controller_ops() -> &'static HashSet<&'static str> {
+    static ALLOWED: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    ALLOWED.get_or_init(|| mcbe_rs_types::command::OPERATIONS.iter().copied().collect())
+}
+
+fn ai_allowed_controller_ops() -> &'static HashSet<&'static str> {
+    static ALLOWED: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    ALLOWED.get_or_init(|| {
+        mcbe_rs_types::command::OPERATIONS
+            .iter()
+            .copied()
+            .filter(|op| is_mcp_ai_op(op))
+            .collect()
     })
+}
+
+fn tool_list() -> Value {
+    static LIST: OnceLock<Value> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let operations = mcbe_rs_types::command::OPERATIONS
+            .iter()
+            .copied()
+            .filter(|op| is_mcp_ai_op(op))
+            .map(|op| json!(op))
+            .collect::<Vec<_>>();
+        json!({
+            "tools": [
+                {
+                    "name":"api_ping",
+                    "description":"Check whether the mcbe-rs Controller API is responsive; does not require a Bedrock login.",
+                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                    "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}
+                },
+                {
+                    "name":"api_controller",
+                    "description":"Queue and execute 1..=64 AI-friendly Controller API commands in order. Batch multiple steps in one call and set compact=true for faster responses and lower token usage. Use place_block_at for direct coordinate building, scan_layer for compact 2D building checks, and mine with wait=true for one-shot mining. Camera automatically aims at targets. Use api_command_help to inspect supported AI ops.",
+                    "inputSchema":{
+                        "type":"object",
+                        "properties":{
+                            "commands":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"op":{"type":"string","enum":operations}},"required":["op"],"additionalProperties":true},"description":"Ordered AI-friendly Controller API command objects. Use api_command_help to inspect operations and their arguments."},
+                            "stop_on_error":{"type":"boolean","default":true,"description":"Stop at the first failed command; false continues with the remaining queue."},
+                            "step_delay_ms":{"type":"integer","minimum":0,"maximum":5000,"default":0,"description":"Optional delay between commands."},
+                            "timeout_ms":{"type":"integer","minimum":100,"maximum":120000,"default":60000,"description":"Overall queue execution budget."},
+                            "compact":{"type":"boolean","default":false,"description":"Omit auto-inserted aim step results and redundant step metadata to minimize response tokens and speed up AI loops."}
+                        },
+                        "required":["commands"],
+                        "additionalProperties":false
+                    },
+                    "annotations":{"readOnlyHint":false,"destructiveHint":true}
+                },
+                {
+                    "name":"api_command_help",
+                    "description":"List AI-friendly queueable Controller API commands and their argument schemas (deprecated/duplicate ops are excluded). Optionally filter by operation name or description.",
+                    "inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Optional case-insensitive substring filter"}},"additionalProperties":false},
+                    "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}
+                },
+                {
+                    "name":"api_disconnect",
+                    "description":"Disconnect the active Bedrock session owned by this Controller.",
+                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                    "annotations":{"readOnlyHint":false,"destructiveHint":true}
+                },
+                {
+                    "name":"manage_custom_prompts",
+                    "description":"List, create/update (upsert), or delete custom MCP prompt commands (/mcbe-rs-api:<name>). Saved to MCBE_MCP_PROMPTS_FILE or ~/.config/mcbe-rs/mcp-prompts.json and immediately reflected in prompts/list and prompts/get.",
+                    "inputSchema":{
+                        "type":"object",
+                        "properties":{
+                            "action":{"type":"string","enum":["list","upsert","delete"],"description":"Operation to perform on custom prompts"},
+                            "name":{"type":"string","description":"Prompt command name (1..=64 chars: ASCII alphanumeric, '_', or '-'). Required for upsert and delete."},
+                            "description":{"type":"string","description":"Short description shown in /mcbe-rs-api:<name> command list (for upsert)."},
+                            "prompt":{"type":"string","description":"Instruction text for the prompt. Supports {{arg_name}} placeholders (for upsert)."},
+                            "arguments":{
+                                "type":"array",
+                                "description":"Optional prompt arguments for {{arg_name}} substitution (for upsert).",
+                                "items":{
+                                    "type":"object",
+                                    "properties":{
+                                        "name":{"type":"string"},
+                                        "description":{"type":"string"},
+                                        "required":{"type":"boolean"},
+                                        "default":{"type":"string"}
+                                    },
+                                    "required":["name"],
+                                    "additionalProperties":false
+                                }
+                            }
+                        },
+                        "required":["action"],
+                        "additionalProperties":false
+                    },
+                    "annotations":{"readOnlyHint":false,"destructiveHint":false}
+                }
+            ]
+        })
+    })
+    .clone()
 }
 
 fn controller_command_help(query: Option<&str>) -> Value {
@@ -1134,11 +1227,7 @@ fn controller_command_help(query: Option<&str>) -> Value {
     let Some(entries) = catalog["tools"].as_array() else {
         return json!({"count":0,"commands":[]});
     };
-    let allowed: HashSet<&str> = mcbe_rs_types::command::OPERATIONS
-        .iter()
-        .copied()
-        .filter(|op| is_mcp_ai_op(op))
-        .collect();
+    let allowed = ai_allowed_controller_ops();
     let query = query.map(str::to_ascii_lowercase);
     let mut seen = HashSet::new();
     let commands = entries.iter().filter_map(|entry| {
@@ -2084,20 +2173,42 @@ impl McpHttpState {
         let started = Instant::now();
         let result = match self.controller.call(cmd).await {
             Ok(val) => (false, val),
-            Err(err) => {
-                let code = match err.downcast_ref::<Failure>() {
-                    Some(Failure::Input) => "invalid_input",
-                    Some(Failure::NotFound) => "not_found",
-                    Some(Failure::Unavailable) => "unavailable",
-                    Some(Failure::Login) => "login_failed",
-                    None => "session_error",
-                };
-                (true, json!({"code": code, "error": err.to_string()}))
-            }
+            Err(err) => (true, format_controller_error(&err)),
         };
         self.metrics.record("core_dispatch", started.elapsed(), result.0);
         result
     }
+
+    async fn call_sequence(
+        &self,
+        steps: Vec<(String, Command)>,
+        stop_on_error: bool,
+        step_delay_ms: u64,
+        timeout_ms: u64,
+    ) -> (bool, Value) {
+        let started = Instant::now();
+        let result = match self
+            .controller
+            .call_sequence(steps, stop_on_error, step_delay_ms, timeout_ms)
+            .await
+        {
+            Ok(val) => (false, val),
+            Err(err) => (true, format_controller_error(&err)),
+        };
+        self.metrics.record("core_dispatch", started.elapsed(), result.0);
+        result
+    }
+}
+
+fn format_controller_error(err: &anyhow::Error) -> Value {
+    let code = match err.downcast_ref::<Failure>() {
+        Some(Failure::Input) => "invalid_input",
+        Some(Failure::NotFound) => "not_found",
+        Some(Failure::Unavailable) => "unavailable",
+        Some(Failure::Login) => "login_failed",
+        None => "session_error",
+    };
+    json!({"code": code, "error": err.to_string()})
 }
 
 enum CommandBackend<'a> {
@@ -2182,6 +2293,57 @@ impl<'a> CommandBackend<'a> {
         self.metrics().record("api_dispatch", started.elapsed(), result.0);
         result
     }
+
+    async fn call_typed_command(&self, cmd: Command) -> (bool, Value) {
+        let started = Instant::now();
+        let result = match self {
+            Self::Direct(state) => state.call_command(cmd).await,
+            Self::Bridge {
+                client,
+                endpoint,
+                token,
+                shared,
+            } => match serde_json::to_value(cmd) {
+                Ok(cmd_val) => bridge_call_api_command(client, endpoint, token, shared, cmd_val).await,
+                Err(_) => (true, json!({"code": "encode_error", "error": "could not encode command"})),
+            },
+        };
+        self.metrics().record("api_dispatch", started.elapsed(), result.0);
+        result
+    }
+
+    async fn call_controller_queue(&self, queue: ApiControllerQueue) -> (bool, Value) {
+        let started = Instant::now();
+        let result = match self {
+            Self::Direct(state) => {
+                state
+                    .call_sequence(
+                        queue.typed_steps,
+                        queue.stop_on_error,
+                        queue.step_delay_ms,
+                        queue.timeout_ms,
+                    )
+                    .await
+            }
+            Self::Bridge {
+                client,
+                endpoint,
+                token,
+                shared,
+            } => {
+                let cmd_val = json!({
+                    "op": "execute_sequence",
+                    "steps": queue.raw_steps,
+                    "stop_on_error": queue.stop_on_error,
+                    "step_delay_ms": queue.step_delay_ms,
+                    "timeout_ms": queue.timeout_ms,
+                });
+                bridge_call_api_command(client, endpoint, token, shared, cmd_val).await
+            }
+        };
+        self.metrics().record("api_dispatch", started.elapsed(), result.0);
+        result
+    }
 }
 
 fn parse_navigation_target(value: &Value) -> Result<[i32; 3], &'static str> {
@@ -2232,7 +2394,7 @@ fn mcp_auto_aim_step(cmd: &serde_json::Map<String, Value>) -> Option<Value> {
                 "target": [pos[0] + click[0], pos[1] + click[1], pos[2] + click[2]]
             }))
         }
-        "mine" | "open_container" | "use_item" => {
+        "mine" | "open_container" | "use_item" | "place_block_at" => {
             let pos = extract_vec3_f32(cmd.get("position"))?;
             Some(json!({
                 "op": "look_at",
@@ -2262,7 +2424,20 @@ fn mcp_auto_aim_step(cmd: &serde_json::Map<String, Value>) -> Option<Value> {
     }
 }
 
-fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<Command, String> {
+struct ApiControllerQueue {
+    typed_steps: Vec<(String, Command)>,
+    raw_steps: Vec<Value>,
+    auto_aim_indices: Vec<usize>,
+    stop_on_error: bool,
+    step_delay_ms: u64,
+    timeout_ms: u64,
+    compact: bool,
+}
+
+fn build_api_controller_queue_plan(
+    args: &serde_json::Map<String, Value>,
+    build_raw_steps: bool,
+) -> Result<ApiControllerQueue, String> {
     let raw = args.get("commands").and_then(Value::as_array).ok_or("commands must be an array")?;
     if !(1..=64).contains(&raw.len()) {
         return Err("commands must contain 1..=64 operations".into());
@@ -2285,47 +2460,135 @@ fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<C
     if !(100..=120_000).contains(&timeout_ms) {
         return Err("timeout_ms must be in 100..=120000".into());
     }
+    let compact = match args.get("compact") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("compact must be a boolean")?,
+    };
 
-    let allowed: HashSet<&str> = mcbe_rs_types::command::OPERATIONS.iter().copied().collect();
-    let mut commands = Vec::with_capacity(raw.len());
+    let allowed = allowed_controller_ops();
+    let mut typed_steps = Vec::with_capacity(raw.len());
+    let mut raw_steps = if build_raw_steps {
+        Vec::with_capacity(raw.len())
+    } else {
+        Vec::new()
+    };
+    let mut auto_aim_indices = Vec::new();
     for (index, raw_command) in raw.iter().enumerate() {
-        let mut raw_command = raw_command.clone();
-        strip_optional_nulls(&mut raw_command);
-        let op = raw_command.get("op").and_then(Value::as_str)
-            .ok_or_else(|| format!("command {index} requires an op"))?;
-        if let Some(guidance) = deprecated_mcp_op_guidance(op) {
+        let mut command = raw_command.clone();
+        strip_optional_nulls(&mut command);
+        let op = command
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("command {index} requires an op"))?
+            .to_owned();
+        if let Some(guidance) = deprecated_mcp_op_guidance(&op) {
             return Err(format!(
                 "command {index} uses deprecated/removed MCP op `{op}` (unsuitable for AI): {guidance}"
             ));
         }
-        if !allowed.contains(op) {
+        if !allowed.contains(op.as_str()) {
             return Err(format!("command {index} uses an unknown Controller API op `{op}`"));
         }
         if op == "execute_sequence" {
             return Err(format!("command {index} cannot nest execute_sequence"));
         }
-        let mut command = raw_command;
         let Value::Object(ref mut map) = command else {
             return Err(format!("command {index} must be an object"));
         };
         enforce_mcp_reach_and_aim(map);
         let aim_step = mcp_auto_aim_step(map);
-        serde_json::from_value::<Command>(command.clone())
-            .map_err(|error| format!("invalid command {index}: {error}"))?;
+        let parsed_cmd = if build_raw_steps {
+            serde_json::from_value::<Command>(command.clone())
+                .map_err(|error| format!("invalid command {index}: {error}"))?
+        } else {
+            serde_json::from_value::<Command>(command)
+                .map_err(|error| format!("invalid command {index}: {error}"))?
+        };
         let remaining_after = raw.len() - index;
-        if commands.len() + 1 + remaining_after <= 64
-            && let Some(aim_step) = aim_step
+        if typed_steps.len() + 1 + remaining_after <= 64
+            && let Some(aim_val) = aim_step
         {
-            commands.push(aim_step);
+            let aim_op = aim_val
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("look_at")
+                .to_owned();
+            if let Ok(aim_cmd) = serde_json::from_value::<Command>(aim_val.clone()) {
+                auto_aim_indices.push(typed_steps.len());
+                typed_steps.push((aim_op, aim_cmd));
+                if build_raw_steps {
+                    raw_steps.push(aim_val);
+                }
+            }
         }
-        commands.push(command);
+        typed_steps.push((op, parsed_cmd));
+        if build_raw_steps {
+            // Re-serialize only on bridge path where HTTP/WS transport needs JSON values.
+            raw_steps.push(
+                serde_json::to_value(&typed_steps.last().expect("just pushed").1)
+                    .map_err(|error| format!("invalid command {index}: {error}"))?,
+            );
+        }
     }
-    Ok(Command::ExecuteSequence {
-        steps: commands,
-        stop_on_error: Some(stop_on_error),
-        step_delay_ms: Some(step_delay_ms),
-        timeout_ms: Some(timeout_ms),
+    Ok(ApiControllerQueue {
+        typed_steps,
+        raw_steps,
+        auto_aim_indices,
+        stop_on_error,
+        step_delay_ms,
+        timeout_ms,
+        compact,
     })
+}
+
+#[cfg(test)]
+fn build_api_controller_queue(args: &serde_json::Map<String, Value>) -> Result<Command, String> {
+    let plan = build_api_controller_queue_plan(args, true)?;
+    Ok(Command::ExecuteSequence {
+        steps: plan.raw_steps,
+        stop_on_error: Some(plan.stop_on_error),
+        step_delay_ms: Some(plan.step_delay_ms),
+        timeout_ms: Some(plan.timeout_ms),
+    })
+}
+
+fn compact_controller_queue_result(mut value: Value, auto_aim_indices: &[usize]) -> Value {
+    let status = value["status"].as_str().unwrap_or("failed").to_owned();
+    let ok = status == "completed";
+    let mut compact_steps = Vec::new();
+    if let Some(steps) = value.get_mut("steps").and_then(Value::as_array_mut) {
+        for (idx, step) in steps.iter_mut().enumerate() {
+            let step_ok = step["status"].as_str() == Some("completed");
+            if step_ok && auto_aim_indices.binary_search(&idx).is_ok() {
+                continue;
+            }
+            let op = step["op"].take();
+            if step_ok {
+                let res = step["result"].take();
+                if res.is_null() || res == json!({"accepted": true}) {
+                    compact_steps.push(json!({"op": op, "ok": true}));
+                } else {
+                    compact_steps.push(json!({"op": op, "result": res}));
+                }
+            } else {
+                compact_steps.push(json!({
+                    "op": op,
+                    "error": step["error"].take()
+                }));
+            }
+        }
+    }
+    let mut out = json!({
+        "ok": ok,
+        "status": status,
+        "steps": compact_steps
+    });
+    if let Some(not_run) = value.get("not_run_indices").and_then(Value::as_array)
+        && !not_run.is_empty()
+    {
+        out["not_run_indices"] = Value::Array(not_run.clone());
+    }
+    out
 }
 
 fn validate_execute_actions(args: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -2543,8 +2806,12 @@ async fn handle_rpc(
                     backend.metrics().record(name, call_started.elapsed(), true);
                     return Some(error(id, -32602, "this tool does not accept arguments"));
                 }
-                let op = if name == "api_ping" { "ping" } else { "disconnect" };
-                let (failed, value) = backend.call_api_command(json!({"op":op})).await;
+                let cmd = if name == "api_ping" {
+                    Command::Ping
+                } else {
+                    Command::Disconnect
+                };
+                let (failed, value) = backend.call_typed_command(cmd).await;
                 json!({"isError":failed,"content":[{"type":"text","text":value.to_string()}]})
             } else if name == "api_command_help" {
                 if args.keys().any(|key| key != "query") {
@@ -2570,29 +2837,33 @@ async fn handle_rpc(
                     }
                 }
             } else if name == "api_controller" {
-                if args.keys().any(|key| !matches!(key.as_str(), "commands" | "stop_on_error" | "step_delay_ms" | "timeout_ms")) {
+                if args.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "commands" | "stop_on_error" | "step_delay_ms" | "timeout_ms" | "compact"
+                    )
+                }) {
                     backend.metrics().record(name, call_started.elapsed(), true);
                     return Some(error(id, -32602, "unsupported api_controller argument"));
                 }
-                let command = match build_api_controller_queue(&args) {
-                    Ok(command) => command,
+                let needs_raw = matches!(backend, CommandBackend::Bridge { .. });
+                let queue = match build_api_controller_queue_plan(&args, needs_raw) {
+                    Ok(queue) => queue,
                     Err(message) => {
                         backend.metrics().record(name, call_started.elapsed(), true);
                         return Some(error(id, -32602, &message));
                     }
                 };
                 let requested = args["commands"].as_array().map_or(0, Vec::len);
-                let command = match serde_json::to_value(command) {
-                    Ok(command) => command,
-                    Err(_) => {
-                        backend.metrics().record(name, call_started.elapsed(), true);
-                        return Some(error(id, -32603, "could not encode Controller queue"));
-                    }
-                };
-                let (mut failed, mut value) = backend.call_api_command(command).await;
+                let compact = queue.compact;
+                let auto_aim_indices = queue.auto_aim_indices.clone();
+                let (mut failed, mut value) = backend.call_controller_queue(queue).await;
                 if !failed {
                     value = mark_unrun_actions(value, requested);
                     failed = value["status"].as_str() != Some("completed");
+                    if compact {
+                        value = compact_controller_queue_result(value, &auto_aim_indices);
+                    }
                 }
                 json!({"isError":failed,"content":[{"type":"text","text":value.to_string()}]})
             } else if name == "get_mcp_metrics" {
@@ -2758,7 +3029,23 @@ async fn handle_rpc(
                 &response,
             );
             if mcp_trace_enabled() {
-                eprintln!("mcp_request request_id={request_id} tool={name} elapsed_us={} failed={failed}", elapsed.as_micros());
+                let ops_summary = raw_args_for_log
+                    .as_ref()
+                    .and_then(|v| v.get("commands"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .take(6)
+                            .filter_map(|c| c.get("op").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|s| !s.is_empty());
+                if let Some(ops) = ops_summary {
+                    eprintln!("mcp_request request_id={request_id} tool={name} ops={ops} elapsed_us={} failed={failed}", elapsed.as_micros());
+                } else {
+                    eprintln!("mcp_request request_id={request_id} tool={name} elapsed_us={} failed={failed}", elapsed.as_micros());
+                }
             }
             response
         }
@@ -3096,7 +3383,7 @@ fn friendly_op_name(op: &str) -> &'static str {
         "chat" => "チャット",
         "send_command" => "コマンド",
         "mine" | "break_block" => "採掘",
-        "place_block" => "設置",
+        "place_block" | "place_block_at" => "設置",
         "use_item" | "use_item_on_block" => "アイテム使用",
         "navigate" => "自動移動",
         "drive" => "移動",
@@ -3114,6 +3401,8 @@ fn friendly_op_name(op: &str) -> &'static str {
         "respawn" => "リスポーン",
         "connect" => "接続",
         "disconnect" => "切断",
+        "list_friend_worlds" => "フレンドワールド一覧",
+        "join_friend_world" => "フレンドワールド参加",
         "observation" | "status" => "状態確認",
         "scan_blocks" => "周囲検索",
         "raycast" => "視線チェック",
@@ -3317,6 +3606,8 @@ fn summarize_mcp_tool_call(tool: &str, raw_args: Option<&Value>) -> (String, Str
         "respawn" => ("システム".to_owned(), "リスポーンしました".to_owned(), false),
         "connect" => ("システム".to_owned(), "サーバーに接続しました".to_owned(), false),
         "api_disconnect" | "disconnect" => ("システム".to_owned(), "サーバーから切断しました".to_owned(), false),
+        "list_friend_worlds" => ("フレンド".to_owned(), "フレンドワールド一覧を取得しました".to_owned(), true),
+        "join_friend_world" => ("フレンド".to_owned(), "フレンドワールドに参加しました".to_owned(), false),
         "cancel_action" | "cancel_all_actions" | "cancel_task" => {
             ("中断".to_owned(), "実行中の行動をキャンセルしました".to_owned(), false)
         }
@@ -3400,8 +3691,8 @@ pub async fn stdio(address: SocketAddr, token: String) -> Result<()> {
         initialized: false,
     };
     let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    let mut line = Vec::new();
+    let mut output = BufWriter::new(tokio::io::stdout());
+    let mut line = Vec::with_capacity(4096);
     loop {
         line.clear();
         if (&mut input)
@@ -3420,40 +3711,88 @@ pub async fn stdio(address: SocketAddr, token: String) -> Result<()> {
             Err(_) => Some(error(&Value::Null, -32700, "parse error")),
         };
         if let Some(reply) = reply {
-            output.write_all(reply.to_string().as_bytes()).await?;
+            let encoded = serde_json::to_vec(&reply)?;
+            output.write_all(&encoded).await?;
             output.write_all(b"\n").await?;
             output.flush().await?;
         }
     }
 }
 
+fn is_concurrent_safe_mcp_request(request: &Value) -> bool {
+    match request.get("method").and_then(Value::as_str) {
+        Some("ping" | "tools/list" | "prompts/list" | "prompts/get" | "resources/list") => true,
+        Some("tools/call") => matches!(
+            request["params"]["name"].as_str(),
+            Some("api_ping" | "api_command_help" | "get_mcp_metrics" | "poll_events")
+        ),
+        _ => false,
+    }
+}
+
 /// Serve MCP directly over stdio using one in-process shared Controller.
-/// Unlike [`stdio`], this mode does not proxy commands through the local HTTP/WebSocket server.
+/// Unlike [`stdio`], this mode does not proxy commands through the local HTTP/WebSocket server,
+/// and pipelines read-only/liveness RPCs concurrently so long queues never block pings or help calls.
 pub async fn stdio_direct(controller: Controller) -> Result<()> {
-    let state = McpHttpState::new(controller);
+    let state = Arc::new(McpHttpState::new(controller));
     let mut initialized = false;
     let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    let mut line = Vec::new();
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let writer_task = tokio::spawn(async move {
+        let mut output = BufWriter::new(tokio::io::stdout());
+        while let Some(mut buf) = out_rx.recv().await {
+            buf.push(b'\n');
+            if output.write_all(&buf).await.is_err() {
+                break;
+            }
+            // Drain any already-queued replies before flushing to coalesce syscalls.
+            while let Ok(mut next) = out_rx.try_recv() {
+                next.push(b'\n');
+                if output.write_all(&next).await.is_err() {
+                    return;
+                }
+            }
+            if output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut line = Vec::with_capacity(4096);
     eprintln!("mcbe-rs-api MCP stdio direct mode ready");
     loop {
         line.clear();
         if (&mut input).take(65537).read_until(b'\n', &mut line).await? == 0 {
             state.tasks.cancel_all();
+            drop(out_tx);
+            let _ = writer_task.await;
             return Ok(());
         }
         ensure!(line.len() <= 65536, "MCP message too large");
-        let reply = match serde_json::from_slice(&line) {
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(value) if initialized && is_concurrent_safe_mcp_request(&value) => {
+                let state = state.clone();
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    let backend = CommandBackend::Direct(&state);
+                    let mut init = true;
+                    if let Some(reply) = handle_rpc(&backend, &mut init, true, value).await
+                        && let Ok(encoded) = serde_json::to_vec(&reply)
+                    {
+                        let _ = out_tx.send(encoded).await;
+                    }
+                });
+            }
             Ok(value) => {
                 let backend = CommandBackend::Direct(&state);
-                handle_rpc(&backend, &mut initialized, true, value).await
+                if let Some(reply) = handle_rpc(&backend, &mut initialized, true, value).await {
+                    let encoded = serde_json::to_vec(&reply)?;
+                    let _ = out_tx.send(encoded).await;
+                }
             }
-            Err(_) => Some(error(&Value::Null, -32700, "parse error")),
-        };
-        if let Some(reply) = reply {
-            output.write_all(reply.to_string().as_bytes()).await?;
-            output.write_all(b"\n").await?;
-            output.flush().await?;
+            Err(_) => {
+                let encoded = serde_json::to_vec(&error(&Value::Null, -32700, "parse error"))?;
+                let _ = out_tx.send(encoded).await;
+            }
         }
     }
 }
@@ -4330,5 +4669,165 @@ mod tests {
         assert_eq!(steps[5]["target"], "head");
         assert!(steps[5].get("slot").is_none() || steps[5]["slot"].is_null());
         assert_eq!(steps[6]["slot"], 12);
+    }
+
+    #[tokio::test]
+    async fn api_controller_compact_mode_reduces_payload_and_hides_auto_aim() {
+        let controller = Controller::start(
+            "127.0.0.1:19132".parse().unwrap(),
+            crate::Login::Offline("CompactBot".into()),
+        );
+        let state = McpHttpState::new(controller);
+        let backend = CommandBackend::Direct(&state);
+        let mut initialized = true;
+
+        let commands: Vec<Value> = (0..16).map(|_| json!({"op": "ping"})).collect();
+        let full_reply = handle_rpc(
+            &backend,
+            &mut initialized,
+            false,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "api_controller",
+                    "arguments": { "commands": commands.clone(), "compact": false }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let compact_reply = handle_rpc(
+            &backend,
+            &mut initialized,
+            false,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "api_controller",
+                    "arguments": { "commands": commands, "compact": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let full_text = full_reply["result"]["content"][0]["text"].as_str().unwrap();
+        let compact_text = compact_reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(compact_reply["result"]["isError"], false);
+        assert!(
+            compact_text.len() < full_text.len(),
+            "expected compact payload ({}) < full payload ({})",
+            compact_text.len(),
+            full_text.len()
+        );
+
+        // Verify auto-inserted aim step omission when auto_aim_indices marks index 0.
+        let synthetic = json!({
+            "completed": true,
+            "status": "completed",
+            "steps": [
+                {"index": 0, "op": "look_at", "status": "completed", "duration_ms": 0, "result": {"accepted": true}},
+                {"index": 1, "op": "place_block", "status": "completed", "duration_ms": 1, "result": {"accepted": true}}
+            ]
+        });
+        let compacted = compact_controller_queue_result(synthetic, &[0]);
+        assert_eq!(compacted["ok"], true);
+        let steps = compacted["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["op"], "place_block");
+        assert_eq!(steps[0]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn api_controller_batch_direct_dispatch_executes_owner_batch_in_one_hop() {
+        let controller = Controller::start(
+            "127.0.0.1:19132".parse().unwrap(),
+            crate::Login::Offline("BatchBot".into()),
+        );
+        let state = McpHttpState::new(controller);
+        let backend = CommandBackend::Direct(&state);
+        let mut initialized = true;
+
+        let commands: Vec<Value> = (0..16)
+            .map(|i| if i % 2 == 0 { json!({"op": "ping"}) } else { json!({"op": "observation"}) })
+            .collect();
+        let started = Instant::now();
+        let reply = handle_rpc(
+            &backend,
+            &mut initialized,
+            false,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "api_controller",
+                    "arguments": { "commands": commands, "compact": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let elapsed_us = started.elapsed().as_micros();
+        eprintln!("api_controller_16_step_batch_direct_us={elapsed_us}");
+        assert_eq!(reply["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["steps"].as_array().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn mcp_annotations_and_streamlined_ops_and_building_helpers() {
+        let listed = tool_list();
+        let tools = listed["tools"].as_array().unwrap();
+        for tool_name in ["api_ping", "api_command_help"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .expect("tool should exist");
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["destructiveHint"], false);
+        }
+
+        let help = controller_command_help(None);
+        let ops: HashSet<&str> = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["op"].as_str())
+            .collect();
+        assert!(
+            (50..=66).contains(&ops.len()),
+            "expected streamlined AI ops in 50..=66, got {}",
+            ops.len()
+        );
+        assert!(ops.contains("place_block_at"));
+        assert!(ops.contains("scan_layer"));
+        assert!(!ops.contains("get_player_position"));
+        assert!(!ops.contains("scan_blocks"));
+        assert!(!ops.contains("get_world_info"));
+        assert!(!ops.contains("cancel_all_actions"));
+        assert!(!ops.contains("player_list"));
+        assert!(!ops.contains("get_container_contents"));
+
+        // Building helpers: place_block_at, scan_layer, mine with wait=true, place_block with default face/click
+        let req = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            "commands": [
+                {"op": "place_block_at", "position": [1, 65, 2], "item": "cherry_planks"},
+                {"op": "place_block", "position": [1, 64, 2], "slot": 0},
+                {"op": "mine", "position": [1, 65, 2], "wait": true, "timeout_ms": 5000},
+                {"op": "scan_layer", "y": 65, "radius": 8}
+            ]
+        }))
+        .unwrap();
+        let plan = build_api_controller_queue_plan(&req, false)
+            .expect("building helpers should validate cleanly");
+        assert!(plan.typed_steps.iter().any(|(op, _)| op == "place_block_at"));
+        assert!(plan.typed_steps.iter().any(|(op, _)| op == "scan_layer"));
     }
 }

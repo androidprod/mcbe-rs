@@ -106,10 +106,9 @@ pub async fn query_server(server: SocketAddr, timeout: Duration) -> Result<Strin
     ))
 }
 
-/// Connect over NetherNet and perform an offline Bedrock login.
-///
-/// Offline identity is only suitable for servers that permit it.
-pub async fn connect_offline(options: &ConnectOptions) -> Result<Session> {
+pub(crate) fn build_offline_identity(
+    options: &ConnectOptions,
+) -> Result<(ClientIdentity, crate::chat::ChatIdentity)> {
     let player_name = options.player_name.trim();
     if player_name.is_empty() {
         bail!("player name must not be empty");
@@ -126,13 +125,21 @@ pub async fn connect_offline(options: &ConnectOptions) -> Result<Session> {
         player_name: player_name.to_owned(),
         xuid: String::new(),
     };
+    Ok((identity, chat_identity))
+}
+
+/// Connect over NetherNet and perform an offline Bedrock login.
+///
+/// Offline identity is only suitable for servers that permit it.
+pub async fn connect_offline(options: &ConnectOptions) -> Result<Session> {
+    let (identity, chat_identity) = build_offline_identity(options)?;
     connect_with_identity(options, &identity, chat_identity).await
 }
 
-/// Mint a Minecraft multiplayer token for the connection's P-384 key and log in.
-/// The caller retains the service owner to checkpoint refreshed credentials,
-/// including when this function returns an error.
-pub async fn connect_online(options: &ConnectOptions, services: &mut Minecraft) -> Result<Session> {
+pub(crate) async fn build_online_identity(
+    options: &ConnectOptions,
+    services: &mut Minecraft,
+) -> Result<(ClientIdentity, crate::chat::ChatIdentity)> {
     let authorization = services.xbox_authorization().await?;
     let chat_identity = crate::chat::ChatIdentity {
         player_name: authorization.gamertag().to_owned(),
@@ -159,6 +166,14 @@ pub async fn connect_online(options: &ConnectOptions, services: &mut Minecraft) 
         .context("creating authenticated Bedrock identity")?;
     let request = modern_online_request(identity.request())?;
     let identity = ClientIdentity::new(identity.key().clone(), request);
+    Ok((identity, chat_identity))
+}
+
+/// Mint a Minecraft multiplayer token for the connection's P-384 key and log in.
+/// The caller retains the service owner to checkpoint refreshed credentials,
+/// including when this function returns an error.
+pub async fn connect_online(options: &ConnectOptions, services: &mut Minecraft) -> Result<Session> {
+    let (identity, chat_identity) = build_online_identity(options, services).await?;
     connect_with_identity(options, &identity, chat_identity).await
 }
 
@@ -230,9 +245,18 @@ async fn connect_with_identity(
     .context("NetherNet connection timed out")?
     .context("NetherNet connection failed")?;
     let transport = NetherNetConnection::accepted(client.into_accepted()).await;
-    let mut connection =
-        Connection::<Protocol>::from_transport_conn(TransportLayerConnection::NetherNet(transport));
+    let connection = Connection::<Protocol, transport::BotTransport>::from_transport_conn(
+        transport::BotTransport::Standard(TransportLayerConnection::NetherNet(transport)),
+    );
+    complete_login(connection, identity, chat_identity, options).await
+}
 
+pub(crate) async fn complete_login(
+    mut connection: transport::BedrockConnection,
+    identity: &ClientIdentity,
+    chat_identity: crate::chat::ChatIdentity,
+    options: &ConnectOptions,
+) -> Result<Session> {
     let deadline = tokio::time::Instant::now() + options.timeout;
     let pending = login(&mut connection, identity, deadline).await?;
 
@@ -253,7 +277,7 @@ async fn connect_with_identity(
     ))
 }
 
-fn signaling_identity(identity: &ClientIdentity) -> Result<ServerIdentity> {
+pub(crate) fn signaling_identity(identity: &ClientIdentity) -> Result<ServerIdentity> {
     let key = p384::ecdsa::SigningKey::from(identity.key().clone());
     ServerIdentity::from_key(
         key,
@@ -265,7 +289,7 @@ fn signaling_identity(identity: &ClientIdentity) -> Result<ServerIdentity> {
 }
 
 async fn login(
-    connection: &mut Connection<Protocol>,
+    connection: &mut transport::BedrockConnection,
     identity: &ClientIdentity,
     deadline: tokio::time::Instant,
 ) -> Result<VecDeque<Protocol>> {
@@ -362,7 +386,7 @@ async fn login(
 }
 
 async fn receive_before(
-    connection: &mut Connection<Protocol>,
+    connection: &mut transport::BedrockConnection,
     pending: &mut VecDeque<Protocol>,
     deadline: tokio::time::Instant,
     stage: &str,
@@ -373,7 +397,7 @@ async fn receive_before(
 }
 
 async fn next_packet(
-    connection: &mut Connection<Protocol>,
+    connection: &mut transport::BedrockConnection,
     pending: &mut VecDeque<Protocol>,
 ) -> Result<Protocol> {
     loop {
@@ -508,3 +532,17 @@ pub use resource_packs::ResourcePackPolicy;
 
 /// Bedrock LevelDB world reader (`bedrock::level`).
 pub mod level_world;
+
+/// Unified Bedrock transport (HTTP/LAN NetherNet, RakNet, Xbox Live Friend World WebRTC).
+pub mod transport;
+
+/// Xbox Live & LAN Friend World discovery and joining.
+pub mod friends;
+pub use friends::{
+    FriendTransport, FriendWorld, FriendWorldSource, FriendWorldTarget, connect_friend_world,
+    find_friend_world, list_lan_worlds, list_xbox_friend_worlds,
+};
+
+/// Xbox Live Online Presence heartbeat for keeping the account shown as Online.
+pub mod presence;
+pub use presence::{OnlinePresenceHandle, update_online_presence};

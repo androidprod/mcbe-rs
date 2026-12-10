@@ -240,6 +240,28 @@ pub fn encode_terrain_binary(terrain: &Value) -> Option<Vec<u8>> {
     raw.extend_from_slice(&(layers_bytes.len() as u32).to_le_bytes());
     raw.extend_from_slice(&layers_bytes);
 
+    // Optional trailing 2D biome column map (backward compatible with older decoders):
+    // u16 biome_palette_count, repeated (u16 name_len, [u8; name_len]), u16[size_z * size_x]
+    if let (Some(b_pal), Some(b_grid)) = (
+        terrain.get("biome_palette").and_then(Value::as_array),
+        terrain.get("biomes").and_then(Value::as_array),
+    ) && !b_pal.is_empty()
+        && b_grid.len() == size_z * size_x
+    {
+        let count = b_pal.len().min(u16::MAX as usize) as u16;
+        raw.extend_from_slice(&count.to_le_bytes());
+        for entry in b_pal.iter().take(usize::from(count)) {
+            let s = entry.as_str().unwrap_or("").as_bytes();
+            let len = s.len().min(u16::MAX as usize) as u16;
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(&s[..usize::from(len)]);
+        }
+        for val in b_grid {
+            let idx = val.as_u64().map(|v| v as u16).unwrap_or(0xFFFF);
+            raw.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+
     let mut encoder = ZlibEncoder::new(Vec::with_capacity(20 + raw.len() / 8), Compression::fast());
     encoder.write_all(&raw).ok()?;
     let compressed = encoder.finish().ok()?;

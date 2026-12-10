@@ -8,6 +8,10 @@ import { resolveBlockVisual } from "./blockVisuals";
 import { lookDirection, type PlayerBody } from "./physics";
 import { buildActorModel, VanillaActors } from "./vanillaActors";
 
+function isInvulnerableGameMode(mode?: string | null): boolean {
+  return mode === "creative" || mode === "spectator";
+}
+
 type Joint = { joint: THREE.Object3D; base: THREE.Euler; sign: number };
 type Model = {
   kind: string;
@@ -431,10 +435,11 @@ export class RemoteActors {
     }
   }
 
-  /** Flash the actor white when it takes damage. `now` is performance.now(). */
+  /** Flash the actor when it takes damage (skipped for creative/spectator players). */
   hurt(id: string, now: number) {
     const model = this.models.get(id);
-    if (model) model.hurtUntil = now + 220;
+    if (!model || isInvulnerableGameMode(model.actor?.game_mode)) return;
+    model.hurtUntil = now + 220;
   }
 
   animate(id: string, action: string, now: number) {
@@ -480,8 +485,16 @@ export class RemoteActors {
           this.remove(existing);
         }
         const previousHealth = existing?.actor?.health;
-        if (actor.health != null && previousHealth != null && actor.health < previousHealth) {
+        if (
+          !isInvulnerableGameMode(actor.game_mode) &&
+          actor.health != null &&
+          previousHealth != null &&
+          actor.health < previousHealth
+        ) {
           model.hurtUntil = performance.now() + 220;
+        }
+        if (isInvulnerableGameMode(actor.game_mode)) {
+          model.hurtUntil = 0;
         }
         model.actor = actor;
         if (actor.health === 0) model.deathAt ??= performance.now();
@@ -597,9 +610,19 @@ export class RemoteActors {
       const isPlayerModel = actorKind(actor?.kind ?? "") === "minecraft:player";
       model.visual.position.y = actor?.sneaking && !isPlayerModel ? -0.12 : 0;
       model.visual.rotation.x = actor?.swimming || actor?.gliding ? Math.PI / 2 : 0;
-      const hurting = now < model.hurtUntil;
+      const hurting = now < model.hurtUntil && !isInvulnerableGameMode(actor?.game_mode);
       const hurtAlpha = hurting ? (model.hurtUntil - now) / 220 : 0;
-      for (const material of model.materials) material.emissiveIntensity = hurtAlpha;
+      const isSpectatorPlayer = isPlayerModel && actor?.game_mode === "spectator";
+      const targetOpacity = isSpectatorPlayer ? 0.45 : 1;
+      for (const material of model.materials) {
+        material.emissiveIntensity = hurtAlpha;
+        if (material.opacity !== targetOpacity || material.transparent !== isSpectatorPlayer) {
+          material.transparent = isSpectatorPlayer;
+          material.opacity = targetOpacity;
+          material.depthWrite = !isSpectatorPlayer;
+          material.needsUpdate = true;
+        }
+      }
       if (actor?.category === "item" || actor?.kind === "minecraft:item") {
         model.visual.rotation.y = now * 0.002;
         model.visual.position.y = Math.sin(now * 0.004) * 0.07;
@@ -639,15 +662,22 @@ export class RemoteActors {
         const bodyBone = shiftBone("body", -1.2, 0.8);
         if (bodyBone) {
           bodyBone.rotation.x = sneaking ? -0.42 : 0;
+          bodyBone.visible = !isSpectatorPlayer;
         }
         shiftBone("head", -2.2, -3.2);
-        shiftBone("leftArm", -2.0, -2.6);
-        shiftBone("rightArm", -2.0, -2.6);
-        shiftBone("leftLeg", -0.5, 3.2);
-        shiftBone("rightLeg", -0.5, 3.2);
+        const leftArmBone = shiftBone("leftArm", -2.0, -2.6);
+        const rightArmBone = shiftBone("rightArm", -2.0, -2.6);
+        const leftLegBone = shiftBone("leftLeg", -0.5, 3.2);
+        const rightLegBone = shiftBone("rightLeg", -0.5, 3.2);
+        if (leftArmBone) leftArmBone.visible = !isSpectatorPlayer;
+        if (rightArmBone) rightArmBone.visible = !isSpectatorPlayer;
+        if (leftLegBone) leftLegBone.visible = !isSpectatorPlayer;
+        if (rightLegBone) rightLegBone.visible = !isSpectatorPlayer;
+        model.armor.visible = !isSpectatorPlayer;
 
         const capeBone = model.visual.getObjectByName("cape");
         if (capeBone) {
+          capeBone.visible = !isSpectatorPlayer;
           const capeSwing = 0.14 + model.gaitAmount * 0.9 + (sneaking ? 0.25 : 0) + Math.sin(now * 0.003) * 0.03;
           capeBone.rotation.x = -capeSwing;
         }

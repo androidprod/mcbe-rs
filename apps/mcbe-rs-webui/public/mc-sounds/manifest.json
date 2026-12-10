@@ -1,0 +1,1006 @@
+{
+  "release": "26.4",
+  "sounds": {
+    "block.cherry_leaves.break": [
+      "/mc-sounds/block/cherry_leaves/break1.ogg",
+      "/mc-sounds/block/cherry_leaves/break2.ogg",
+      "/mc-sounds/block/cherry_leaves/break3.ogg",
+      "/mc-sounds/block/cherry_leaves/break4.ogg",
+      "/mc-sounds/block/cherry_leaves/break5.ogg"
+    ],
+    "block.cherry_leaves.break1": [
+      "/mc-sounds/block/cherry_leaves/break1.ogg"
+    ],
+    "block.cherry_leaves.break2": [
+      "/mc-sounds/block/cherry_leaves/break2.ogg"
+    ],
+    "block.cherry_leaves.break3": [
+      "/mc-sounds/block/cherry_leaves/break3.ogg"
+    ],
+    "block.cherry_leaves.break4": [
+      "/mc-sounds/block/cherry_leaves/break4.ogg"
+    ],
+    "block.cherry_leaves.break5": [
+      "/mc-sounds/block/cherry_leaves/break5.ogg"
+    ],
+    "block.cherry_leaves.step": [
+      "/mc-sounds/block/cherry_leaves/step1.ogg",
+      "/mc-sounds/block/cherry_leaves/step2.ogg",
+      "/mc-sounds/block/cherry_leaves/step3.ogg",
+      "/mc-sounds/block/cherry_leaves/step4.ogg",
+      "/mc-sounds/block/cherry_leaves/step5.ogg"
+    ],
+    "block.cherry_leaves.step1": [
+      "/mc-sounds/block/cherry_leaves/step1.ogg"
+    ],
+    "block.cherry_leaves.step2": [
+      "/mc-sounds/block/cherry_leaves/step2.ogg"
+    ],
+    "block.cherry_leaves.step3": [
+      "/mc-sounds/block/cherry_leaves/step3.ogg"
+    ],
+    "block.cherry_leaves.step4": [
+      "/mc-sounds/block/cherry_leaves/step4.ogg"
+    ],
+    "block.cherry_leaves.step5": [
+      "/mc-sounds/block/cherry_leaves/step5.ogg"
+    ],
+    "block.cherry_wood.break": [
+      "/mc-sounds/block/cherry_wood/break1.ogg",
+      "/mc-sounds/block/cherry_wood/break2.ogg",
+      "/mc-sounds/block/cherry_wood/break3.ogg",
+      "/mc-sounds/block/cherry_wood/break4.ogg",
+      "/mc-sounds/block/cherry_wood/break5.ogg"
+    ],
+    "block.cherry_wood.break1": [
+      "/mc-sounds/block/cherry_wood/break1.ogg"
+    ],
+    "block.cherry_wood.break2": [
+      "/mc-sounds/block/cherry_wood/break2.ogg"
+    ],
+    "block.cherry_wood.break3": [
+      "/mc-sounds/block/cherry_wood/break3.ogg"
+    ],
+    "block.cherry_wood.break4": [
+      "/mc-sounds/block/cherry_wood/break4.ogg"
+    ],
+    "block.cherry_wood.break5": [
+      "/mc-sounds/block/cherry_wood/break5.ogg"
+    ],
+    "block.cherry_wood.step": [
+      "/mc-sounds/block/cherry_wood/step1.ogg",
+      "/mc-sounds/block/cherry_wood/step2.ogg",
+      "/mc-sounds/block/cherry_wood/step3.ogg",
+      "/mc-sounds/block/cherry_wood/step4.ogg",
+      "/mc-sounds/block/cherry_wood/step5.ogg",
+      "/mc-sounds/block/cherry_wood/step6.ogg"
+    ],
+    "block.cherry_wood.step1": [
+      "/mc-sounds/block/cherry_wood/step1.ogg"
+    ],
+    "block.cherry_wood.step2": [
+      "/mc-sounds/block/cherry_wood/step2.ogg"
+    ],
+    "block.cherry_wood.step3": [
+      "/mc-sounds/block/cherry_wood/step3.ogg"
+    ],
+    "block.cherry_wood.step4": [
+      "/mc-sounds/block/cherry_wood/step4.ogg"
+    ],
+    "block.cherry_wood.step5": [
+      "/mc-sounds/block/cherry_wood/step5.ogg"
+    ],
+    "block.cherry_wood.step6": [
+      "/mc-sounds/block/cherry_wood/step6.ogg"
+    ],
+    "block.end_portal.endportal": [
+      "/mc-sounds/block/end_portal/endportal.ogg"
+    ],
+    "block.end_portal.eyeplace": [
+      "/mc-sounds/block/end_portal/eyeplace1.ogg",
+      "/mc-sounds/block/end_portal/eyeplace2.ogg",
+      "/mc-sounds/block/end_portal/eyeplace3.ogg"
+    ],
+    "block.end_portal.eyeplace1": [
+      "/mc-sounds/block/end_portal/eyeplace1.ogg"
+    ],
+    "block.end_portal.eyeplace2": [
+      "/mc-sounds/block/end_portal/eyeplace2.ogg"
+    ],
+    "block.end_portal.eyeplace3": [
+      "/mc-sounds/block/end_portal/eyeplace3.ogg"
+    ],
+    "damage.fallbig": [
+      "/mc-sounds/damage/fallbig.ogg"
+    ],
+    "damage.fallsmall": [
+      "/mc-sounds/damage/fallsmall.ogg"
+    ],
+    "damage.hit": [
+      "/mc-sounds/damage/hit1.ogg",
+      "/mc-sounds/damage/hit2.ogg",
+      "/mc-sounds/damage/hit3.ogg"
+    ],
+    "damage.hit1": [
+      "/mc-sounds/damage/hit1.ogg"
+    ],
+    "damage.hit2": [
+      "/mc-sounds/damage/hit2.ogg"
+    ],
+    "damage.hit3": [
+      "/mc-sounds/damage/hit3.ogg"
+    ],
+    "dig.cloth": [
+      "/mc-sounds/dig/cloth1.ogg",
+      "/mc-sounds/dig/cloth2.ogg",
+      "/mc-sounds/dig/cloth3.ogg",
+      "/mc-sounds/dig/cloth4.ogg"
+    ],
+    "dig.cloth1": [
+      "/mc-sounds/dig/cloth1.ogg"
+    ],
+    "dig.cloth2": [
+      "/mc-sounds/dig/cloth2.ogg"
+    ],
+    "dig.cloth3": [
+      "/mc-sounds/dig/cloth3.ogg"
+    ],
+    "dig.cloth4": [
+      "/mc-sounds/dig/cloth4.ogg"
+    ],
+    "dig.coral": [
+      "/mc-sounds/dig/coral1.ogg",
+      "/mc-sounds/dig/coral2.ogg",
+      "/mc-sounds/dig/coral3.ogg",
+      "/mc-sounds/dig/coral4.ogg"
+    ],
+    "dig.coral1": [
+      "/mc-sounds/dig/coral1.ogg"
+    ],
+    "dig.coral2": [
+      "/mc-sounds/dig/coral2.ogg"
+    ],
+    "dig.coral3": [
+      "/mc-sounds/dig/coral3.ogg"
+    ],
+    "dig.coral4": [
+      "/mc-sounds/dig/coral4.ogg"
+    ],
+    "dig.grass": [
+      "/mc-sounds/dig/grass1.ogg",
+      "/mc-sounds/dig/grass2.ogg",
+      "/mc-sounds/dig/grass3.ogg",
+      "/mc-sounds/dig/grass4.ogg"
+    ],
+    "dig.grass1": [
+      "/mc-sounds/dig/grass1.ogg"
+    ],
+    "dig.grass2": [
+      "/mc-sounds/dig/grass2.ogg"
+    ],
+    "dig.grass3": [
+      "/mc-sounds/dig/grass3.ogg"
+    ],
+    "dig.grass4": [
+      "/mc-sounds/dig/grass4.ogg"
+    ],
+    "dig.gravel": [
+      "/mc-sounds/dig/gravel1.ogg",
+      "/mc-sounds/dig/gravel2.ogg",
+      "/mc-sounds/dig/gravel3.ogg",
+      "/mc-sounds/dig/gravel4.ogg"
+    ],
+    "dig.gravel1": [
+      "/mc-sounds/dig/gravel1.ogg"
+    ],
+    "dig.gravel2": [
+      "/mc-sounds/dig/gravel2.ogg"
+    ],
+    "dig.gravel3": [
+      "/mc-sounds/dig/gravel3.ogg"
+    ],
+    "dig.gravel4": [
+      "/mc-sounds/dig/gravel4.ogg"
+    ],
+    "dig.sand": [
+      "/mc-sounds/dig/sand1.ogg",
+      "/mc-sounds/dig/sand2.ogg",
+      "/mc-sounds/dig/sand3.ogg",
+      "/mc-sounds/dig/sand4.ogg"
+    ],
+    "dig.sand1": [
+      "/mc-sounds/dig/sand1.ogg"
+    ],
+    "dig.sand2": [
+      "/mc-sounds/dig/sand2.ogg"
+    ],
+    "dig.sand3": [
+      "/mc-sounds/dig/sand3.ogg"
+    ],
+    "dig.sand4": [
+      "/mc-sounds/dig/sand4.ogg"
+    ],
+    "dig.snow": [
+      "/mc-sounds/dig/snow1.ogg",
+      "/mc-sounds/dig/snow2.ogg",
+      "/mc-sounds/dig/snow3.ogg",
+      "/mc-sounds/dig/snow4.ogg"
+    ],
+    "dig.snow1": [
+      "/mc-sounds/dig/snow1.ogg"
+    ],
+    "dig.snow2": [
+      "/mc-sounds/dig/snow2.ogg"
+    ],
+    "dig.snow3": [
+      "/mc-sounds/dig/snow3.ogg"
+    ],
+    "dig.snow4": [
+      "/mc-sounds/dig/snow4.ogg"
+    ],
+    "dig.stone": [
+      "/mc-sounds/dig/stone1.ogg",
+      "/mc-sounds/dig/stone2.ogg",
+      "/mc-sounds/dig/stone3.ogg",
+      "/mc-sounds/dig/stone4.ogg"
+    ],
+    "dig.stone1": [
+      "/mc-sounds/dig/stone1.ogg"
+    ],
+    "dig.stone2": [
+      "/mc-sounds/dig/stone2.ogg"
+    ],
+    "dig.stone3": [
+      "/mc-sounds/dig/stone3.ogg"
+    ],
+    "dig.stone4": [
+      "/mc-sounds/dig/stone4.ogg"
+    ],
+    "dig.wet_grass": [
+      "/mc-sounds/dig/wet_grass1.ogg",
+      "/mc-sounds/dig/wet_grass2.ogg",
+      "/mc-sounds/dig/wet_grass3.ogg",
+      "/mc-sounds/dig/wet_grass4.ogg"
+    ],
+    "dig.wet_grass1": [
+      "/mc-sounds/dig/wet_grass1.ogg"
+    ],
+    "dig.wet_grass2": [
+      "/mc-sounds/dig/wet_grass2.ogg"
+    ],
+    "dig.wet_grass3": [
+      "/mc-sounds/dig/wet_grass3.ogg"
+    ],
+    "dig.wet_grass4": [
+      "/mc-sounds/dig/wet_grass4.ogg"
+    ],
+    "dig.wood": [
+      "/mc-sounds/dig/wood1.ogg",
+      "/mc-sounds/dig/wood2.ogg",
+      "/mc-sounds/dig/wood3.ogg",
+      "/mc-sounds/dig/wood4.ogg"
+    ],
+    "dig.wood1": [
+      "/mc-sounds/dig/wood1.ogg"
+    ],
+    "dig.wood2": [
+      "/mc-sounds/dig/wood2.ogg"
+    ],
+    "dig.wood3": [
+      "/mc-sounds/dig/wood3.ogg"
+    ],
+    "dig.wood4": [
+      "/mc-sounds/dig/wood4.ogg"
+    ],
+    "fire.ignite": [
+      "/mc-sounds/fire/ignite.ogg"
+    ],
+    "liquid.lava": [
+      "/mc-sounds/liquid/lava.ogg"
+    ],
+    "liquid.lavapop": [
+      "/mc-sounds/liquid/lavapop.ogg"
+    ],
+    "liquid.splash": [
+      "/mc-sounds/liquid/splash.ogg",
+      "/mc-sounds/liquid/splash2.ogg"
+    ],
+    "liquid.splash2": [
+      "/mc-sounds/liquid/splash2.ogg"
+    ],
+    "liquid.swim": [
+      "/mc-sounds/liquid/swim1.ogg",
+      "/mc-sounds/liquid/swim10.ogg",
+      "/mc-sounds/liquid/swim11.ogg",
+      "/mc-sounds/liquid/swim12.ogg",
+      "/mc-sounds/liquid/swim13.ogg",
+      "/mc-sounds/liquid/swim14.ogg",
+      "/mc-sounds/liquid/swim15.ogg",
+      "/mc-sounds/liquid/swim16.ogg",
+      "/mc-sounds/liquid/swim17.ogg",
+      "/mc-sounds/liquid/swim18.ogg",
+      "/mc-sounds/liquid/swim2.ogg",
+      "/mc-sounds/liquid/swim3.ogg",
+      "/mc-sounds/liquid/swim4.ogg",
+      "/mc-sounds/liquid/swim5.ogg",
+      "/mc-sounds/liquid/swim6.ogg",
+      "/mc-sounds/liquid/swim7.ogg",
+      "/mc-sounds/liquid/swim8.ogg",
+      "/mc-sounds/liquid/swim9.ogg"
+    ],
+    "liquid.swim1": [
+      "/mc-sounds/liquid/swim1.ogg"
+    ],
+    "liquid.swim10": [
+      "/mc-sounds/liquid/swim10.ogg"
+    ],
+    "liquid.swim11": [
+      "/mc-sounds/liquid/swim11.ogg"
+    ],
+    "liquid.swim12": [
+      "/mc-sounds/liquid/swim12.ogg"
+    ],
+    "liquid.swim13": [
+      "/mc-sounds/liquid/swim13.ogg"
+    ],
+    "liquid.swim14": [
+      "/mc-sounds/liquid/swim14.ogg"
+    ],
+    "liquid.swim15": [
+      "/mc-sounds/liquid/swim15.ogg"
+    ],
+    "liquid.swim16": [
+      "/mc-sounds/liquid/swim16.ogg"
+    ],
+    "liquid.swim17": [
+      "/mc-sounds/liquid/swim17.ogg"
+    ],
+    "liquid.swim18": [
+      "/mc-sounds/liquid/swim18.ogg"
+    ],
+    "liquid.swim2": [
+      "/mc-sounds/liquid/swim2.ogg"
+    ],
+    "liquid.swim3": [
+      "/mc-sounds/liquid/swim3.ogg"
+    ],
+    "liquid.swim4": [
+      "/mc-sounds/liquid/swim4.ogg"
+    ],
+    "liquid.swim5": [
+      "/mc-sounds/liquid/swim5.ogg"
+    ],
+    "liquid.swim6": [
+      "/mc-sounds/liquid/swim6.ogg"
+    ],
+    "liquid.swim7": [
+      "/mc-sounds/liquid/swim7.ogg"
+    ],
+    "liquid.swim8": [
+      "/mc-sounds/liquid/swim8.ogg"
+    ],
+    "liquid.swim9": [
+      "/mc-sounds/liquid/swim9.ogg"
+    ],
+    "liquid.water": [
+      "/mc-sounds/liquid/water.ogg"
+    ],
+    "mob.chicken.say": [
+      "/mc-sounds/mob/chicken/say1.ogg",
+      "/mc-sounds/mob/chicken/say2.ogg",
+      "/mc-sounds/mob/chicken/say3.ogg"
+    ],
+    "mob.chicken.say1": [
+      "/mc-sounds/mob/chicken/say1.ogg"
+    ],
+    "mob.chicken.say2": [
+      "/mc-sounds/mob/chicken/say2.ogg"
+    ],
+    "mob.chicken.say3": [
+      "/mc-sounds/mob/chicken/say3.ogg"
+    ],
+    "mob.cow.hurt": [
+      "/mc-sounds/mob/cow/hurt1.ogg",
+      "/mc-sounds/mob/cow/hurt2.ogg",
+      "/mc-sounds/mob/cow/hurt3.ogg"
+    ],
+    "mob.cow.hurt1": [
+      "/mc-sounds/mob/cow/hurt1.ogg"
+    ],
+    "mob.cow.hurt2": [
+      "/mc-sounds/mob/cow/hurt2.ogg"
+    ],
+    "mob.cow.hurt3": [
+      "/mc-sounds/mob/cow/hurt3.ogg"
+    ],
+    "mob.cow.say": [
+      "/mc-sounds/mob/cow/say1.ogg",
+      "/mc-sounds/mob/cow/say2.ogg",
+      "/mc-sounds/mob/cow/say3.ogg",
+      "/mc-sounds/mob/cow/say4.ogg"
+    ],
+    "mob.cow.say1": [
+      "/mc-sounds/mob/cow/say1.ogg"
+    ],
+    "mob.cow.say2": [
+      "/mc-sounds/mob/cow/say2.ogg"
+    ],
+    "mob.cow.say3": [
+      "/mc-sounds/mob/cow/say3.ogg"
+    ],
+    "mob.cow.say4": [
+      "/mc-sounds/mob/cow/say4.ogg"
+    ],
+    "mob.creeper.death": [
+      "/mc-sounds/mob/creeper/death.ogg"
+    ],
+    "mob.creeper.say": [
+      "/mc-sounds/mob/creeper/say1.ogg",
+      "/mc-sounds/mob/creeper/say2.ogg",
+      "/mc-sounds/mob/creeper/say3.ogg",
+      "/mc-sounds/mob/creeper/say4.ogg"
+    ],
+    "mob.creeper.say1": [
+      "/mc-sounds/mob/creeper/say1.ogg"
+    ],
+    "mob.creeper.say2": [
+      "/mc-sounds/mob/creeper/say2.ogg"
+    ],
+    "mob.creeper.say3": [
+      "/mc-sounds/mob/creeper/say3.ogg"
+    ],
+    "mob.creeper.say4": [
+      "/mc-sounds/mob/creeper/say4.ogg"
+    ],
+    "mob.enderdragon.end": [
+      "/mc-sounds/mob/enderdragon/end.ogg"
+    ],
+    "mob.enderdragon.growl": [
+      "/mc-sounds/mob/enderdragon/growl1.ogg",
+      "/mc-sounds/mob/enderdragon/growl2.ogg",
+      "/mc-sounds/mob/enderdragon/growl3.ogg",
+      "/mc-sounds/mob/enderdragon/growl4.ogg"
+    ],
+    "mob.enderdragon.growl1": [
+      "/mc-sounds/mob/enderdragon/growl1.ogg"
+    ],
+    "mob.enderdragon.growl2": [
+      "/mc-sounds/mob/enderdragon/growl2.ogg"
+    ],
+    "mob.enderdragon.growl3": [
+      "/mc-sounds/mob/enderdragon/growl3.ogg"
+    ],
+    "mob.enderdragon.growl4": [
+      "/mc-sounds/mob/enderdragon/growl4.ogg"
+    ],
+    "mob.enderdragon.hit": [
+      "/mc-sounds/mob/enderdragon/hit1.ogg",
+      "/mc-sounds/mob/enderdragon/hit2.ogg",
+      "/mc-sounds/mob/enderdragon/hit3.ogg",
+      "/mc-sounds/mob/enderdragon/hit4.ogg"
+    ],
+    "mob.enderdragon.hit1": [
+      "/mc-sounds/mob/enderdragon/hit1.ogg"
+    ],
+    "mob.enderdragon.hit2": [
+      "/mc-sounds/mob/enderdragon/hit2.ogg"
+    ],
+    "mob.enderdragon.hit3": [
+      "/mc-sounds/mob/enderdragon/hit3.ogg"
+    ],
+    "mob.enderdragon.hit4": [
+      "/mc-sounds/mob/enderdragon/hit4.ogg"
+    ],
+    "mob.enderdragon.wings": [
+      "/mc-sounds/mob/enderdragon/wings1.ogg",
+      "/mc-sounds/mob/enderdragon/wings2.ogg",
+      "/mc-sounds/mob/enderdragon/wings3.ogg",
+      "/mc-sounds/mob/enderdragon/wings4.ogg",
+      "/mc-sounds/mob/enderdragon/wings5.ogg",
+      "/mc-sounds/mob/enderdragon/wings6.ogg"
+    ],
+    "mob.enderdragon.wings1": [
+      "/mc-sounds/mob/enderdragon/wings1.ogg"
+    ],
+    "mob.enderdragon.wings2": [
+      "/mc-sounds/mob/enderdragon/wings2.ogg"
+    ],
+    "mob.enderdragon.wings3": [
+      "/mc-sounds/mob/enderdragon/wings3.ogg"
+    ],
+    "mob.enderdragon.wings4": [
+      "/mc-sounds/mob/enderdragon/wings4.ogg"
+    ],
+    "mob.enderdragon.wings5": [
+      "/mc-sounds/mob/enderdragon/wings5.ogg"
+    ],
+    "mob.enderdragon.wings6": [
+      "/mc-sounds/mob/enderdragon/wings6.ogg"
+    ],
+    "mob.endermen.portal": [
+      "/mc-sounds/mob/endermen/portal.ogg",
+      "/mc-sounds/mob/endermen/portal2.ogg"
+    ],
+    "mob.endermen.portal2": [
+      "/mc-sounds/mob/endermen/portal2.ogg"
+    ],
+    "mob.pig.say": [
+      "/mc-sounds/mob/pig/say1.ogg",
+      "/mc-sounds/mob/pig/say2.ogg",
+      "/mc-sounds/mob/pig/say3.ogg"
+    ],
+    "mob.pig.say1": [
+      "/mc-sounds/mob/pig/say1.ogg"
+    ],
+    "mob.pig.say2": [
+      "/mc-sounds/mob/pig/say2.ogg"
+    ],
+    "mob.pig.say3": [
+      "/mc-sounds/mob/pig/say3.ogg"
+    ],
+    "mob.sheep.say": [
+      "/mc-sounds/mob/sheep/say1.ogg",
+      "/mc-sounds/mob/sheep/say2.ogg",
+      "/mc-sounds/mob/sheep/say3.ogg"
+    ],
+    "mob.sheep.say1": [
+      "/mc-sounds/mob/sheep/say1.ogg"
+    ],
+    "mob.sheep.say2": [
+      "/mc-sounds/mob/sheep/say2.ogg"
+    ],
+    "mob.sheep.say3": [
+      "/mc-sounds/mob/sheep/say3.ogg"
+    ],
+    "mob.skeleton.death": [
+      "/mc-sounds/mob/skeleton/death.ogg"
+    ],
+    "mob.skeleton.hurt": [
+      "/mc-sounds/mob/skeleton/hurt1.ogg",
+      "/mc-sounds/mob/skeleton/hurt2.ogg",
+      "/mc-sounds/mob/skeleton/hurt3.ogg",
+      "/mc-sounds/mob/skeleton/hurt4.ogg"
+    ],
+    "mob.skeleton.hurt1": [
+      "/mc-sounds/mob/skeleton/hurt1.ogg"
+    ],
+    "mob.skeleton.hurt2": [
+      "/mc-sounds/mob/skeleton/hurt2.ogg"
+    ],
+    "mob.skeleton.hurt3": [
+      "/mc-sounds/mob/skeleton/hurt3.ogg"
+    ],
+    "mob.skeleton.hurt4": [
+      "/mc-sounds/mob/skeleton/hurt4.ogg"
+    ],
+    "mob.skeleton.say": [
+      "/mc-sounds/mob/skeleton/say1.ogg",
+      "/mc-sounds/mob/skeleton/say2.ogg",
+      "/mc-sounds/mob/skeleton/say3.ogg"
+    ],
+    "mob.skeleton.say1": [
+      "/mc-sounds/mob/skeleton/say1.ogg"
+    ],
+    "mob.skeleton.say2": [
+      "/mc-sounds/mob/skeleton/say2.ogg"
+    ],
+    "mob.skeleton.say3": [
+      "/mc-sounds/mob/skeleton/say3.ogg"
+    ],
+    "mob.zombie.death": [
+      "/mc-sounds/mob/zombie/death.ogg"
+    ],
+    "mob.zombie.hurt": [
+      "/mc-sounds/mob/zombie/hurt1.ogg",
+      "/mc-sounds/mob/zombie/hurt2.ogg"
+    ],
+    "mob.zombie.hurt1": [
+      "/mc-sounds/mob/zombie/hurt1.ogg"
+    ],
+    "mob.zombie.hurt2": [
+      "/mc-sounds/mob/zombie/hurt2.ogg"
+    ],
+    "mob.zombie.say": [
+      "/mc-sounds/mob/zombie/say1.ogg",
+      "/mc-sounds/mob/zombie/say2.ogg",
+      "/mc-sounds/mob/zombie/say3.ogg"
+    ],
+    "mob.zombie.say1": [
+      "/mc-sounds/mob/zombie/say1.ogg"
+    ],
+    "mob.zombie.say2": [
+      "/mc-sounds/mob/zombie/say2.ogg"
+    ],
+    "mob.zombie.say3": [
+      "/mc-sounds/mob/zombie/say3.ogg"
+    ],
+    "portal.portal": [
+      "/mc-sounds/portal/portal.ogg"
+    ],
+    "portal.travel": [
+      "/mc-sounds/portal/travel.ogg"
+    ],
+    "portal.trigger": [
+      "/mc-sounds/portal/trigger.ogg"
+    ],
+    "random.anvil_break": [
+      "/mc-sounds/random/anvil_break.ogg"
+    ],
+    "random.anvil_land": [
+      "/mc-sounds/random/anvil_land.ogg"
+    ],
+    "random.anvil_use": [
+      "/mc-sounds/random/anvil_use.ogg"
+    ],
+    "random.bow": [
+      "/mc-sounds/random/bow.ogg"
+    ],
+    "random.bowhit": [
+      "/mc-sounds/random/bowhit1.ogg",
+      "/mc-sounds/random/bowhit2.ogg",
+      "/mc-sounds/random/bowhit3.ogg",
+      "/mc-sounds/random/bowhit4.ogg"
+    ],
+    "random.bowhit1": [
+      "/mc-sounds/random/bowhit1.ogg"
+    ],
+    "random.bowhit2": [
+      "/mc-sounds/random/bowhit2.ogg"
+    ],
+    "random.bowhit3": [
+      "/mc-sounds/random/bowhit3.ogg"
+    ],
+    "random.bowhit4": [
+      "/mc-sounds/random/bowhit4.ogg"
+    ],
+    "random.break": [
+      "/mc-sounds/random/break.ogg"
+    ],
+    "random.burp": [
+      "/mc-sounds/random/burp.ogg"
+    ],
+    "random.chestclosed": [
+      "/mc-sounds/random/chestclosed.ogg"
+    ],
+    "random.chestopen": [
+      "/mc-sounds/random/chestopen.ogg"
+    ],
+    "random.click": [
+      "/mc-sounds/random/click.ogg"
+    ],
+    "random.door_close": [
+      "/mc-sounds/random/door_close.ogg"
+    ],
+    "random.door_open": [
+      "/mc-sounds/random/door_open.ogg"
+    ],
+    "random.drink": [
+      "/mc-sounds/random/drink.ogg"
+    ],
+    "random.eat": [
+      "/mc-sounds/random/eat1.ogg",
+      "/mc-sounds/random/eat2.ogg",
+      "/mc-sounds/random/eat3.ogg"
+    ],
+    "random.eat1": [
+      "/mc-sounds/random/eat1.ogg"
+    ],
+    "random.eat2": [
+      "/mc-sounds/random/eat2.ogg"
+    ],
+    "random.eat3": [
+      "/mc-sounds/random/eat3.ogg"
+    ],
+    "random.explode": [
+      "/mc-sounds/random/explode1.ogg",
+      "/mc-sounds/random/explode2.ogg",
+      "/mc-sounds/random/explode3.ogg",
+      "/mc-sounds/random/explode4.ogg"
+    ],
+    "random.explode1": [
+      "/mc-sounds/random/explode1.ogg"
+    ],
+    "random.explode2": [
+      "/mc-sounds/random/explode2.ogg"
+    ],
+    "random.explode3": [
+      "/mc-sounds/random/explode3.ogg"
+    ],
+    "random.explode4": [
+      "/mc-sounds/random/explode4.ogg"
+    ],
+    "random.fizz": [
+      "/mc-sounds/random/fizz.ogg"
+    ],
+    "random.fuse": [
+      "/mc-sounds/random/fuse.ogg"
+    ],
+    "random.glass": [
+      "/mc-sounds/random/glass1.ogg",
+      "/mc-sounds/random/glass2.ogg",
+      "/mc-sounds/random/glass3.ogg"
+    ],
+    "random.glass1": [
+      "/mc-sounds/random/glass1.ogg"
+    ],
+    "random.glass2": [
+      "/mc-sounds/random/glass2.ogg"
+    ],
+    "random.glass3": [
+      "/mc-sounds/random/glass3.ogg"
+    ],
+    "random.levelup": [
+      "/mc-sounds/random/levelup.ogg"
+    ],
+    "random.orb": [
+      "/mc-sounds/random/orb.ogg"
+    ],
+    "random.pop": [
+      "/mc-sounds/random/pop.ogg"
+    ],
+    "random.splash": [
+      "/mc-sounds/random/splash.ogg"
+    ],
+    "random.wood_click": [
+      "/mc-sounds/random/wood_click.ogg"
+    ],
+    "step.cloth": [
+      "/mc-sounds/step/cloth1.ogg",
+      "/mc-sounds/step/cloth2.ogg",
+      "/mc-sounds/step/cloth3.ogg",
+      "/mc-sounds/step/cloth4.ogg"
+    ],
+    "step.cloth1": [
+      "/mc-sounds/step/cloth1.ogg"
+    ],
+    "step.cloth2": [
+      "/mc-sounds/step/cloth2.ogg"
+    ],
+    "step.cloth3": [
+      "/mc-sounds/step/cloth3.ogg"
+    ],
+    "step.cloth4": [
+      "/mc-sounds/step/cloth4.ogg"
+    ],
+    "step.coral": [
+      "/mc-sounds/step/coral1.ogg",
+      "/mc-sounds/step/coral2.ogg",
+      "/mc-sounds/step/coral3.ogg",
+      "/mc-sounds/step/coral4.ogg",
+      "/mc-sounds/step/coral5.ogg",
+      "/mc-sounds/step/coral6.ogg"
+    ],
+    "step.coral1": [
+      "/mc-sounds/step/coral1.ogg"
+    ],
+    "step.coral2": [
+      "/mc-sounds/step/coral2.ogg"
+    ],
+    "step.coral3": [
+      "/mc-sounds/step/coral3.ogg"
+    ],
+    "step.coral4": [
+      "/mc-sounds/step/coral4.ogg"
+    ],
+    "step.coral5": [
+      "/mc-sounds/step/coral5.ogg"
+    ],
+    "step.coral6": [
+      "/mc-sounds/step/coral6.ogg"
+    ],
+    "step.grass": [
+      "/mc-sounds/step/grass1.ogg",
+      "/mc-sounds/step/grass2.ogg",
+      "/mc-sounds/step/grass3.ogg",
+      "/mc-sounds/step/grass4.ogg",
+      "/mc-sounds/step/grass5.ogg",
+      "/mc-sounds/step/grass6.ogg"
+    ],
+    "step.grass1": [
+      "/mc-sounds/step/grass1.ogg"
+    ],
+    "step.grass2": [
+      "/mc-sounds/step/grass2.ogg"
+    ],
+    "step.grass3": [
+      "/mc-sounds/step/grass3.ogg"
+    ],
+    "step.grass4": [
+      "/mc-sounds/step/grass4.ogg"
+    ],
+    "step.grass5": [
+      "/mc-sounds/step/grass5.ogg"
+    ],
+    "step.grass6": [
+      "/mc-sounds/step/grass6.ogg"
+    ],
+    "step.gravel": [
+      "/mc-sounds/step/gravel1.ogg",
+      "/mc-sounds/step/gravel2.ogg",
+      "/mc-sounds/step/gravel3.ogg",
+      "/mc-sounds/step/gravel4.ogg"
+    ],
+    "step.gravel1": [
+      "/mc-sounds/step/gravel1.ogg"
+    ],
+    "step.gravel2": [
+      "/mc-sounds/step/gravel2.ogg"
+    ],
+    "step.gravel3": [
+      "/mc-sounds/step/gravel3.ogg"
+    ],
+    "step.gravel4": [
+      "/mc-sounds/step/gravel4.ogg"
+    ],
+    "step.ladder": [
+      "/mc-sounds/step/ladder1.ogg",
+      "/mc-sounds/step/ladder2.ogg",
+      "/mc-sounds/step/ladder3.ogg",
+      "/mc-sounds/step/ladder4.ogg",
+      "/mc-sounds/step/ladder5.ogg"
+    ],
+    "step.ladder1": [
+      "/mc-sounds/step/ladder1.ogg"
+    ],
+    "step.ladder2": [
+      "/mc-sounds/step/ladder2.ogg"
+    ],
+    "step.ladder3": [
+      "/mc-sounds/step/ladder3.ogg"
+    ],
+    "step.ladder4": [
+      "/mc-sounds/step/ladder4.ogg"
+    ],
+    "step.ladder5": [
+      "/mc-sounds/step/ladder5.ogg"
+    ],
+    "step.sand": [
+      "/mc-sounds/step/sand1.ogg",
+      "/mc-sounds/step/sand2.ogg",
+      "/mc-sounds/step/sand3.ogg",
+      "/mc-sounds/step/sand4.ogg",
+      "/mc-sounds/step/sand5.ogg"
+    ],
+    "step.sand1": [
+      "/mc-sounds/step/sand1.ogg"
+    ],
+    "step.sand2": [
+      "/mc-sounds/step/sand2.ogg"
+    ],
+    "step.sand3": [
+      "/mc-sounds/step/sand3.ogg"
+    ],
+    "step.sand4": [
+      "/mc-sounds/step/sand4.ogg"
+    ],
+    "step.sand5": [
+      "/mc-sounds/step/sand5.ogg"
+    ],
+    "step.scaffold": [
+      "/mc-sounds/step/scaffold1.ogg",
+      "/mc-sounds/step/scaffold2.ogg",
+      "/mc-sounds/step/scaffold3.ogg",
+      "/mc-sounds/step/scaffold4.ogg",
+      "/mc-sounds/step/scaffold5.ogg",
+      "/mc-sounds/step/scaffold6.ogg",
+      "/mc-sounds/step/scaffold7.ogg"
+    ],
+    "step.scaffold1": [
+      "/mc-sounds/step/scaffold1.ogg"
+    ],
+    "step.scaffold2": [
+      "/mc-sounds/step/scaffold2.ogg"
+    ],
+    "step.scaffold3": [
+      "/mc-sounds/step/scaffold3.ogg"
+    ],
+    "step.scaffold4": [
+      "/mc-sounds/step/scaffold4.ogg"
+    ],
+    "step.scaffold5": [
+      "/mc-sounds/step/scaffold5.ogg"
+    ],
+    "step.scaffold6": [
+      "/mc-sounds/step/scaffold6.ogg"
+    ],
+    "step.scaffold7": [
+      "/mc-sounds/step/scaffold7.ogg"
+    ],
+    "step.snow": [
+      "/mc-sounds/step/snow1.ogg",
+      "/mc-sounds/step/snow2.ogg",
+      "/mc-sounds/step/snow3.ogg",
+      "/mc-sounds/step/snow4.ogg"
+    ],
+    "step.snow1": [
+      "/mc-sounds/step/snow1.ogg"
+    ],
+    "step.snow2": [
+      "/mc-sounds/step/snow2.ogg"
+    ],
+    "step.snow3": [
+      "/mc-sounds/step/snow3.ogg"
+    ],
+    "step.snow4": [
+      "/mc-sounds/step/snow4.ogg"
+    ],
+    "step.stone": [
+      "/mc-sounds/step/stone1.ogg",
+      "/mc-sounds/step/stone2.ogg",
+      "/mc-sounds/step/stone3.ogg",
+      "/mc-sounds/step/stone4.ogg",
+      "/mc-sounds/step/stone5.ogg",
+      "/mc-sounds/step/stone6.ogg"
+    ],
+    "step.stone1": [
+      "/mc-sounds/step/stone1.ogg"
+    ],
+    "step.stone2": [
+      "/mc-sounds/step/stone2.ogg"
+    ],
+    "step.stone3": [
+      "/mc-sounds/step/stone3.ogg"
+    ],
+    "step.stone4": [
+      "/mc-sounds/step/stone4.ogg"
+    ],
+    "step.stone5": [
+      "/mc-sounds/step/stone5.ogg"
+    ],
+    "step.stone6": [
+      "/mc-sounds/step/stone6.ogg"
+    ],
+    "step.wet_grass": [
+      "/mc-sounds/step/wet_grass1.ogg",
+      "/mc-sounds/step/wet_grass2.ogg",
+      "/mc-sounds/step/wet_grass3.ogg",
+      "/mc-sounds/step/wet_grass4.ogg",
+      "/mc-sounds/step/wet_grass5.ogg",
+      "/mc-sounds/step/wet_grass6.ogg"
+    ],
+    "step.wet_grass1": [
+      "/mc-sounds/step/wet_grass1.ogg"
+    ],
+    "step.wet_grass2": [
+      "/mc-sounds/step/wet_grass2.ogg"
+    ],
+    "step.wet_grass3": [
+      "/mc-sounds/step/wet_grass3.ogg"
+    ],
+    "step.wet_grass4": [
+      "/mc-sounds/step/wet_grass4.ogg"
+    ],
+    "step.wet_grass5": [
+      "/mc-sounds/step/wet_grass5.ogg"
+    ],
+    "step.wet_grass6": [
+      "/mc-sounds/step/wet_grass6.ogg"
+    ],
+    "step.wood": [
+      "/mc-sounds/step/wood1.ogg",
+      "/mc-sounds/step/wood2.ogg",
+      "/mc-sounds/step/wood3.ogg",
+      "/mc-sounds/step/wood4.ogg",
+      "/mc-sounds/step/wood5.ogg",
+      "/mc-sounds/step/wood6.ogg"
+    ],
+    "step.wood1": [
+      "/mc-sounds/step/wood1.ogg"
+    ],
+    "step.wood2": [
+      "/mc-sounds/step/wood2.ogg"
+    ],
+    "step.wood3": [
+      "/mc-sounds/step/wood3.ogg"
+    ],
+    "step.wood4": [
+      "/mc-sounds/step/wood4.ogg"
+    ],
+    "step.wood5": [
+      "/mc-sounds/step/wood5.ogg"
+    ],
+    "step.wood6": [
+      "/mc-sounds/step/wood6.ogg"
+    ]
+  }
+}

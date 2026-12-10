@@ -5,7 +5,8 @@ use bedrock_services::{
     xbox::Config as OAuthConfig,
 };
 use mcbe_rs_core::{
-    ConnectOptions, PROTOCOL_VERSION, connect_offline, connect_online, query_server,
+    ConnectOptions, GAME_VERSION, PROTOCOL_VERSION, connect_friend_world, connect_offline,
+    connect_online, find_friend_world, list_lan_worlds, list_xbox_friend_worlds, query_server,
     query_server_info,
 };
 use std::net::SocketAddr;
@@ -17,7 +18,7 @@ mod cache;
 use cache::AccountCache;
 
 fn usage() -> &'static str {
-    "Usage:\n  mcbe-rs-cli query <host:port>\n  mcbe-rs-cli connect <host:port> <player-name>\n  mcbe-rs-cli connect-online <host:port> [--reauth]\n\nOptions:\n  -h, --help    Print help information\n\nConnect uses an offline identity; connect-online signs in with a Microsoft device code.\nPass --reauth to sign in with a new Microsoft account instead of the saved account."
+    "Usage:\n  mcbe-rs-cli query <host:port>\n  mcbe-rs-cli connect <host:port> <player-name>\n  mcbe-rs-cli connect-online <host:port> [--reauth]\n  mcbe-rs-cli friends [--reauth]\n  mcbe-rs-cli join-friend <host-or-world-or-nethernet-id> [--reauth]\n\nOptions:\n  -h, --help    Print help information\n\nConnect uses an offline identity; connect-online/friends/join-friend sign in with a Microsoft device code.\nPass --reauth to sign in with a new Microsoft account instead of the saved account."
 }
 
 #[tokio::main]
@@ -30,6 +31,85 @@ async fn main() -> Result<()> {
         println!("{}", usage());
         return Ok(());
     }
+    if matches!(args.first().map(String::as_str), Some("friends" | "join-friend")) {
+        let cmd = args[0].as_str();
+        let reauth = args
+            .iter()
+            .any(|a| a == "--reauth" || a == "--login" || a == "-r");
+        let cache = AccountCache::open(AccountCache::default_path()?)?;
+        let (mut services, device_id) = match if reauth {
+            None
+        } else {
+            cache.load(GAME_VERSION)?
+        } {
+            Some(saved) => saved,
+            None => {
+                println!("Starting Microsoft sign-in...");
+                sign_in(GAME_VERSION).await?
+            }
+        };
+
+        let mut worlds = match list_xbox_friend_worlds(&mut services).await {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("Warning: Xbox Live friend world query failed: {err:#}");
+                Vec::new()
+            }
+        };
+        if let Ok(lan) = list_lan_worlds(Duration::from_millis(1200)).await {
+            worlds.extend(lan);
+        }
+
+        if cmd == "friends" {
+            let _ = cache.save(&services, device_id);
+            if worlds.is_empty() {
+                println!("No joinable friend or LAN worlds found.");
+            } else {
+                for w in &worlds {
+                    println!(
+                        "[{:?}/{:?}] {} — host: {} ({}/{}, v{}, id={:?}, joinable={})",
+                        w.source,
+                        w.transport,
+                        w.world_name,
+                        w.host_name,
+                        w.player_count,
+                        w.max_players,
+                        w.version,
+                        w.nethernet_id,
+                        w.joinable
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        let query = args
+            .get(1)
+            .filter(|a| !a.starts_with('-'))
+            .context("usage: mcbe-rs-cli join-friend <host-or-world-or-nethernet-id> [--reauth]")?;
+        let matched = find_friend_world(&worlds, query)
+            .with_context(|| format!("no friend or LAN world matched '{query}'"))?;
+        let target = matched
+            .to_target()
+            .context("matched friend world has no supported connection details")?;
+        println!(
+            "Joining friend world '{}' hosted by {} ({:?})...",
+            matched.world_name, matched.host_name, matched.transport
+        );
+        let placeholder: SocketAddr = "0.0.0.0:19132".parse()?;
+        let mut options = ConnectOptions::new(placeholder, "");
+        options.device_id = Some(device_id);
+        let connection = connect_friend_world(&target, &options, Some(&mut services)).await;
+        if let Err(error) = cache.save(&services, device_id) {
+            if connection.is_ok() {
+                return Err(error).context("connection succeeded but account cache was not saved");
+            }
+            eprintln!("Warning: account cache was not saved: {error:#}");
+        }
+        receive_packets(connection?).await?;
+        return Ok(());
+    }
+
     let (command, address) = match args.as_slice() {
         [command, address] if command == "query" => (command.as_str(), address.as_str()),
         [command, address, ..] if command == "connect-online" => {

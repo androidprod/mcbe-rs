@@ -3,6 +3,7 @@
 //! Successful login hands the connection and buffered packets to `Session`.
 
 use crate::chat::ChatIdentity;
+use crate::transport::{BedrockConnection, BotTransport};
 use crate::{GAME_VERSION, PROTOCOL_VERSION, Protocol, Session};
 use anyhow::{Context, Result, bail};
 use bedrock::auth::{AuthData, AuthPayload, AuthType, ClientData, ConnectionRequest};
@@ -213,8 +214,9 @@ async fn connect_with_identity(
     .context("NetherNet connection timed out")?
     .context("NetherNet connection failed")?;
     let transport = NetherNetConnection::accepted(client.into_accepted()).await;
-    let mut connection =
-        Connection::<Protocol>::from_transport_conn(TransportLayerConnection::NetherNet(transport));
+    let mut connection = Connection::<Protocol, BotTransport>::from_transport_conn(
+        BotTransport::Standard(TransportLayerConnection::NetherNet(transport)),
+    );
     // Skip non-critical malformed packets (such as LegacyTelemetryEventPacket on player kills)
     // instead of tearing down the entire session.
     connection.bad_packets = bedrock::network::tokio::BadPacketPolicy::Skip;
@@ -251,7 +253,7 @@ fn signaling_identity(identity: &ClientIdentity) -> Result<ServerIdentity> {
 }
 
 async fn login(
-    connection: &mut Connection<Protocol>,
+    connection: &mut BedrockConnection,
     identity: &ClientIdentity,
     deadline: tokio::time::Instant,
 ) -> Result<VecDeque<Protocol>> {
@@ -352,7 +354,7 @@ async fn login(
 }
 
 async fn receive_before(
-    connection: &mut Connection<Protocol>,
+    connection: &mut BedrockConnection,
     pending: &mut VecDeque<Protocol>,
     deadline: tokio::time::Instant,
     stage: &str,
@@ -363,7 +365,7 @@ async fn receive_before(
 }
 
 async fn next_packet(
-    connection: &mut Connection<Protocol>,
+    connection: &mut BedrockConnection,
     pending: &mut VecDeque<Protocol>,
 ) -> Result<Protocol> {
     loop {

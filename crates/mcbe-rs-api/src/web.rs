@@ -60,6 +60,7 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .route("/packs", get(packs_summary))
         .route("/packs/load", post(packs_load))
         .route("/level/block", post(level_block))
+        .route("/friends/worlds", get(friend_worlds))
         .route("/ws", get(upgrade))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(controller)
@@ -89,6 +90,9 @@ fn mime_for(path: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "svg" => "image/svg+xml",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
@@ -261,6 +265,17 @@ async fn entity_hitbox(
 
 async fn packs_summary() -> (StatusCode, Json<Value>) {
     (StatusCode::OK, Json(mcbe_rs_runtime::packs_summary_json()))
+}
+
+async fn friend_worlds(bot: State<Controller>) -> (StatusCode, Json<Value>) {
+    command(
+        bot,
+        Json(Command::ListFriendWorlds {
+            include_lan: Some(true),
+            lan_timeout_ms: None,
+        }),
+    )
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -645,11 +660,20 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller, binary_mode: bool) 
             }) else {
                 break;
             };
-            // Under lag, coalesce queued high-frequency silent Drive/DriveFlight frames so
-            // stale movement commands do not pile up behind the latest input state.
-            if silent && is_coalescable_input(&cmd) {
+            // Under lag, coalesce queued high-frequency Drive/DriveFlight frames (both binary
+            // and JSON flight commands) so stale movement inputs never pile up.
+            if is_coalescable_input(&cmd) {
                 while let Ok(next_item) = cmd_rx.try_recv() {
-                    if next_item.2 && is_coalescable_input(&next_item.1) {
+                    if is_coalescable_input(&next_item.1) {
+                        if !silent {
+                            let mut ack = json!({"result": {"accepted": true, "coalesced": true}});
+                            if let Some(old_id) = id {
+                                ack["id"] = old_id;
+                            }
+                            if reply_tx.send(ack).await.is_err() {
+                                return;
+                            }
+                        }
                         id = next_item.0;
                         cmd = next_item.1;
                         silent = next_item.2;
@@ -671,7 +695,20 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller, binary_mode: bool) 
             }
         }
     });
+    let mut pending_events: std::collections::VecDeque<mcbe_rs_types::events::SessionEventDto> =
+        std::collections::VecDeque::new();
     loop {
+        if let Some(event) = pending_events.pop_front() {
+            if binary_mode
+                && let Some(bytes) = crate::binary::encode_event_binary(&event)
+            {
+                if !send_ws_binary(&mut socket, bytes).await { break; }
+            } else {
+                let payload = json!({"event": event});
+                if !send_ws(&mut socket, payload).await { break; }
+            }
+            continue;
+        }
         tokio::select! {
             msg = socket.recv() => {
                 let Some(Ok(msg)) = msg else { break };
@@ -708,7 +745,38 @@ async fn socket_loop(mut socket: WebSocket, bot: Controller, binary_mode: bool) 
             }
             ev = events.recv() => {
                 match ev {
-                    Ok(event) => {
+                    Ok(mut event) => {
+                        // Coalesce bursty MotionUpdated / ActorsUpdated frames so high-speed
+                        // movement never clogs the WebSocket send queue.
+                        if matches!(
+                            event,
+                            mcbe_rs_types::events::SessionEventDto::MotionUpdated { .. }
+                                | mcbe_rs_types::events::SessionEventDto::ActorsUpdated { .. }
+                        ) {
+                            let is_motion = matches!(
+                                event,
+                                mcbe_rs_types::events::SessionEventDto::MotionUpdated { .. }
+                            );
+                            while let Ok(next_ev) = events.try_recv() {
+                                let same_kind = if is_motion {
+                                    matches!(
+                                        next_ev,
+                                        mcbe_rs_types::events::SessionEventDto::MotionUpdated { .. }
+                                    )
+                                } else {
+                                    matches!(
+                                        next_ev,
+                                        mcbe_rs_types::events::SessionEventDto::ActorsUpdated { .. }
+                                    )
+                                };
+                                if same_kind {
+                                    event = next_ev;
+                                } else {
+                                    pending_events.push_back(next_ev);
+                                    break;
+                                }
+                            }
+                        }
                         if binary_mode
                             && let Some(bytes) = crate::binary::encode_event_binary(&event)
                         {

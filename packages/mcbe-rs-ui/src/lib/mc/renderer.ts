@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { blockBiomeTintChannel, DEFAULT_BIOME_COLORS } from "./biomeColors";
 import { isLiquidBlockName, type TorchFacing } from "./blockVisuals";
 import type { VoxelWorld } from "./world";
 import type { CollisionBox, Hit } from "./physics";
@@ -583,10 +584,16 @@ export class WorldRenderer {
         for (let x = minX; x < maxX; x++) {
           const visual = world.visualAt(x, y, z);
           if (visual.name === "air") continue;
-          const tint = visual.tint ?? [255, 255, 255];
-          const tr = tint[0] / 255;
-          const tg = tint[1] / 255;
-          const tb = tint[2] / 255;
+          const isGrassBlock = visual.name === "grass_block" || visual.name === "grass";
+          const biomeChannel = blockBiomeTintChannel(visual.name);
+          const biomeTint = biomeChannel ? world.biomeTintAt(x, z, biomeChannel) : null;
+          const tint = isGrassBlock
+            ? [255, 255, 255]
+            : (biomeTint ?? visual.tint ?? [255, 255, 255]);
+          const grassTopTint = isGrassBlock ? (biomeTint ?? DEFAULT_BIOME_COLORS.grass) : null;
+          const tr = tint[0]! / 255;
+          const tg = tint[1]! / 255;
+          const tb = tint[2]! / 255;
 
           if (visual.kind === "cross" || visual.kind === "crop") {
             const b = ensure({
@@ -678,14 +685,17 @@ export class WorldRenderer {
                   y + (cy === 0 ? y0 : y1),
                   z + (cz === 0 ? z0 : z1),
                 ]);
+                const faceTr = grassTopTint && faceIdx === 0 ? grassTopTint[0] / 255 : tr;
+                const faceTg = grassTopTint && faceIdx === 0 ? grassTopTint[1] / 255 : tg;
+                const faceTb = grassTopTint && faceIdx === 0 ? grassTopTint[2] / 255 : tb;
                 pushQuad(
                   b,
                   corners,
                   face.dir,
                   uvs,
-                  tr * face.shade,
-                  tg * face.shade,
-                  tb * face.shade,
+                  faceTr * face.shade,
+                  faceTg * face.shade,
+                  faceTb * face.shade,
                 );
               }
             }
@@ -752,14 +762,17 @@ export class WorldRenderer {
                   y + (cy === 0 ? y0 : y1),
                   z + (cz === 0 ? z0 : z1),
                 ]);
+                const faceTr = grassTopTint && faceIdx === 0 ? grassTopTint[0] / 255 : tr;
+                const faceTg = grassTopTint && faceIdx === 0 ? grassTopTint[1] / 255 : tg;
+                const faceTb = grassTopTint && faceIdx === 0 ? grassTopTint[2] / 255 : tb;
                 pushQuad(
                   b,
                   corners,
                   face.dir,
                   uvs,
-                  tr * face.shade,
-                  tg * face.shade,
-                  tb * face.shade,
+                  faceTr * face.shade,
+                  faceTg * face.shade,
+                  faceTb * face.shade,
                 );
               }
             }
@@ -778,6 +791,7 @@ export class WorldRenderer {
               doubleSide: true,
               liquid: "water",
             });
+            const wlTint = world.biomeTintAt(x, z, "water") ?? DEFAULT_BIOME_COLORS.water;
             for (let faceIdx = 0; faceIdx < FACES.length; faceIdx++) {
               const face = FACES[faceIdx]!;
               const [dx, dy, dz] = face.dir;
@@ -796,9 +810,9 @@ export class WorldRenderer {
                 corners,
                 face.dir,
                 uvs,
-                (68 / 255) * face.shade,
-                (140 / 255) * face.shade,
-                (248 / 255) * face.shade,
+                (wlTint[0] / 255) * face.shade,
+                (wlTint[1] / 255) * face.shade,
+                (wlTint[2] / 255) * face.shade,
               );
             }
           }

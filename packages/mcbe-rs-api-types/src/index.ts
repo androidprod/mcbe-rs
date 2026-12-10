@@ -159,6 +159,8 @@ export interface TerrainPayload {
   player?: [number, number, number];
   cells?: (number[] | null)[];
   palette?: Record<string, TerrainPaletteEntry>;
+  biome_palette?: string[];
+  biomes?: number[];
   registry_size?: number;
 }
 
@@ -329,6 +331,7 @@ export interface RemoteActorPayload {
   name?: string | null;
   nametag?: string | null;
   uuid?: string | null;
+  game_mode?: string | null;
   kind: string;
   category?: ActorCategory;
   feet: [number, number, number];
@@ -434,6 +437,31 @@ export interface BlockLookupPayload {
 
 export type EquipTarget = "main_hand" | "offhand" | "head" | "torso" | "legs" | "feet";
 
+export interface FriendWorldDto {
+  source: "xbox_live" | "lan";
+  host_name: string;
+  host_xuid?: string;
+  world_name: string;
+  player_count: number;
+  max_players: number;
+  version: string;
+  protocol: number;
+  transport: "nethernet_xbox" | "nethernet_lan" | "direct_server";
+  nethernet_id?: string;
+  pmsg_id?: string;
+  handle_id?: string;
+  direct_addr?: string;
+  joinable: boolean;
+  joinability?: string;
+}
+
+export interface FriendWorldsResponse {
+  worlds: FriendWorldDto[];
+  count: number;
+  xbox_signed_in: boolean;
+  xbox_error?: string | null;
+}
+
 export type Command =
   | {
       op:
@@ -460,6 +488,18 @@ export type Command =
         | "check_dragon_defeated";
     }
   | { op: "resync_inventory"; wait?: boolean; timeout_ms?: number }
+  | { op: "list_friend_worlds"; include_lan?: boolean; lan_timeout_ms?: number }
+  | {
+      op: "join_friend_world";
+      source?: "xbox_live" | "lan";
+      nethernet_id?: string;
+      pmsg_id?: string;
+      handle_id?: string;
+      direct_addr?: string;
+      query?: string;
+      host_name?: string;
+      world_name?: string;
+    }
   | { op: "equip_armor"; slot: number; armor_slot?: "head" | "torso" | "legs" | "feet" }
   | { op: "equip_item"; slot?: number; item?: string; target?: EquipTarget; hotbar_slot?: number }
   | { op: "unequip_item"; target: Exclude<EquipTarget, "main_hand">; slot?: number }

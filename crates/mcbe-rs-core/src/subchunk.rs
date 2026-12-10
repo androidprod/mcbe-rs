@@ -222,6 +222,22 @@ impl BlockWorld {
         })
     }
 
+    /// Fast borrowed lookup of the decoded biome name at `(x, y, z)`, if available.
+    pub fn biome_name_at(&self, x: i32, y: i32, z: i32) -> Option<&str> {
+        let id = self
+            .biome_columns
+            .get(&(x.div_euclid(16), z.div_euclid(16)))
+            .and_then(|column| {
+                let section = usize::try_from(y.div_euclid(16).checked_sub(column.bottom)?).ok()?;
+                column.sections.get(section)?.runtime_id(
+                    x.rem_euclid(16) as u8,
+                    y.rem_euclid(16) as u8,
+                    z.rem_euclid(16) as u8,
+                )
+            })?;
+        self.biome_names.get(&id).map(String::as_str)
+    }
+
     /// Report a biome only if the server's corresponding palette is available.
     pub fn biome_info(&self, [x, y, z]: [i32; 3]) -> Value {
         let id = self.biome_columns.get(&(x.div_euclid(16), z.div_euclid(16))).and_then(|column| {

@@ -314,6 +314,42 @@ pub(crate) struct ActorExtraMetadata {
     pub swell: Option<i32>,
     pub painting: Option<String>,
     pub flags_extended: Option<i64>,
+    pub game_mode: Option<&'static str>,
+}
+
+fn game_type_to_mode_name(gt: &bedrock::protocol::v662::enums::GameType) -> Option<&'static str> {
+    use bedrock::protocol::v662::enums::GameType;
+    match gt {
+        GameType::Survival => Some("survival"),
+        GameType::Creative => Some("creative"),
+        GameType::Adventure => Some("adventure"),
+        GameType::Spectator => Some("spectator"),
+        _ => None,
+    }
+}
+
+fn infer_mode_from_abilities(
+    layers: &[bedrock::protocol::v776::types::SerializedLayer],
+) -> Option<&'static str> {
+    const NO_CLIP: u32 = 1 << 11;
+    const INSTABUILD: u32 = 1 << 12;
+    let mut no_clip = false;
+    let mut instabuild = false;
+    for layer in layers {
+        if layer.abilities_set & NO_CLIP != 0 && layer.ability_values & NO_CLIP != 0 {
+            no_clip = true;
+        }
+        if layer.abilities_set & INSTABUILD != 0 && layer.ability_values & INSTABUILD != 0 {
+            instabuild = true;
+        }
+    }
+    if no_clip {
+        Some("spectator")
+    } else if instabuild {
+        Some("creative")
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -941,7 +977,40 @@ impl Actors {
                     if p.y_head_rotation.is_finite() {
                         ex.head_yaw = p.y_head_rotation;
                     }
+                    ex.game_mode = infer_mode_from_abilities(&p.abilities_data.layers);
                     self.observe_flags(p.target_runtime_id.0, &p.entity_data);
+                }
+            }
+            Protocol::UpdatePlayerGameTypePacket(p) => {
+                if let Some(mode) = game_type_to_mode_name(&p.player_game_type) {
+                    let target_uid = p.target_player.0;
+                    let matched_ids: Vec<u64> = self
+                        .actors
+                        .values()
+                        .filter(|a| a.unique_id == target_uid)
+                        .map(|a| a.runtime_id)
+                        .collect();
+                    for rid in matched_ids {
+                        self.extra.entry(rid).or_default().game_mode = Some(mode);
+                    }
+                }
+            }
+            Protocol::UpdateAbilitiesPacket(p) => {
+                let target_uid = p.data.target_player_raw_id;
+                let inferred = infer_mode_from_abilities(&p.data.layers);
+                let matched_ids: Vec<u64> = self
+                    .actors
+                    .values()
+                    .filter(|a| a.unique_id == target_uid)
+                    .map(|a| a.runtime_id)
+                    .collect();
+                for rid in matched_ids {
+                    let ex = self.extra.entry(rid).or_default();
+                    if let Some(mode) = inferred {
+                        ex.game_mode = Some(mode);
+                    } else if matches!(ex.game_mode, Some("spectator" | "creative")) {
+                        ex.game_mode = Some("survival");
+                    }
                 }
             }
             Protocol::SetActorDataPacket(packet) if Some(packet.target_runtime_id.0) == local_id

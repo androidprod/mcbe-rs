@@ -29,3 +29,7 @@ nbtx = { git = "https://github.com/bedrock-crustaceans/nbtx" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

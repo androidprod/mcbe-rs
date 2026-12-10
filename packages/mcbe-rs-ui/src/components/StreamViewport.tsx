@@ -235,7 +235,15 @@ export function StreamViewport() {
     worldRenderer.rebuild(world);
     const localAvatar = new LocalAvatar();
     scene.add(localAvatar.group);
-    const remoteActors = new RemoteActors();
+    const remoteActors = new RemoteActors(async (runtimeId) => {
+      try {
+        const res = await fetch(`/bot/entity-state/${encodeURIComponent(runtimeId)}`);
+        if (!res.ok) return {};
+        return (await res.json()) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    });
     scene.add(remoteActors.group);
     const hand = new FirstPersonHand();
 

@@ -1,5 +1,10 @@
 import { AIR, type BlockId, BLOCKS, blockByName, symbolToBlock } from "./blocks";
 import {
+  buildBlendedBiomeMap,
+  type BiomeTintChannel,
+  type BlendedBiomeMap,
+} from "./biomeColors";
+import {
   AIR_VISUAL,
   isAirLikeBlockName,
   isLiquidBlockName,
@@ -25,6 +30,10 @@ export type OnlineTerrain = {
   cells?: (number[] | null)[] | null;
   /** Runtime id to block name/properties/boxes. */
   palette?: Record<string, OnlinePaletteEntry> | null;
+  /** Distinct biome short names referenced by `biomes`. */
+  biome_palette?: string[] | null;
+  /** 2D biome palette index per column `(z * width + x)`. */
+  biomes?: number[] | null;
   /** Player position relative to `origin`, supplied by the bot API. */
   player?: [number, number, number];
 };
@@ -77,6 +86,8 @@ export class VoxelWorld {
   private collisionOverrides = new Map<number, readonly CollisionBox[]>();
   private onlinePalette: Record<string, OnlinePaletteEntry> = {};
   private visualCache = new Map<string, ResolvedBlockVisual>();
+  private biomeMap: BlendedBiomeMap | null = null;
+  private biomeTintScratch: [number, number, number] = [255, 255, 255];
   renderBounds: readonly [number, number, number, number, number, number] = OFFLINE_RENDER_BOUNDS;
 
   /** Local coordinates where the current online snapshot is displayed. */
@@ -311,6 +322,11 @@ export class VoxelWorld {
     this.renderBounds = [ox, oy, oz, Math.min(WORLD_W, ox + width),
       Math.min(WORLD_H, oy + layers.length), Math.min(WORLD_D, oz + depth)];
 
+    this.biomeMap =
+      terrain.biome_palette && terrain.biomes
+        ? buildBlendedBiomeMap(ox, oz, width, depth, terrain.biome_palette, terrain.biomes, 2)
+        : null;
+
     if (palette) {
       for (const [k, v] of Object.entries(palette)) {
         const existing = this.onlinePalette[k];
@@ -484,8 +500,23 @@ export class VoxelWorld {
     );
   }
 
+  /** Return 5x5 blended biome RGB tint for `(x, z)` if online biome data is loaded. */
+  biomeTintAt(x: number, z: number, channel: BiomeTintChannel): readonly [number, number, number] | null {
+    const map = this.biomeMap;
+    if (!map) return null;
+    const lx = Math.max(0, Math.min(map.width - 1, Math.floor(x) - map.ox));
+    const lz = Math.max(0, Math.min(map.depth - 1, Math.floor(z) - map.oz));
+    const o = (lz * map.width + lx) * 3;
+    const arr = channel === "grass" ? map.grass : channel === "foliage" ? map.foliage : map.water;
+    this.biomeTintScratch[0] = arr[o]!;
+    this.biomeTintScratch[1] = arr[o + 1]!;
+    this.biomeTintScratch[2] = arr[o + 2]!;
+    return this.biomeTintScratch;
+  }
+
   resetOnlineTerrain(): void {
     this.onlineSpawn = null;
+    this.biomeMap = null;
     this.generate();
   }
 

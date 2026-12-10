@@ -125,23 +125,28 @@ export function parseCustomSkinGeometry(
           }
           if (Object.keys(faceMap).length > 0) uv = faceMap;
         }
+        const cubePivot = asVec3(c.pivot);
+        const cubeRot = asVec3(c.rotation);
         cubes.push({
-          origin,
+          origin: [-(origin[0] + size[0]), origin[1], origin[2]],
           size,
           uv,
           inflate: typeof c.inflate === "number" && Number.isFinite(c.inflate) ? c.inflate : undefined,
-          pivot: asVec3(c.pivot),
-          rotation: asVec3(c.rotation),
+          pivot: cubePivot ? [-cubePivot[0], cubePivot[1], cubePivot[2]] : undefined,
+          rotation: cubeRot ? [cubeRot[0], -cubeRot[1], -cubeRot[2]] : undefined,
           mirror: typeof c.mirror === "boolean" ? c.mirror : undefined,
         });
       }
     }
+    const bonePivot = asVec3(b.pivot);
+    const boneRot = asVec3(b.rotation);
+    const boneBindRot = asVec3(b.bind_pose_rotation);
     bones.push({
       name: b.name,
       parent: typeof b.parent === "string" && b.parent ? b.parent : undefined,
-      pivot: asVec3(b.pivot),
-      rotation: asVec3(b.rotation),
-      bind_pose_rotation: asVec3(b.bind_pose_rotation),
+      pivot: bonePivot ? [-bonePivot[0], bonePivot[1], bonePivot[2]] : undefined,
+      rotation: boneRot ? [boneRot[0], -boneRot[1], -boneRot[2]] : undefined,
+      bind_pose_rotation: boneBindRot ? [boneBindRot[0], -boneBindRot[1], -boneBindRot[2]] : undefined,
       mirror: typeof b.mirror === "boolean" ? b.mirror : undefined,
       inflate: typeof b.inflate === "number" && Number.isFinite(b.inflate) ? b.inflate : undefined,
       neverRender: typeof b.neverRender === "boolean" ? b.neverRender : undefined,
@@ -155,13 +160,16 @@ export function parseCustomSkinGeometry(
 function humanoid(slim: boolean, legacy: boolean): ActorGeometry {
   type Part = [string, [number, number, number], [number, number, number], [number, number, number], [number, number], [number, number]];
   const arm = slim ? 3 : 4;
+  // `buildActorModel` applies `model.rotation.y = Math.PI` to face +Z in Three.js
+  // right-handed space, negating local X. Place right limbs on +X and left limbs on -X
+  // before rotation so right/left arms and legs match the player's actual right (-X) and left (+X).
   const parts: Part[] = [
     ["head", [0, 24, 0], [-4, 24, -4], [8, 8, 8], [0, 0], [32, 0]],
     ["body", [0, 12, 0], [-4, 12, -2], [8, 12, 4], [16, 16], [16, 32]],
-    ["rightArm", [-5, 22, 0], [-4 - arm, 12, -2], [arm, 12, 4], [40, 16], [40, 32]],
-    ["leftArm", [5, 22, 0], [4, 12, -2], [arm, 12, 4], legacy ? [40, 16] : [32, 48], [48, 48]],
-    ["rightLeg", [-2, 12, 0], [-4, 0, -2], [4, 12, 4], [0, 16], [0, 32]],
-    ["leftLeg", [2, 12, 0], [0, 0, -2], [4, 12, 4], legacy ? [0, 16] : [16, 48], [0, 48]],
+    ["rightArm", [5, 22, 0], [4, 12, -2], [arm, 12, 4], [40, 16], [40, 32]],
+    ["leftArm", [-5, 22, 0], [-4 - arm, 12, -2], [arm, 12, 4], legacy ? [40, 16] : [32, 48], [48, 48]],
+    ["rightLeg", [2, 12, 0], [0, 0, -2], [4, 12, 4], [0, 16], [0, 32]],
+    ["leftLeg", [-2, 12, 0], [-4, 0, -2], [4, 12, 4], legacy ? [0, 16] : [16, 48], [0, 48]],
   ];
   return {
     width: 64,

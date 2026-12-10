@@ -72,6 +72,14 @@ pub enum StationAction {
     Loom,
 }
 
+fn default_place_face() -> u8 {
+    1
+}
+
+fn default_place_click() -> [f32; 3] {
+    [0.5, 0.5, 0.5]
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
@@ -168,6 +176,27 @@ pub enum Command {
     GetPlayerInventory { name: Option<String>, runtime_id: Option<String> },
     RepeatInteract { runtime_id: String, count: u8, interval_ms: Option<u64> },
     PlaceBlock { position: [i32; 3], face: u8, click: [f32; 3], slot: u8 },
+    PlaceBlockAt {
+        position: [i32; 3],
+        #[serde(default)]
+        slot: Option<u8>,
+        #[serde(default)]
+        item: Option<String>,
+    },
+    ScanLayer {
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        min_x: Option<i32>,
+        #[serde(default)]
+        max_x: Option<i32>,
+        #[serde(default)]
+        min_z: Option<i32>,
+        #[serde(default)]
+        max_z: Option<i32>,
+        #[serde(default)]
+        radius: Option<u8>,
+    },
     JumpPlaceBlock { slot: Option<u8> },
     UseItem {
         slot: Option<u8>,
@@ -190,6 +219,10 @@ pub enum Command {
         aim: Option<bool>,
         #[serde(default)]
         enforce_reach: Option<bool>,
+        #[serde(default)]
+        wait: Option<bool>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
     Attack {
         runtime_id: String,
@@ -482,6 +515,20 @@ pub enum Command {
     SendNetworkLatency {
         timestamp: Option<u64>,
     },
+    ListFriendWorlds {
+        include_lan: Option<bool>,
+        lan_timeout_ms: Option<u64>,
+    },
+    JoinFriendWorld {
+        source: Option<String>,
+        nethernet_id: Option<String>,
+        pmsg_id: Option<String>,
+        handle_id: Option<String>,
+        direct_addr: Option<String>,
+        query: Option<String>,
+        host_name: Option<String>,
+        world_name: Option<String>,
+    },
 }
 
 // Internally tagged unit variants in serde ignore `deny_unknown_fields`, so we
@@ -592,7 +639,35 @@ enum StrictCommand {
     SteerGlide { pitch: f32, yaw: f32 },
     GetPlayerInventory { name: Option<String>, runtime_id: Option<String> },
     RepeatInteract { runtime_id: String, count: u8, interval_ms: Option<u64> },
-    PlaceBlock { position: [i32; 3], face: u8, click: [f32; 3], slot: u8 },
+    PlaceBlock {
+        position: [i32; 3],
+        #[serde(default = "default_place_face")]
+        face: u8,
+        #[serde(default = "default_place_click")]
+        click: [f32; 3],
+        slot: u8,
+    },
+    PlaceBlockAt {
+        position: [i32; 3],
+        #[serde(default)]
+        slot: Option<u8>,
+        #[serde(default)]
+        item: Option<String>,
+    },
+    ScanLayer {
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        min_x: Option<i32>,
+        #[serde(default)]
+        max_x: Option<i32>,
+        #[serde(default)]
+        min_z: Option<i32>,
+        #[serde(default)]
+        max_z: Option<i32>,
+        #[serde(default)]
+        radius: Option<u8>,
+    },
     JumpPlaceBlock { slot: Option<u8> },
     UseItem {
         #[serde(default)]
@@ -621,6 +696,10 @@ enum StrictCommand {
         aim: Option<bool>,
         #[serde(default)]
         enforce_reach: Option<bool>,
+        #[serde(default)]
+        wait: Option<bool>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
     Attack {
         runtime_id: String,
@@ -1023,6 +1102,30 @@ enum StrictCommand {
         #[serde(default)]
         timestamp: Option<u64>,
     },
+    ListFriendWorlds {
+        #[serde(default)]
+        include_lan: Option<bool>,
+        #[serde(default)]
+        lan_timeout_ms: Option<u64>,
+    },
+    JoinFriendWorld {
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        nethernet_id: Option<String>,
+        #[serde(default)]
+        pmsg_id: Option<String>,
+        #[serde(default)]
+        handle_id: Option<String>,
+        #[serde(default)]
+        direct_addr: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        host_name: Option<String>,
+        #[serde(default)]
+        world_name: Option<String>,
+    },
 }
 
 impl<'de> Deserialize<'de> for Command {
@@ -1115,13 +1218,19 @@ impl<'de> Deserialize<'de> for Command {
             StrictCommand::PlaceBlock { position, face, click, slot } => {
                 Self::PlaceBlock { position, face, click, slot }
             }
+            StrictCommand::PlaceBlockAt { position, slot, item } => {
+                Self::PlaceBlockAt { position, slot, item }
+            }
+            StrictCommand::ScanLayer { y, min_x, max_x, min_z, max_z, radius } => {
+                Self::ScanLayer { y, min_x, max_x, min_z, max_z, radius }
+            }
             StrictCommand::JumpPlaceBlock { slot } => Self::JumpPlaceBlock { slot },
             StrictCommand::UseItem { slot, position, face, click } => {
                 Self::UseItem { slot, position, face, click }
             }
             StrictCommand::ReleaseItem { slot, consume } => Self::ReleaseItem { slot, consume },
-            StrictCommand::Mine { phase, position, face, aim, enforce_reach } => {
-                Self::Mine { phase, position, face, aim, enforce_reach }
+            StrictCommand::Mine { phase, position, face, aim, enforce_reach, wait, timeout_ms } => {
+                Self::Mine { phase, position, face, aim, enforce_reach, wait, timeout_ms }
             }
             StrictCommand::Attack { runtime_id, enforce_reach } => {
                 Self::Attack { runtime_id, enforce_reach }
@@ -1308,6 +1417,32 @@ impl<'de> Deserialize<'de> for Command {
             StrictCommand::SendNetworkLatency { timestamp } => {
                 Self::SendNetworkLatency { timestamp }
             }
+            StrictCommand::ListFriendWorlds {
+                include_lan,
+                lan_timeout_ms,
+            } => Self::ListFriendWorlds {
+                include_lan,
+                lan_timeout_ms,
+            },
+            StrictCommand::JoinFriendWorld {
+                source,
+                nethernet_id,
+                pmsg_id,
+                handle_id,
+                direct_addr,
+                query,
+                host_name,
+                world_name,
+            } => Self::JoinFriendWorld {
+                source,
+                nethernet_id,
+                pmsg_id,
+                handle_id,
+                direct_addr,
+                query,
+                host_name,
+                world_name,
+            },
         })
     }
 }
@@ -1318,7 +1453,7 @@ pub const OPERATIONS: &[&str] = &[
     "clear_account", "terrain", "block_state", "get_block", "load_packs", "get_packs",
     "entity_hitbox", "level_block", "scan_blocks", "raycast",
     "walk", "walk_x", "drive", "look", "look_at", "look_at_actor", "jump", "set_auto_jump", "stop",
-    "resync_inventory", "select_hotbar", "move_inventory", "place_block", "jump_place_block", "use_item", "release_item",
+    "resync_inventory", "select_hotbar", "move_inventory", "place_block", "place_block_at", "scan_layer", "jump_place_block", "use_item", "release_item",
     "transfer_inventory", "player_info", "player_list", "give_item",
     "get_chunks", "get_scoreboard", "execute_command",
     "get_item_info", "get_container", "close_container", "transfer_container",
@@ -1353,6 +1488,7 @@ pub const OPERATIONS: &[&str] = &[
     "get_server_commands", "get_actor_identifiers", "get_chunk_publisher",
     "request_chunk_radius", "get_packet_violations", "get_resource_packs",
     "send_block_actor_data", "get_transfer", "send_network_latency",
+    "list_friend_worlds", "join_friend_world",
 ];
 
 #[cfg(test)]
@@ -1446,12 +1582,14 @@ mod tests {
             r#"{"op":"send_block_actor_data","position":[1,64,2],"nbt":{"id":"Sign","Text":"hello"}}"#,
             r#"{"op":"get_transfer"}"#,
             r#"{"op":"send_network_latency","timestamp":12345}"#,
+            r#"{"op":"list_friend_worlds","include_lan":true,"lan_timeout_ms":1000}"#,
+            r#"{"op":"join_friend_world","query":"SteveHost"}"#,
         ] {
             let parsed: Command = serde_json::from_str(raw)
                 .unwrap_or_else(|e| panic!("failed {raw}: {e}"));
             let round = serde_json::to_string(&parsed).unwrap();
             assert!(!round.is_empty());
         }
-        assert_eq!(OPERATIONS.len(), 154);
+        assert_eq!(OPERATIONS.len(), 158);
     }
 }

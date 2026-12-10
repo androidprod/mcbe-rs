@@ -247,6 +247,40 @@ function propertyFallbackBoxes(
     if (dir === 5) return [[0, 0, 0, 1 / 16, 1, 1]];
     return [[0, 0, 15 / 16, 1, 1, 1]];
   }
+  if (shortName === "vine") {
+    const bits =
+      typeof properties?.vine_direction_bits === "number" ? properties.vine_direction_bits : 0;
+    const panels: CollisionBox[] = [];
+    // Bedrock vine_direction_bits: 1=south(+Z), 2=west(-X), 4=north(-Z), 8=east(+X)
+    if ((bits & 1) !== 0) panels.push([0, 0, 15 / 16, 1, 1, 1]);
+    if ((bits & 2) !== 0) panels.push([0, 0, 0, 1 / 16, 1, 1]);
+    if ((bits & 4) !== 0) panels.push([0, 0, 0, 1, 1, 1 / 16]);
+    if ((bits & 8) !== 0) panels.push([15 / 16, 0, 0, 1, 1, 1]);
+    return panels.length > 0 ? panels : [[0, 0, 15 / 16, 1, 1, 1]];
+  }
+  if (shortName === "glow_lichen" || shortName === "sculk_vein" || shortName === "resin_clump") {
+    const bits =
+      typeof properties?.multi_face_direction_bits === "number"
+        ? properties.multi_face_direction_bits
+        : 0;
+    const panels: CollisionBox[] = [];
+    if ((bits & 1) !== 0) panels.push([0, 0, 0, 1, 1 / 16, 1]);
+    if ((bits & 2) !== 0) panels.push([0, 15 / 16, 0, 1, 1, 1]);
+    if ((bits & 4) !== 0) panels.push([0, 0, 0, 1, 1, 1 / 16]);
+    if ((bits & 8) !== 0) panels.push([0, 0, 15 / 16, 1, 1, 1]);
+    if ((bits & 16) !== 0) panels.push([0, 0, 0, 1 / 16, 1, 1]);
+    if ((bits & 32) !== 0) panels.push([15 / 16, 0, 0, 1, 1, 1]);
+    return panels.length > 0 ? panels : [[0, 0, 0, 1, 1 / 16, 1]];
+  }
+  if (
+    shortName === "pink_petals" ||
+    shortName === "leaf_litter" ||
+    shortName === "waterlily" ||
+    shortName === "lily_pad" ||
+    shortName === "frog_spawn"
+  ) {
+    return [[0, 0, 0, 1, 1 / 16, 1]];
+  }
   if (shortName === "chain") {
     const axis = properties?.pillar_axis;
     if (axis === "x") return [[0, 6.5 / 16, 6.5 / 16, 1, 9.5 / 16, 9.5 / 16]];
@@ -264,6 +298,27 @@ function propertyFallbackBoxes(
   }
   if (shortName.endsWith("_wall")) {
     return [[4 / 16, 0, 4 / 16, 12 / 16, 1, 12 / 16]];
+  }
+  if (shortName === "dragon_egg") {
+    return [
+      [1 / 16, 0, 1 / 16, 15 / 16, 3 / 16, 15 / 16],
+      [0, 3 / 16, 0, 1, 8 / 16, 1],
+      [2 / 16, 8 / 16, 2 / 16, 14 / 16, 13 / 16, 14 / 16],
+      [4 / 16, 13 / 16, 4 / 16, 12 / 16, 1, 12 / 16],
+    ];
+  }
+  if (shortName === "end_portal") {
+    return [[0, 0, 0, 1, 12 / 16, 1]];
+  }
+  if (shortName === "end_portal_frame") {
+    const hasEye =
+      properties?.end_portal_eye_bit === true || properties?.end_portal_eye_bit === 1;
+    return hasEye
+      ? [
+          [0, 0, 0, 1, 13 / 16, 1],
+          [4 / 16, 13 / 16, 4 / 16, 12 / 16, 1, 12 / 16],
+        ]
+      : [[0, 0, 0, 1, 13 / 16, 1]];
   }
   if (shortName === "anvil") {
     return [
@@ -328,10 +383,12 @@ export function resolveBlockVisual(
       : null;
 
   let normalizedBoxes =
-    normalizeRawBoxes(rawBoxes, 1.0) ??
-    visualFromServer ??
-    propertyFallbackBoxes(shortName, properties) ??
-    defaultLegacyBoxes(legacyDef?.renderKind);
+    shortName === "vine" || shortName === "dragon_egg" || shortName === "end_portal" || shortName === "end_portal_frame"
+      ? propertyFallbackBoxes(shortName, properties)
+      : normalizeRawBoxes(rawBoxes, 1.0) ??
+        visualFromServer ??
+        propertyFallbackBoxes(shortName, properties) ??
+        defaultLegacyBoxes(legacyDef?.renderKind);
 
   // A compact sandbox ID may stand for many different Bedrock states.
   const materialDef = namedSpec && legacyDef?.name !== shortName ? undefined : legacyDef;
@@ -351,6 +408,9 @@ export function resolveBlockVisual(
     pillarAxis === "x" ? [side, side, side, side, top, bottom] :
     pillarAxis === "z" ? [side, side, top, bottom, side, side] :
     [top, bottom, side, side, side, side];
+  if (shortName === "grass_block") {
+    faceTextures[0] = "grass_top";
+  }
   if (shortName === "farmland" && Number(properties?.moisturized_amount) > 0) {
     faceTextures[0] = "farmland_wet";
   }
@@ -610,6 +670,12 @@ export function resolveBlockVisual(
     faceTextures[0] = "hopper_top";
     faceTextures[1] = "hopper_outside";
     faceTextures.fill("hopper_outside", 2);
+  } else if (shortName === "end_portal_frame") {
+    overrideTransparent = false;
+    overrideAlphaTest = false;
+  } else if (shortName === "end_portal" || shortName === "end_gateway") {
+    overrideTransparent = false;
+    overrideEmissive = true;
   } else if (shortName === "anvil") {
     const dmg = typeof properties?.damage === "string" ? properties.damage : "undamaged";
     faceTextures[0] =
@@ -676,9 +742,34 @@ export function resolveBlockVisual(
       ? serverBreakSeconds
       : catalogSpec?.[7] ?? legacyDef?.breakTime ?? 1.5;
 
-  const solid = rawBoxes != null ? rawBoxes.length > 0 :
-    kind === "cross" || kind === "crop" || kind === "liquid" || kind === "torch"
-      ? false
+  const isNonSolidBlock =
+    baseKind === "cross" ||
+    baseKind === "crop" ||
+    baseKind === "liquid" ||
+    baseKind === "torch" ||
+    baseKind === "wall_flat" ||
+    baseKind === "flat_floor" ||
+    shortName === "vine" ||
+    shortName === "ladder" ||
+    shortName === "weeping_vines" ||
+    shortName === "twisting_vines" ||
+    shortName === "cave_vines" ||
+    shortName === "cave_vines_body_with_berries" ||
+    shortName === "cave_vines_head_with_berries" ||
+    shortName === "glow_lichen" ||
+    shortName === "sculk_vein" ||
+    shortName === "pink_petals" ||
+    shortName === "leaf_litter" ||
+    shortName === "end_portal" ||
+    shortName === "end_gateway" ||
+    shortName === "web" ||
+    shortName === "cobweb" ||
+    shortName.endsWith("_sapling");
+
+  const solid = isNonSolidBlock
+    ? false
+    : rawBoxes != null
+      ? rawBoxes.length > 0
       : legacyDef
         ? legacyDef.solid
         : true;

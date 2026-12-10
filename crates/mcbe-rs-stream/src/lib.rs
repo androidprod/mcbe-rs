@@ -207,6 +207,7 @@ fn router(state: AppState) -> Router {
         .route("/bot/status", get(bot_status))
         .route("/bot/terrain.bin", get(bot_terrain_binary))
         .route("/bot/block-state/{runtime_id}", get(bot_block_state))
+        .route("/bot/entity-state/{runtime_id}", get(bot_entity_state))
         .route("/bot/skin", get(bot_skin))
         .route("/bot/ws", get(bot_ws));
 
@@ -532,6 +533,16 @@ async fn bot_block_state(
     }
 }
 
+async fn bot_entity_state(
+    State(state): State<AppState>,
+    axum::extract::Path(runtime_id): axum::extract::Path<String>,
+) -> (StatusCode, Json<Value>) {
+    match state.bot.call(Command::GetEntityState { runtime_id }).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("{err:#}") }))),
+    }
+}
+
 async fn bot_skin() -> Response {
     match mcbe_rs_core::skin::load_custom_skin() {
         Some(rec) => (
@@ -564,12 +575,60 @@ async fn handle_bot_ws(socket: WebSocket, state: AppState) {
     let mut events = state.bot.subscribe();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let mut pending_events: std::collections::VecDeque<mcbe_rs_types::events::SessionEventDto> =
+        std::collections::VecDeque::new();
 
     loop {
+        if let Some(event) = pending_events.pop_front() {
+            if let Ok(text) = serde_json::to_string(&json!({ "event": event }))
+                && sink.send(Message::Text(text.into())).await.is_err()
+            {
+                break;
+            }
+            continue;
+        }
         tokio::select! {
+            reply = reply_rx.recv() => {
+                let Some(text) = reply else { break };
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
             ev = events.recv() => {
                 match ev {
-                    Ok(event) => {
+                    Ok(mut event) => {
+                        // Coalesce bursty MotionUpdated / ActorsUpdated frames so high-rate
+                        // movement never clogs the stream overlay WebSocket.
+                        if matches!(
+                            event,
+                            mcbe_rs_types::events::SessionEventDto::MotionUpdated { .. }
+                                | mcbe_rs_types::events::SessionEventDto::ActorsUpdated { .. }
+                        ) {
+                            let is_motion = matches!(
+                                event,
+                                mcbe_rs_types::events::SessionEventDto::MotionUpdated { .. }
+                            );
+                            while let Ok(next_ev) = events.try_recv() {
+                                let same_kind = if is_motion {
+                                    matches!(
+                                        next_ev,
+                                        mcbe_rs_types::events::SessionEventDto::MotionUpdated { .. }
+                                    )
+                                } else {
+                                    matches!(
+                                        next_ev,
+                                        mcbe_rs_types::events::SessionEventDto::ActorsUpdated { .. }
+                                    )
+                                };
+                                if same_kind {
+                                    event = next_ev;
+                                } else {
+                                    pending_events.push_back(next_ev);
+                                    break;
+                                }
+                            }
+                        }
                         if let Ok(text) = serde_json::to_string(&json!({ "event": event }))
                             && sink.send(Message::Text(text.into())).await.is_err()
                         {
@@ -594,19 +653,22 @@ async fn handle_bot_ws(socket: WebSocket, state: AppState) {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         // Allow read-only observation/block_state lookups over WS for `/view`
+                        // without blocking the event stream while the lookup runs.
                         if let Ok(val) = serde_json::from_str::<Value>(&text) {
                             let id = val.get("id").cloned();
                             let op = val.get("op").and_then(Value::as_str).unwrap_or("");
-                            if matches!(op, "observation" | "status" | "block_state" | "ping") {
-                                if let Ok(cmd) = serde_json::from_value::<Command>(val) {
-                                    let reply = match state.bot.call(cmd).await {
+                            if matches!(op, "observation" | "status" | "block_state" | "ping")
+                                && let Ok(cmd) = serde_json::from_value::<Command>(val)
+                            {
+                                let bot = state.bot.clone();
+                                let reply_tx = reply_tx.clone();
+                                tokio::spawn(async move {
+                                    let reply = match bot.call(cmd).await {
                                         Ok(result) => json!({ "id": id, "result": result }),
                                         Err(err) => json!({ "id": id, "error": format!("{err:#}") }),
                                     };
-                                    if sink.send(Message::Text(reply.to_string().into())).await.is_err() {
-                                        break;
-                                    }
-                                }
+                                    let _ = reply_tx.send(reply.to_string()).await;
+                                });
                             }
                         }
                     }

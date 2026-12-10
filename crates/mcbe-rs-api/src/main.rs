@@ -1,7 +1,17 @@
 use anyhow::{Context, Result, bail, ensure};
-use mcbe_rs_api::{Command, Controller, Login, mcp, web};
+use mcbe_rs_api::{Command, ConnectTarget, Controller, Login, mcp, web};
 use std::net::SocketAddr;
 use std::time::Duration;
+
+fn parse_connect_target(target: &str) -> Result<ConnectTarget> {
+    if target == "--friends" || target == "friends" {
+        Ok(ConnectTarget::Unbound)
+    } else {
+        Ok(ConnectTarget::Server(
+            target.parse().context("use Bedrock IP:port or --friends")?,
+        ))
+    }
+}
 
 const USAGE: &str = include_str!("api-reference.txt");
 
@@ -95,8 +105,8 @@ async fn main() -> Result<()> {
         && auth_flag == "--offline"
         && !name.trim().is_empty()
     {
-        let server = target.parse().context("use Bedrock IP:port")?;
-        let controller = Controller::start(server, Login::Offline(name.clone()));
+        let connect_target = parse_connect_target(target)?;
+        let controller = Controller::start_target(connect_target, Login::Offline(name.clone()));
         let stream_task = stream_enabled.then(|| {
             let stream_bot = controller.clone();
             tokio::spawn(async move {
@@ -123,8 +133,9 @@ async fn main() -> Result<()> {
         && flag == "--stdio"
         && auth_flag == "--online"
     {
-        let server = target.parse().context("use Bedrock IP:port")?;
-        let controller = Controller::start(server, Login::CachedOnline);
+        let connect_target = parse_connect_target(target)?;
+        let presence = mcbe_rs_core::OnlinePresenceHandle::start();
+        let controller = Controller::start_target(connect_target, Login::CachedOnline);
         let stream_task = stream_enabled.then(|| {
             let stream_bot = controller.clone();
             tokio::spawn(async move {
@@ -144,6 +155,7 @@ async fn main() -> Result<()> {
         if let Some(task) = stream_task {
             task.abort();
         }
+        presence.shutdown().await;
         return res;
     }
     let token = if no_auth {
@@ -172,7 +184,9 @@ async fn main() -> Result<()> {
         }
         _ => bail!("{USAGE}"),
     };
-    let bot = Controller::start(target.parse().context("use Bedrock IP:port")?, login);
+    let presence = matches!(login, Login::CachedOnline)
+        .then(mcbe_rs_core::OnlinePresenceHandle::start);
+    let bot = Controller::start_target(parse_connect_target(target)?, login);
     let listener = tokio::net::TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
     if no_auth {
@@ -202,6 +216,9 @@ async fn main() -> Result<()> {
             if let Some(task) = stream_task {
                 task.abort();
             }
+            if let Some(presence) = presence {
+                presence.shutdown().await;
+            }
             res.context("API server task failed")??;
         }
         _ = shutdown_signal() => {
@@ -211,6 +228,9 @@ async fn main() -> Result<()> {
                 task.abort();
             }
             server.abort();
+            if let Some(presence) = presence {
+                presence.shutdown().await;
+            }
         }
     }
     Ok(())

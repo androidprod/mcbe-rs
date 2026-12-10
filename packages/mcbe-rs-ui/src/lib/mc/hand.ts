@@ -23,7 +23,7 @@ export class FirstPersonHand {
   private spriteMesh: THREE.Object3D | null = null;
   private spriteHandle: HeldItem3DHandle | null = null;
 
-  private currentBlockId: BlockId = 1;
+  private currentBlockId: BlockId = AIR;
   private currentItemKey = "";
   private equipProgress = 1; // 1 = fully equipped, 0 = retracted
   private swingProgress = 1; // 0..1
@@ -51,7 +51,7 @@ export class FirstPersonHand {
     this.scene.add(this.root);
 
     this.createSteveArm();
-    this.setBlock(1);
+    this.setBlock(AIR);
   }
 
   private createSteveArm() {
@@ -134,7 +134,14 @@ export class FirstPersonHand {
       return;
     }
     const key = itemName ?? "";
-    if (key === this.currentItemKey && (key === "" || this.spriteMesh)) return;
+    if (
+      key === this.currentItemKey &&
+      (key === ""
+        ? this.currentBlockId === AIR && !this.blockMesh && !this.spriteMesh
+        : Boolean(this.spriteMesh))
+    ) {
+      return;
+    }
     this.currentItemKey = key;
     this.currentBlockId = AIR;
     this.equipProgress = 0;

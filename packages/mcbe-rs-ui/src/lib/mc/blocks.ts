@@ -1150,7 +1150,7 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   crimson_door: "crimson_door",
   warped_door: "warped_door",
   mangrove_door: "mangrove_door",
-  cherry_door: "door_birch",
+  cherry_door: "door_cherry",
   bamboo_door: "door_wood",
   pale_oak_door: "door_birch",
   poplar_door: "door_birch",
@@ -1167,15 +1167,18 @@ const ITEM_STEM_OVERRIDES: Record<string, string> = {
   wall_sign: "sign",
   dark_oak_sign: "sign_darkoak",
   mangrove_sign: "mangrove_sign",
-  cherry_sign: "sign_birch",
+  cherry_sign: "sign_cherry",
+  cherry_standing_sign: "sign_cherry",
+  cherry_wall_sign: "sign_cherry",
+  cherry_hanging_sign: "sign_cherry",
   bamboo_sign: "sign",
   pale_oak_sign: "sign_birch",
   mangrove_boat: "mangrove_boat",
-  cherry_boat: "boat_birch",
+  cherry_boat: "boat_cherry",
   pale_oak_boat: "boat_birch",
   bamboo_raft: "boat_oak",
   bamboo_chest_raft: "oak_chest_boat",
-  cherry_chest_boat: "birch_chest_boat",
+  cherry_chest_boat: "cherry_chest_boat",
   pale_oak_chest_boat: "birch_chest_boat",
   banner: "banner_pattern",
   brush: "feather",
@@ -1239,7 +1242,8 @@ function resolveItemTextureStem(stem: string): string {
     if (wood === "oak" || wood === "bamboo") return "sign";
     if (wood === "dark_oak") return "sign_darkoak";
     if (wood === "mangrove") return "mangrove_sign";
-    if (wood === "cherry" || wood === "pale_oak") return "sign_birch";
+    if (wood === "cherry") return "sign_cherry";
+    if (wood === "pale_oak") return "sign_birch";
     return `sign_${wood}`;
   }
   // *_sign -> sign_<wood>

@@ -9,14 +9,23 @@ anyhow.workspace = true
 base64.workspace = true
 bedrock.workspace = true
 bedrock-services.workspace = true
+bytes = "1"
+futures-util = "0.3"
+http = "1"
 libc.workspace = true
 mcbe-rs-types = { path = "../mcbe-rs-types" }
+nethernet = { git = "https://github.com/bedrock-crustaceans/nethernet", branch = "main" }
 p384.workspace = true
 rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 nethernet-tokio.workspace = true
 nbtx.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = "0.29"
+url = "2"
 uuid.workspace = true
