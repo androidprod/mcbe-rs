@@ -438,7 +438,7 @@ export interface BlockLookupPayload {
 export type EquipTarget = "main_hand" | "offhand" | "head" | "torso" | "legs" | "feet";
 
 export interface FriendWorldDto {
-  source: "xbox_live" | "lan";
+  source: "xbox_live" | "xbox_invite" | "lan";
   host_name: string;
   host_xuid?: string;
   world_name: string;
@@ -453,6 +453,8 @@ export interface FriendWorldDto {
   direct_addr?: string;
   joinable: boolean;
   joinability?: string;
+  invited?: boolean;
+  invited_by?: string;
 }
 
 export interface FriendWorldsResponse {
@@ -491,7 +493,7 @@ export type Command =
   | { op: "list_friend_worlds"; include_lan?: boolean; lan_timeout_ms?: number }
   | {
       op: "join_friend_world";
-      source?: "xbox_live" | "lan";
+      source?: "xbox_live" | "xbox_invite" | "lan";
       nethernet_id?: string;
       pmsg_id?: string;
       handle_id?: string;

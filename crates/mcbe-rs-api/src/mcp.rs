@@ -319,7 +319,7 @@ fn controller_command_schemas() -> &'static Value {
                 "join_friend_world" => (
                     json!({
                         "query":{"type":"string","description":"Host gamertag, world name, or NetherNet ID to match from discovered friend worlds"},
-                        "source":{"type":"string","enum":["xbox_live","lan"],"description":"Optional explicit source"},
+                        "source":{"type":"string","enum":["xbox_live","xbox_invite","lan"],"description":"Optional explicit source"},
                         "nethernet_id":{"type":"string","description":"Explicit NetherNet network ID"},
                         "pmsg_id":{"type":"string","description":"Explicit Xbox Live Player Messaging UUID (for xbox_live)"},
                         "handle_id":{"type":"string","description":"Optional Xbox Live MPSD activity handle UUID"},

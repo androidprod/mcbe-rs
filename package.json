@@ -15,8 +15,8 @@
     "prepare-vanilla-packs": "node tools/prepare-vanilla-packs.mjs",
     "dev:webui": "npm run dev --workspace=apps/mcbe-rs-webui",
     "build:webui": "npm run build --workspace=apps/mcbe-rs-webui",
-    "dev:desktop": "npm run tauri dev --workspace=apps/mcbe-rs-desktop",
-    "build:desktop": "npm run tauri build --workspace=apps/mcbe-rs-desktop",
+    "dev:desktop": "npm run tauri --workspace=apps/mcbe-rs-desktop -- dev --no-default-features",
+    "build:desktop": "npm run build --workspace=apps/mcbe-rs-desktop && npm run tauri build --workspace=apps/mcbe-rs-desktop",
     "typecheck": "npm run typecheck --workspaces --if-present"
   },
   "devDependencies": {

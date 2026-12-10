@@ -180,27 +180,42 @@ async function collectTgaFiles(dir, rel = "") {
 }
 
 async function main() {
-  try {
-    await readdir(source);
-  } catch {
-    throw new Error(`Default Bedrock textures are missing: ${source}`);
+  const fallbackSource = process.env.MCBE_RESOURCE_PACK_DIR
+    ? path.join(path.resolve(process.env.MCBE_RESOURCE_PACK_DIR), "textures")
+    : null;
+  let activeSource = null;
+  for (const candidate of [source, fallbackSource].filter(Boolean)) {
+    try {
+      await readdir(candidate);
+      activeSource = candidate;
+      break;
+    } catch {
+      // try next candidate
+    }
   }
 
   await mkdir(webuiDest, { recursive: true });
   await mkdir(desktopDest, { recursive: true });
-  await cp(source, webuiDest, { recursive: true, force: true });
-  await cp(source, desktopDest, { recursive: true, force: true });
 
-  const tgaRelPaths = await collectTgaFiles(source);
   let convertedCount = 0;
-  for (const relTga of tgaRelPaths) {
-    const srcFile = path.join(source, relTga);
-    const pngRel = relTga.slice(0, -4) + ".png";
-    const { width, height, rgba } = decodeTga(await readFile(srcFile));
-    const pngBytes = encodeRgbaToPng(width, height, rgba);
-    await writeFile(path.join(webuiDest, pngRel), pngBytes);
-    await writeFile(path.join(desktopDest, pngRel), pngBytes);
-    convertedCount++;
+  if (activeSource) {
+    await cp(activeSource, webuiDest, { recursive: true, force: true });
+    await cp(activeSource, desktopDest, { recursive: true, force: true });
+
+    const tgaRelPaths = await collectTgaFiles(activeSource);
+    for (const relTga of tgaRelPaths) {
+      const srcFile = path.join(activeSource, relTga);
+      const pngRel = relTga.slice(0, -4) + ".png";
+      const { width, height, rgba } = decodeTga(await readFile(srcFile));
+      const pngBytes = encodeRgbaToPng(width, height, rgba);
+      await writeFile(path.join(webuiDest, pngRel), pngBytes);
+      await writeFile(path.join(desktopDest, pngRel), pngBytes);
+      convertedCount++;
+    }
+  } else {
+    console.log(
+      `Note: ${source} not present; keeping existing public/mc-textures and applying procedural textures.`,
+    );
   }
 
   const defaultSkinSrc = path.join(root, "assets/droidprod.png");

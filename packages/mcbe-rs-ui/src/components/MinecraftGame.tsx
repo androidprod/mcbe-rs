@@ -3347,13 +3347,13 @@ export function MinecraftGame({
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                     <strong style={{ fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {w.world_name}
+                      {w.invited ? "【招待】" : ""}{w.world_name}
                     </strong>
                     <span style={{ fontSize: 11, opacity: 0.85 }}>
-                      ホスト: {w.host_name} / {w.player_count}/{w.max_players}人 / v{w.version}
+                      ホスト: {w.host_name}{w.invited_by && w.invited_by !== w.host_name ? ` (招待: ${w.invited_by})` : ""} / {w.player_count}/{w.max_players}人 / v{w.version}
                     </span>
                     <span style={{ fontSize: 10, opacity: 0.7 }}>
-                      {w.source === "xbox_live" ? "Xbox Live" : "LAN"} ({w.transport})
+                      {w.source === "xbox_invite" ? "Xbox Live 招待" : w.source === "xbox_live" ? "Xbox Live" : "LAN"} ({w.transport})
                     </span>
                   </div>
                   <OreButton

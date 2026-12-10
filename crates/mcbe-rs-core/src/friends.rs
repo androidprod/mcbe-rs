@@ -1,20 +1,30 @@
 //! Xbox Live Friend World & LAN NetherNet world discovery and joining.
 
 use anyhow::{Context, Result, anyhow};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bedrock::network::tokio::Connection;
 use bedrock::network::tokio::transport::{NetherNetConnection, TransportLayerConnection};
 use bedrock_services::minecraft::{Minecraft, SERVICE_CONFIG_ID};
-use bedrock_services::xbox::social::{Activity, PeopleList, ProfileDetail};
+use bedrock_services::xbox::{
+    mpsd::{JoinOutcome, MemberData},
+    notifications::Actor,
+    rta,
+    social::{Activity, PeopleList, ProfileDetail},
+};
+use futures_util::{SinkExt, StreamExt};
 use nethernet_tokio::{ConnectionConfig, LanSignaling, NetherClient};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
-use crate::transport::{BotTransport, XboxNetherNetTransport};
+use crate::transport::{BotTransport, XboxNetherNetTransport, connect_tls_websocket_with_headers};
 use crate::{
     ConnectOptions, GAME_VERSION, PROTOCOL_VERSION, Protocol, Session, build_offline_identity,
     build_online_identity, complete_login, signaling_identity,
@@ -25,6 +35,7 @@ use crate::{
 #[serde(rename_all = "snake_case")]
 pub enum FriendWorldSource {
     XboxLive,
+    XboxInvite,
     Lan,
 }
 
@@ -61,6 +72,10 @@ pub struct FriendWorld {
     pub joinable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joinability: Option<String>,
+    #[serde(default)]
+    pub invited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited_by: Option<String>,
 }
 
 /// Resolved connection target for joining a friend world.
@@ -144,16 +159,35 @@ fn json_uuid(value: Option<&Value>) -> Option<Uuid> {
     Uuid::parse_str(s).ok().filter(|u| !u.is_nil())
 }
 
-/// Parse a raw Xbox Live MPSD `Activity` into a [`FriendWorld`].
-pub fn parse_activity_friend_world(
-    activity: &Activity,
+fn actor_display_name(actor: &Actor) -> Option<String> {
+    for candidate in [
+        actor.unique_modern_gamertag.as_str(),
+        actor.classic_gamertag.as_str(),
+        actor.modern_gamertag.as_str(),
+        actor.name.as_str(),
+    ] {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Shared parser for Minecraft Bedrock MPSD `properties.custom` world metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_world_custom_properties(
+    custom: &Value,
+    source: FriendWorldSource,
+    handle_id: Option<Uuid>,
+    owner_xuid: Option<String>,
+    closed: bool,
+    join_restriction: Option<String>,
     friend_names: &HashMap<String, String>,
+    invited: bool,
+    invited_by: Option<String>,
 ) -> Option<FriendWorld> {
-    let custom = activity.custom_properties.as_ref()?;
-    let owner_xuid = activity
-        .owner_xuid
-        .clone()
-        .or_else(|| json_string_or_u64(custom.get("ownerId")));
+    let owner_xuid = owner_xuid.or_else(|| json_string_or_u64(custom.get("ownerId")));
 
     let host_name = custom
         .get("hostName")
@@ -166,6 +200,7 @@ pub fn parse_activity_friend_world(
                 .as_deref()
                 .and_then(|xuid| friend_names.get(xuid).cloned())
         })
+        .or_else(|| invited_by.clone())
         .unwrap_or_else(|| "Unknown Host".to_owned());
 
     let world_name = custom
@@ -241,32 +276,28 @@ pub fn parse_activity_friend_world(
         return None;
     };
 
-    let closed = activity
-        .related_info
-        .as_ref()
-        .and_then(|info| info.closed)
-        .unwrap_or(false);
     let joinability = custom
         .get("Joinability")
         .or_else(|| custom.get("joinability"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .or_else(|| {
-            activity
-                .related_info
-                .as_ref()
-                .and_then(|info| info.join_restriction.clone())
-        });
+        .or(join_restriction);
 
-    let joinable = !closed
-        && (max_players == 0 || player_count < max_players)
-        && !matches!(
-            joinability.as_deref(),
-            Some("none" | "invite_only" | "closed")
-        );
+    let has_capacity = max_players == 0 || player_count < max_players;
+    // Invite-only worlds are joinable when the player holds a valid invitation handle.
+    let joinable = if invited {
+        !closed && has_capacity
+    } else {
+        !closed
+            && has_capacity
+            && !matches!(
+                joinability.as_deref(),
+                Some("none" | "invite_only" | "closed")
+            )
+    };
 
     Some(FriendWorld {
-        source: FriendWorldSource::XboxLive,
+        source,
         host_name,
         host_xuid: owner_xuid,
         world_name,
@@ -277,14 +308,44 @@ pub fn parse_activity_friend_world(
         transport,
         nethernet_id,
         pmsg_id,
-        handle_id: activity.id,
+        handle_id,
         direct_addr,
         joinable,
         joinability,
+        invited,
+        invited_by,
     })
 }
 
-/// Query Xbox Live for joinable friend worlds hosted by followed friends.
+/// Parse a raw Xbox Live MPSD `Activity` into a [`FriendWorld`].
+pub fn parse_activity_friend_world(
+    activity: &Activity,
+    friend_names: &HashMap<String, String>,
+) -> Option<FriendWorld> {
+    let custom = activity.custom_properties.as_ref()?;
+    let closed = activity
+        .related_info
+        .as_ref()
+        .and_then(|info| info.closed)
+        .unwrap_or(false);
+    let join_restriction = activity
+        .related_info
+        .as_ref()
+        .and_then(|info| info.join_restriction.clone());
+    parse_world_custom_properties(
+        custom,
+        FriendWorldSource::XboxLive,
+        activity.id,
+        activity.owner_xuid.clone(),
+        closed,
+        join_restriction,
+        friend_names,
+        false,
+        None,
+    )
+}
+
+/// Query Xbox Live for joinable friend worlds AND pending invite-only game invitations.
 pub async fn list_xbox_friend_worlds(services: &mut Minecraft) -> Result<Vec<FriendWorld>> {
     let mut friend_names = HashMap::new();
     if let Ok(friends) = services
@@ -313,11 +374,88 @@ pub async fn list_xbox_friend_worlds(services: &mut Minecraft) -> Result<Vec<Fri
         .context("querying Xbox Live multiplayer activities")?;
 
     let mut worlds = Vec::new();
+    let mut handle_index: HashMap<Uuid, usize> = HashMap::new();
     for activity in &activities {
         if let Some(world) = parse_activity_friend_world(activity, &friend_names) {
+            if let Some(h) = world.handle_id {
+                handle_index.insert(h, worlds.len());
+            }
             worlds.push(world);
         }
     }
+
+    // Also inspect the Xbox Live Game Invitations inbox so invite-only friend worlds appear.
+    let now = services.service_time();
+    if let Ok(inbox) = services.notifications().game_invites().await {
+        let mut seen_handles = HashSet::new();
+        for invite in inbox.invites {
+            for action in invite.actions {
+                if action.launch_info.expires <= now {
+                    continue;
+                }
+                let handle = action.launch_info.handle;
+                if handle.is_nil() || !seen_handles.insert(handle) {
+                    continue;
+                }
+                let inviter = actor_display_name(&action.actor).or_else(|| {
+                    if !action.actor.id.is_empty() {
+                        friend_names.get(&action.actor.id).cloned()
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(&idx) = handle_index.get(&handle) {
+                    worlds[idx].invited = true;
+                    worlds[idx].source = FriendWorldSource::XboxInvite;
+                    if worlds[idx].invited_by.is_none() {
+                        worlds[idx].invited_by = inviter;
+                    }
+                    if worlds[idx].max_players == 0
+                        || worlds[idx].player_count < worlds[idx].max_players
+                    {
+                        worlds[idx].joinable = true;
+                    }
+                    continue;
+                }
+
+                if let Ok(session) = services.mpsd().read_handle(handle).await {
+                    let desc = session.description();
+                    let closed = desc
+                        .properties
+                        .as_ref()
+                        .and_then(|p| p.system.as_ref())
+                        .and_then(|s| s.get("closed"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let join_restriction = desc
+                        .properties
+                        .as_ref()
+                        .and_then(|p| p.system.as_ref())
+                        .and_then(|s| s.get("joinRestriction"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(custom) = desc.properties.as_ref().and_then(|p| p.custom.as_ref())
+                        && let Some(world) = parse_world_custom_properties(
+                            custom,
+                            FriendWorldSource::XboxInvite,
+                            Some(handle),
+                            None,
+                            closed,
+                            join_restriction,
+                            &friend_names,
+                            true,
+                            inviter,
+                        )
+                    {
+                        handle_index.insert(handle, worlds.len());
+                        worlds.push(world);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(worlds)
 }
 
@@ -363,6 +501,8 @@ pub async fn list_lan_worlds(timeout: Duration) -> Result<Vec<FriendWorld>> {
             direct_addr: addr,
             joinable: max_players == 0 || player_count < max_players,
             joinability: Some("lan".to_owned()),
+            invited: false,
+            invited_by: None,
         });
     }
 
@@ -388,6 +528,119 @@ pub fn find_friend_world<'a>(worlds: &'a [FriendWorld], query: &str) -> Option<&
                 || w.world_name.to_ascii_lowercase().contains(&needle)
         })
     })
+}
+
+/// Connect to Xbox Live RTA, subscribe to the MPSD session directory, and join `handle`.
+/// Returns a background keepalive task holding the RTA WebSocket open so Xbox Live keeps
+/// our session membership active (required for invite-only friend worlds).
+async fn join_mpsd_handle_with_rta(
+    services: &mut Minecraft,
+    handle: Uuid,
+    timeout: Duration,
+) -> Result<JoinHandle<()>> {
+    let mut key_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut key_bytes);
+    let ws_key = STANDARD.encode(key_bytes);
+
+    let mut upgrade_headers = http::HeaderMap::new();
+    upgrade_headers.insert("host", http::HeaderValue::from_static("rta.xboxlive.com"));
+    upgrade_headers.insert("upgrade", http::HeaderValue::from_static("websocket"));
+    upgrade_headers.insert("connection", http::HeaderValue::from_static("Upgrade"));
+    upgrade_headers.insert("sec-websocket-version", http::HeaderValue::from_static("13"));
+    upgrade_headers.insert(
+        "sec-websocket-protocol",
+        http::HeaderValue::from_static("rta.xboxlive.com.V2"),
+    );
+    upgrade_headers.insert(
+        "sec-websocket-key",
+        http::HeaderValue::from_str(&ws_key).context("encoding RTA sec-websocket-key")?,
+    );
+
+    let generation = rta::Generation::new(1).context("creating RTA generation")?;
+    let mut rta_req = services
+        .rta_connection(generation, upgrade_headers)
+        .await
+        .context("acquiring signed Xbox Live RTA upgrade request")?;
+
+    let mut ws = connect_tls_websocket_with_headers(rta_req.url().as_str(), rta_req.headers())
+        .await
+        .context("connecting Xbox Live RTA WebSocket")?;
+
+    let mut rta_conn = rta_req.start().context("starting RTA connection state")?;
+    let now = Instant::now();
+    let (sub_id, sub_frame) = rta_conn
+        .subscribe(rta::Resource::session_directory(), now, now + timeout)
+        .context("preparing RTA session directory subscription")?;
+
+    ws.send(WsMessage::Text(sub_frame.as_str().to_owned().into()))
+        .await
+        .context("sending RTA session directory subscribe frame")?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let binding = loop {
+        let msg = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .context("timed out waiting for Xbox Live RTA session directory binding")?
+            .ok_or_else(|| anyhow!("Xbox Live RTA WebSocket closed before subscribing"))?
+            .context("Xbox Live RTA WebSocket read error")?;
+        let WsMessage::Text(text) = msg else {
+            continue;
+        };
+        let events = rta_conn
+            .receive(rta_conn.epoch(), text.as_bytes(), Instant::now())
+            .context("decoding Xbox Live RTA message")?;
+        let mut ready = None;
+        for ev in events {
+            if let rta::Event::Subscribed { subscription, .. } = ev
+                && subscription == sub_id
+            {
+                ready = Some(
+                    rta_conn
+                        .directory_binding(sub_id, Uuid::new_v4())
+                        .context("extracting MPSD binding from RTA subscription")?,
+                );
+            }
+        }
+        if let Some(binding) = ready {
+            break binding;
+        }
+    };
+
+    let mut attempt = services
+        .mpsd()
+        .join_attempt(handle, binding, MemberData::default())
+        .context("creating MPSD handle join attempt")?;
+    loop {
+        match services
+            .mpsd()
+            .join(&mut attempt)
+            .await
+            .context("joining Xbox Live MPSD handle")?
+        {
+            JoinOutcome::Joined(_session) => break,
+            JoinOutcome::Precondition { retry_after, .. } => {
+                tokio::time::sleep(retry_after).await;
+            }
+            JoinOutcome::Exhausted => {
+                return Err(anyhow!("MPSD handle join exhausted retries"));
+            }
+            _ => break,
+        }
+    }
+
+    // Keep the RTA socket alive for the duration of the game session.
+    let keepalive = tokio::spawn(async move {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(WsMessage::Ping(payload)) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                Ok(WsMessage::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    Ok(keepalive)
 }
 
 /// Connect to a friend world (Xbox Live NetherNet, LAN NetherNet, or direct IP:port).
@@ -455,10 +708,20 @@ pub async fn connect_friend_world(
                 anyhow!("Xbox Live friend worlds require an authenticated Microsoft (--online) account")
             })?;
 
-            // Best-effort MPSD session preview check when a handle is supplied.
-            if let Some(handle) = handle_id {
-                let _ = svc.mpsd().read_handle(*handle).await;
-            }
+            // Join the MPSD session handle via RTA when a handle is supplied
+            // (required for invite-only friend worlds so the host admits us).
+            let rta_keepalive = if let Some(handle) = handle_id {
+                match join_mpsd_handle_with_rta(svc, *handle, Duration::from_secs(12)).await {
+                    Ok(task) => Some(task),
+                    Err(err) => {
+                        eprintln!("Warning: MPSD handle join failed ({err:#}); continuing with NetherNet signaling");
+                        let _ = svc.mpsd().read_handle(*handle).await;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             let (identity, chat_identity) = build_online_identity(options, svc).await?;
             let transport_identity = signaling_identity(&identity)?;
@@ -473,6 +736,7 @@ pub async fn connect_friend_world(
                 nethernet_id.clone(),
                 Some(transport_identity),
                 options.timeout,
+                rta_keepalive,
             )
             .await
             .context("establishing NetherNet WebRTC session to friend world")?;
@@ -596,5 +860,54 @@ mod tests {
         );
         assert!(find_friend_world(&[world.clone()], "cozy").is_some());
         assert!(find_friend_world(&[world], "localhost").is_some());
+    }
+
+    #[test]
+    fn invite_only_world_is_joinable_when_invited() {
+        let pmsg = Uuid::from_u128(0xdead_beef);
+        let handle = Uuid::from_u128(0xcafe_babe);
+        let custom = json!({
+            "hostName": "PrivateHost",
+            "worldName": "Invite Only Base",
+            "MemberCount": 1,
+            "MaxMemberCount": 8,
+            "BroadcastSetting": 1,
+            "Joinability": "invite_only",
+            "SupportedConnections": [
+                { "ConnectionType": 7, "NetherNetId": 5551234_u64, "PmsgId": pmsg }
+            ]
+        });
+
+        let without_invite = parse_world_custom_properties(
+            &custom,
+            FriendWorldSource::XboxLive,
+            Some(handle),
+            None,
+            false,
+            Some("followed".to_owned()),
+            &HashMap::new(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!without_invite.joinable);
+        assert!(!without_invite.invited);
+
+        let with_invite = parse_world_custom_properties(
+            &custom,
+            FriendWorldSource::XboxInvite,
+            Some(handle),
+            None,
+            false,
+            Some("followed".to_owned()),
+            &HashMap::new(),
+            true,
+            Some("PrivateHost".to_owned()),
+        )
+        .unwrap();
+        assert!(with_invite.joinable);
+        assert!(with_invite.invited);
+        assert_eq!(with_invite.invited_by.as_deref(), Some("PrivateHost"));
+        assert_eq!(with_invite.source, FriendWorldSource::XboxInvite);
     }
 }

@@ -73,6 +73,37 @@ pub(crate) async fn connect_tls_websocket(
     url: &str,
     headers: &[(String, String)],
 ) -> Result<TlsWsStream> {
+    let mut request = url
+        .into_client_request()
+        .context("building WebSocket upgrade request")?;
+    for (name, value) in headers {
+        let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("invalid header name {name}"))?;
+        let header_value = http::header::HeaderValue::from_str(value)
+            .with_context(|| format!("invalid header value for {name}"))?;
+        request.headers_mut().insert(header_name, header_value);
+    }
+    connect_tls_websocket_request(url, request).await
+}
+
+/// Open a TLS WebSocket connection using caller-supplied signed upgrade headers verbatim.
+pub(crate) async fn connect_tls_websocket_with_headers(
+    url: &str,
+    headers: &http::HeaderMap,
+) -> Result<TlsWsStream> {
+    let mut request = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(url)
+        .body(())
+        .context("building signed WebSocket upgrade request")?;
+    *request.headers_mut() = headers.clone();
+    connect_tls_websocket_request(url, request).await
+}
+
+async fn connect_tls_websocket_request(
+    url: &str,
+    request: http::Request<()>,
+) -> Result<TlsWsStream> {
     let parsed = url::Url::parse(url).context("invalid WebSocket URL")?;
     let host = parsed
         .host_str()
@@ -90,17 +121,6 @@ pub(crate) async fn connect_tls_websocket(
         .connect(server_name, tcp)
         .await
         .with_context(|| format!("TLS handshake with {host}:{port}"))?;
-
-    let mut request = url
-        .into_client_request()
-        .context("building WebSocket upgrade request")?;
-    for (name, value) in headers {
-        let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
-            .with_context(|| format!("invalid header name {name}"))?;
-        let header_value = http::header::HeaderValue::from_str(value)
-            .with_context(|| format!("invalid header value for {name}"))?;
-        request.headers_mut().insert(header_name, header_value);
-    }
 
     let (ws, _response) = tokio_tungstenite::client_async(request, tls)
         .await
@@ -129,6 +149,7 @@ struct TaskGuard {
     closed: Arc<AtomicBool>,
     task: JoinHandle<()>,
     ws_task: Option<JoinHandle<()>>,
+    rta_task: Option<JoinHandle<()>>,
 }
 
 impl Drop for TaskGuard {
@@ -137,6 +158,9 @@ impl Drop for TaskGuard {
         self.task.abort();
         if let Some(ws) = self.ws_task.take() {
             ws.abort();
+        }
+        if let Some(rta) = self.rta_task.take() {
+            rta.abort();
         }
     }
 }
@@ -158,6 +182,7 @@ impl XboxNetherNetTransport {
         remote_network_id: String,
         identity: Option<ServerIdentity>,
         timeout: Duration,
+        rta_task: Option<JoinHandle<()>>,
     ) -> Result<Self> {
         let local_network_id: u64 = rand::random();
         let auth_value = request
@@ -533,6 +558,7 @@ impl XboxNetherNetTransport {
             closed: closed.clone(),
             task,
             ws_task: Some(ws_task),
+            rta_task,
         });
 
         let remote_addr = tokio::time::timeout_at(deadline, ready_rx)

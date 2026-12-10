@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+
+      release_title:
+        description: "Release title"
+        required: false
+        default: ""
+
+      prerelease:
+        description: "Pre-release"
+        required: true
+        type: boolean
+        default: false
+
+      draft:
+        description: "Draft release"
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ""
+
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build WebUI assets
+        shell: bash
+        run: |
+          npm ci
+          npm run prepare-sounds || true
+          npm run build:webui
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build binaries
+        shell: bash
+        run: |
+          cargo build --release --target "${{ matrix.target }}" -p mcbe-rs-api -p mcbe-rs-cli
+
+      - name: Verify and package binaries
+        shell: bash
+        run: |
+          DIR="target/${{ matrix.target }}/release"
+          EXT="${{ matrix.ext }}"
+          mkdir -p dist-release
+
+          for BIN in mcbe-rs-api mcbe-rs-cli; do
+            SRC="${DIR}/${BIN}${EXT}"
+            test -f "$SRC"
+            if [ "${{ runner.os }}" != "Windows" ]; then
+              strip "$SRC" || true
+            fi
+            OUT="dist-release/${BIN}-${{ matrix.name }}${EXT}"
+            cp "$SRC" "$OUT"
+            ls -lh "$OUT"
+          done
+
+      - name: Upload executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcbe-rs-${{ matrix.name }}
+          path: dist-release/*
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build WebUI and run JS tests
+        run: |
+          npm ci
+          npm run build:webui
+          node --test packages/mcbe-rs-ui/tests/gameplay.test.mjs
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Test Rust workspace
+        run: |
+          cargo test -p mcbe-rs-types -p mcbe-rs-core -p mcbe-rs-runtime -p mcbe-rs-api -p mcbe-rs-cli --verbose
+
+  release:
+    name: Create Release
+
+    needs:
+      - build
+      - test
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release files
+        shell: bash
+        run: |
+          mkdir -p release
+
+          find artifacts -type f | while read -r file; do
+            cp "$file" release/
+          done
+
+          ls -lah release
+
+      - name: Create tag
+        shell: bash
+        run: |
+          git config --global user.name "github-actions"
+          git config --global user.email "github-actions@github.com"
+
+          git tag "${{ github.event.inputs.release_tag }}"
+          git push origin "${{ github.event.inputs.release_tag }}"
+
+      - name: Generate release title
+        id: meta
+        shell: bash
+        run: |
+          TITLE="${{ github.event.inputs.release_title }}"
+
+          if [ -z "$TITLE" ]; then
+            TITLE="Release ${{ github.event.inputs.release_tag }}"
+          fi
+
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          name: ${{ steps.meta.outputs.title }}
+          draft: ${{ github.event.inputs.draft }}
+          prerelease: ${{ github.event.inputs.prerelease }}
+          files: |
+            release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

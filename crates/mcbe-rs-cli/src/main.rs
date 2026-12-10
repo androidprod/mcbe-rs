@@ -66,10 +66,19 @@ async fn main() -> Result<()> {
                 println!("No joinable friend or LAN worlds found.");
             } else {
                 for w in &worlds {
+                    let invite_tag = if w.invited {
+                        match w.invited_by.as_deref() {
+                            Some(by) => format!(" [INVITED by {by}]"),
+                            None => " [INVITED]".to_owned(),
+                        }
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "[{:?}/{:?}] {} — host: {} ({}/{}, v{}, id={:?}, joinable={})",
+                        "[{:?}/{:?}]{} {} — host: {} ({}/{}, v{}, id={:?}, joinable={})",
                         w.source,
                         w.transport,
+                        invite_tag,
                         w.world_name,
                         w.host_name,
                         w.player_count,
