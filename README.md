@@ -96,15 +96,18 @@ To also start the OBS stream server on `http://127.0.0.1:8788`, add `--stream` (
 
 ## WebUI and vanilla assets
 
-The WebUI uses textures and entity models extracted from the pinned Bedrock 1.26.60 [vanilla Resource Pack](https://github.com/YozakuraStudios/MCBVanillaResourcePack). Run the preparation scripts before building the WebUI bundle:
+The client ships the V2259 palette (25,047 block states and 2,109 item IDs). The WebUI uses item textures and entity models from the pinned Bedrock 1.26.70 [vanilla Resource Pack](https://github.com/YozakuraStudios/MCBVanillaResourcePack). Run the preparation scripts before building the WebUI bundle:
 
 ```sh
 npm install
 npm run prepare-vanilla-packs
+npm run prepare-block-catalog
 npm run build:webui
 ```
 
 During frontend development, run `npm run dev:webui` alongside `mcbe-rs-api`. Set `MCBE_RESOURCE_PACK_DIR` if you want to read from a local extracted resource pack instead of downloading it.
+
+To regenerate the Rust block and item registries, run `npm run prepare-blocks-2259`. Where the 1.26.70 data lacks physics values, the generator uses matching or equivalent 1.26.60 states.
 
 Mojang/Microsoft owns the vanilla game assets referenced by the preparation script. Check their terms before redistributing builds that bundle those files.
 

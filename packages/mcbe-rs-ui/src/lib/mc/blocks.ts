@@ -2,6 +2,9 @@ export type BlockId = number;
 
 export type { CatalogSound as SoundType } from "./blockCatalog";
 import type { CatalogSound as SoundType } from "./blockCatalog";
+import itemIcons from "./itemCatalog.json" with { type: "json" };
+
+const VANILLA_ITEM_ICONS: Readonly<Record<string, string>> = itemIcons;
 
 export type BlockRenderKind =
   | "cube"
@@ -1280,6 +1283,10 @@ export function itemTexturePath(
   blockName?: string | null | undefined,
 ): string | null {
   const stem = itemName?.match(/^(?:minecraft:)?([a-z0-9_]+)$/)?.[1];
+  if (stem === "air") return null;
+  if (stem && Object.hasOwn(VANILLA_ITEM_ICONS, stem)) {
+    return `/mc-textures/${VANILLA_ITEM_ICONS[stem].split("/").map(encodeURIComponent).join("/")}`;
+  }
   const encodeItemPath = (rel: string) =>
     `/mc-textures/items/${rel.split("/").map(encodeURIComponent).join("/")}.png`;
   // Prefer item-specific icon when an explicit override or item-icon pattern exists (e.g. doors, beds, signs, candles, banners, armor, tools, sugar_cane, cake).

@@ -1,4 +1,4 @@
-//! Offline Bedrock V2225 vanilla block & entity registries plus dynamic
+//! Offline Bedrock vanilla block, item and entity registries plus dynamic
 //! overlays for Behavior Packs, Resource Packs, and server-sent custom blocks.
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,7 @@ fn default_hardness() -> f32 {
     1.5
 }
 
-/// One vanilla block state from the official BDS 1.26.60.6 + V2225 table.
+/// One vanilla block state with collision and rendering metadata.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BlockState {
     pub name: String,
@@ -176,7 +176,12 @@ struct DynamicOverlay {
 fn registry() -> &'static Registry {
     static DATA: OnceLock<Registry> = OnceLock::new();
     DATA.get_or_init(|| {
-        #[cfg(vanilla_registry)]
+        #[cfg(vanilla_registry_2259)]
+        {
+            serde_json::from_str(include_str!("../vanilla-2259.json"))
+                .expect("validated V2259 palette")
+        }
+        #[cfg(all(vanilla_registry, not(vanilla_registry_2259)))]
         {
             serde_json::from_str(include_str!("../vanilla-2225.json"))
                 .expect("validated V2225 palette")
@@ -186,6 +191,39 @@ fn registry() -> &'static Registry {
             Registry::default()
         }
     })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VanillaItem {
+    pub(crate) name: String,
+    pub(crate) max_stack: u8,
+    pub(crate) max_damage: Option<i32>,
+    pub(crate) defense: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ItemRegistry {
+    items: HashMap<i16, VanillaItem>,
+}
+
+fn item_registry() -> &'static ItemRegistry {
+    static DATA: OnceLock<ItemRegistry> = OnceLock::new();
+    DATA.get_or_init(|| {
+        serde_json::from_str(include_str!("../vanilla-items-2259.json"))
+            .expect("validated V2259 item registry")
+    })
+}
+
+pub(crate) fn vanilla_item(id: i16) -> Option<&'static VanillaItem> {
+    item_registry().items.get(&id)
+}
+
+pub(crate) fn vanilla_item_by_name(name: &str) -> Option<&'static VanillaItem> {
+    static INDEX: OnceLock<HashMap<&'static str, &'static VanillaItem>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| item_registry().items.values().map(|item| (item.name.as_str(), item)).collect())
+        .get(name)
+        .copied()
 }
 
 fn vanilla_by_name() -> &'static HashMap<String, u32> {
@@ -255,7 +293,7 @@ pub fn clear_server_block_states() {
     }
 }
 
-/// Look up a vanilla block state by its V2225 network NBT hash.
+/// Look up a vanilla block state by its network ID.
 pub fn state(hash: u32) -> Option<&'static BlockState> {
     registry().states.get(&hash)
 }

@@ -403,7 +403,7 @@ test("itemTexturePath resolves Bedrock item overrides and patterns", () => {
   assert.equal(itemTexturePath("minecraft:blue_bed"), "/mc-textures/items/bed_blue.png");
   assert.equal(itemTexturePath("minecraft:oak_boat"), "/mc-textures/items/boat_oak.png");
   assert.equal(itemTexturePath("minecraft:music_disc_pigstep"), "/mc-textures/items/record_pigstep.png");
-  assert.equal(itemTexturePath("minecraft:zombie_spawn_egg"), "/mc-textures/items/egg_zombie.png");
+  assert.equal(itemTexturePath("minecraft:zombie_spawn_egg"), "/mc-textures/items/spawn_eggs/spawn_egg_zombie.png");
   assert.equal(itemTexturePath("minecraft:chest_minecart"), "/mc-textures/items/minecart_chest.png");
   assert.equal(itemTexturePath("minecraft:sugar_cane"), "/mc-textures/items/reeds.png");
 });

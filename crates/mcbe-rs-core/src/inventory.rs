@@ -1,4 +1,5 @@
 use crate::Protocol;
+use crate::registry::{vanilla_item, vanilla_item_by_name};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bedrock::protocol::v662::enums::ContainerID;
@@ -17,21 +18,6 @@ use std::time::{Duration, Instant};
 pub(crate) const HOTBAR_SIZE: usize = 9;
 const INVENTORY_SIZE: usize = 36;
 const ARMOR_SIZE: usize = 4;
-
-fn armor_defense_points(item_name: &str) -> u32 {
-    let short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
-    match short {
-        "leather_helmet" | "leather_boots" | "golden_boots" | "chainmail_boots" => 1,
-        "leather_leggings" | "chainmail_helmet" | "iron_helmet" | "golden_helmet" | "turtle_helmet" => 2,
-        "leather_chestplate" | "diamond_helmet" | "netherite_helmet" | "diamond_boots" | "netherite_boots" | "golden_leggings" => 3,
-        "chainmail_leggings" => 4,
-        "chainmail_chestplate" | "golden_chestplate" | "iron_leggings" => 5,
-        "iron_chestplate" | "diamond_leggings" | "netherite_leggings" => 6,
-        "diamond_chestplate" | "netherite_chestplate" => 8,
-        "iron_boots" => 2,
-        _ => 0,
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct StoredIngredient {
@@ -355,6 +341,11 @@ impl Inventory {
                 self.names.extend(packet.items.iter().map(|item| {
                     (item.runtime_id, item.component_item_name.clone())
                 }));
+                eprintln!(
+                    "[bedrock-inventory] ItemComponentPacket: {} entries (total known names: {})",
+                    packet.items.len(),
+                    self.names.len()
+                );
                 for item in &packet.items {
                     let durability = item.component_data.as_compound().and_then(|root| {
                         let (_, components) = root.iter().find(|(key, _)| key.as_slice() == b"components")?;
@@ -463,6 +454,15 @@ impl Inventory {
                             .collect(),
                         grid_cells,
                     });
+                }
+                let before_names = self.names.len();
+                self.infer_item_names_from_recipes();
+                let added = self.names.len().saturating_sub(before_names);
+                if added > 0 {
+                    eprintln!(
+                        "[bedrock-inventory] Inferred {added} item names from CraftingDataPacket (total known names: {})",
+                        self.names.len()
+                    );
                 }
             }
             Protocol::InventoryContentPacket(packet) if packet.inventory_id == 0 => {
@@ -675,9 +675,35 @@ impl Inventory {
         requests.world_reset();
         // A world reset is not an acknowledgement of an earlier resend.
         let resync_requested = self.resync_requested;
+        // Preserve session-wide item registry names and durabilities across StartGame
+        // so packet reordering or world/dimension reloads never wipe non-block item names.
+        let names = std::mem::take(&mut self.names);
+        let max_durability = std::mem::take(&mut self.max_durability);
         *self = Self::default();
         self.requests = requests;
         self.resync_requested = resync_requested;
+        self.names = names;
+        self.max_durability = max_durability;
+    }
+
+    fn infer_item_names_from_recipes(&mut self) {
+        for recipe in &self.recipes {
+            if recipe.outputs.len() != 1 {
+                continue;
+            }
+            let out = &recipe.outputs[0];
+            let Ok(out_id) = i16::try_from(out.id) else {
+                continue;
+            };
+            if out_id == 0 || self.names.contains_key(&out_id) {
+                continue;
+            }
+            if let Some(inferred) = infer_vanilla_item_name_from_recipe_id(&recipe.recipe_id) {
+                self.names.insert(out_id, inferred.to_owned());
+            } else if let Some(block) = crate::registry::state(out.block_runtime_id) {
+                self.names.insert(out_id, block.name.clone());
+            }
+        }
     }
 
     fn replace(&mut self, stacks: &[Stack]) {
@@ -832,8 +858,8 @@ impl Inventory {
             .armor
             .iter()
             .filter_map(|slot| slot.as_ref())
-            .filter_map(|stack| self.names.get(&stack.id))
-            .map(|name| armor_defense_points(name))
+            .filter_map(|stack| self.item_name(stack.id))
+            .filter_map(|name| vanilla_item_by_name(name)?.defense)
             .sum();
         Some(points.min(20))
     }
@@ -1643,7 +1669,7 @@ impl Inventory {
         let norm = normalize_item_name(query);
         self.slots.iter().enumerate().find_map(|(idx, slot)| {
             let st = slot.as_ref()?;
-            let name = self.names.get(&st.id)?;
+            let name = self.stack_item_name(st)?;
             (normalize_item_name(name) == norm).then_some(idx)
         })
     }
@@ -1662,7 +1688,7 @@ impl Inventory {
                 .find(|&idx| {
                     self.slots[idx]
                         .as_ref()
-                        .and_then(|s| self.names.get(&s.id))
+                        .and_then(|s| self.item_name(s.id))
                         .is_some_and(|n| normalize_item_name(n) == norm)
                 })
                 .context("requested consumable not found in hotbar 0..8")?;
@@ -1673,7 +1699,7 @@ impl Inventory {
             .find(|&idx| {
                 self.slots[idx]
                     .as_ref()
-                    .and_then(|s| self.names.get(&s.id))
+                    .and_then(|s| self.item_name(s.id))
                     .is_some_and(|n| is_consumable_item_name(n))
             })
             .context("no edible food or consumable found in hotbar 0..8")?;
@@ -1681,7 +1707,16 @@ impl Inventory {
     }
 
     pub(crate) fn item_name(&self, id: i16) -> Option<&str> {
-        self.names.get(&id).map(String::as_str)
+        self.names
+            .get(&id)
+            .map(String::as_str)
+            .or_else(|| vanilla_item(id).map(|item| item.name.as_str()))
+    }
+
+    fn item_max_damage(&self, id: i16) -> Option<i32> {
+        self.max_durability.get(&id).copied().or_else(|| {
+            vanilla_item_by_name(self.item_name(id)?)?.max_damage
+        })
     }
 
     pub(crate) fn best_hotbar_weapon(&self) -> Option<u8> {
@@ -1714,7 +1749,7 @@ impl Inventory {
     pub(crate) fn item_json(&self, stack: &Stack) -> Value {
         json!({
             "runtime_id": stack.id,
-            "name": self.names.get(&stack.id).map(String::as_str),
+            "name": self.stack_item_name(stack),
             "block_name": crate::registry::state(stack.block_runtime_id).map(|b| b.name.as_str()),
             "count": stack.stack_size,
             "aux_value": stack.aux_value,
@@ -1741,7 +1776,7 @@ impl Inventory {
             Ok(None) => (Value::Null, "absent"),
             Err(_) => (Value::Null, "unsupported"),
         };
-        let max = self.max_durability.get(&stack.id).copied().map(i64::from);
+        let max = self.item_max_damage(stack.id).map(i64::from);
         let damage = nbt.get("Damage").and_then(Value::as_i64)
             .or_else(|| max.filter(|_| nbt_status != "unsupported").map(|_| 0));
         item["damage"] = json!(damage);
@@ -1939,7 +1974,7 @@ impl Inventory {
             }
         };
         let stack = self.slots.get(src_slot).and_then(Clone::clone).context("inventory slot is empty")?;
-        let item_name = self.names.get(&stack.id).map(String::as_str);
+        let item_name = self.stack_item_name(&stack);
 
         let resolved_target = match target {
             Some(t) => t,
@@ -2112,7 +2147,7 @@ impl Inventory {
 
         ensure!(self.ready && self.requests.is_ready() && !self.resync_requested, "inventory is not ready");
         let stack = self.slots.get(slot).and_then(Clone::clone).context("inventory slot is empty")?;
-        let item_name = self.names.get(&stack.id).map(String::as_str);
+        let item_name = self.stack_item_name(&stack);
         let target_armor = explicit_armor
             .or_else(|| item_name.and_then(infer_armor_slot))
             .context("cannot infer armor slot; specify armor_slot (head, torso, legs, feet)")?;
@@ -2342,14 +2377,12 @@ impl Inventory {
     fn output_item_name<'a>(&'a self, out: &StoredOutput) -> Option<&'a str> {
         i16::try_from(out.id)
             .ok()
-            .and_then(|k| self.names.get(&k).map(String::as_str))
+            .and_then(|id| self.item_name(id))
             .or_else(|| crate::registry::state(out.block_runtime_id).map(|b| b.name.as_str()))
     }
 
     fn stack_item_name<'a>(&'a self, st: &Stack) -> Option<&'a str> {
-        self.names
-            .get(&st.id)
-            .map(String::as_str)
+        self.item_name(st.id)
             .or_else(|| crate::registry::state(st.block_runtime_id).map(|b| b.name.as_str()))
     }
 
@@ -2996,6 +3029,66 @@ fn normalize_item_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn vanilla_item_set() -> &'static std::collections::HashSet<&'static str> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set = std::collections::HashSet::with_capacity(
+            bedrock::addon::vanilla::ids().items.len()
+                + bedrock::addon::vanilla::names::LEGACY_ITEM_NAMES.len(),
+        );
+        for &id in bedrock::addon::vanilla::ids().items {
+            set.insert(id);
+        }
+        for &id in &bedrock::addon::vanilla::names::LEGACY_ITEM_NAMES {
+            set.insert(id);
+        }
+        set
+    })
+}
+
+/// Infer a canonical vanilla `minecraft:<item>` name from a Bedrock `CraftingDataPacket`
+/// `recipe_unique_id` (e.g. `"minecraft:stick"`, `"minecraft:diamond_from_diamond_block"`,
+/// `"minecraft:iron_ingot_from_nuggets"`, `"minecraft:wooden_pickaxe"`), verified against
+/// the official Bedrock 1.26.70 vanilla item registry so non-item recipe suffixes are never emitted.
+fn infer_vanilla_item_name_from_recipe_id(recipe_id: &str) -> Option<&'static str> {
+    let trimmed = recipe_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .strip_prefix("minecraft:")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let set = vanilla_item_set();
+
+    let lookup = |candidate_bare: &str| -> Option<&'static str> {
+        if candidate_bare.is_empty() {
+            return None;
+        }
+        let full = format!("minecraft:{candidate_bare}");
+        set.get(full.as_str()).copied()
+    };
+
+    if let Some(found) = lookup(&bare) {
+        return Some(found);
+    }
+    for sep in ["_from_", "_using_", "_with_", "_in_", "_alt"] {
+        if let Some((prefix, _)) = bare.split_once(sep)
+            && let Some(found) = lookup(prefix)
+        {
+            return Some(found);
+        }
+    }
+    let stripped_digits = bare.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    if stripped_digits != bare
+        && let Some(found) = lookup(stripped_digits)
+    {
+        return Some(found);
+    }
+    None
+}
+
 fn ingredient_matches(kind: &StoredIngredientKind, item_name: &str) -> bool {
     let norm = normalize_item_name(item_name);
     match kind {
@@ -3217,7 +3310,7 @@ impl Inventory {
                 if let Some(q) = query_lc.as_deref()
                     && !q.is_empty()
                 {
-                    let item_name = self.names.get(&entry.id).map(String::as_str).unwrap_or("");
+                    let item_name = self.item_name(entry.id).unwrap_or("");
                     let block_name = crate::registry::state(entry.block_runtime_id)
                         .map(|b| b.name.as_str())
                         .unwrap_or("");
@@ -3238,7 +3331,7 @@ impl Inventory {
                     "category": entry.category,
                     "group_name": entry.group_name,
                     "runtime_id": entry.id,
-                    "name": self.names.get(&entry.id).map(String::as_str),
+                    "name": self.item_name(entry.id),
                     "block_name": crate::registry::state(entry.block_runtime_id).map(|b| b.name.as_str()),
                     "count": entry.stack_size,
                 })
@@ -3259,7 +3352,7 @@ impl Inventory {
         let q_short = q.strip_prefix("minecraft:").unwrap_or(&q);
         // 1. Exact item or block name match
         for entry in &self.creative_items {
-            let item_name = self.names.get(&entry.id).map(String::as_str).unwrap_or("");
+            let item_name = self.item_name(entry.id).unwrap_or("");
             let item_short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
             let block_name = crate::registry::state(entry.block_runtime_id)
                 .map(|b| b.name.as_str())
@@ -3275,7 +3368,7 @@ impl Inventory {
         }
         // 2. Substring fallback match
         for entry in &self.creative_items {
-            let item_name = self.names.get(&entry.id).map(String::as_str).unwrap_or("");
+            let item_name = self.item_name(entry.id).unwrap_or("");
             let block_name = crate::registry::state(entry.block_runtime_id)
                 .map(|b| b.name.as_str())
                 .unwrap_or("");
@@ -3303,14 +3396,7 @@ impl Inventory {
     }
 
     fn is_unstackable_creative_entry(&self, entry: &CreativeEntry) -> bool {
-        if self.max_durability.contains_key(&entry.id) {
-            return true;
-        }
-        let name = self
-            .names
-            .get(&entry.id)
-            .map(String::as_str)
-            .unwrap_or("");
+        let name = self.item_name(entry.id).unwrap_or("");
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
         short.ends_with("_sword")
             || short.ends_with("_pickaxe")
@@ -3357,14 +3443,16 @@ impl Inventory {
     }
 
     fn creative_max_stack(&self, entry: &CreativeEntry) -> u8 {
+        if self.max_durability.contains_key(&entry.id) {
+            return 1;
+        }
+        let name = self.item_name(entry.id).unwrap_or("");
+        if let Some(item) = vanilla_item_by_name(name) {
+            return item.max_stack;
+        }
         if self.is_unstackable_creative_entry(entry) {
             return 1;
         }
-        let name = self
-            .names
-            .get(&entry.id)
-            .map(String::as_str)
-            .unwrap_or("");
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
         if short == "bed" || short.ends_with("_bed") {
             return 1;
@@ -3485,7 +3573,7 @@ impl Inventory {
         let nbt = crate::subchunk::decode_item_nbt(&stack.user_data_buffer)
             .ok()
             .flatten();
-        let max_damage = self.max_durability.get(&stack.id).copied();
+        let max_damage = self.item_max_damage(stack.id);
         let damage = nbt
             .as_ref()
             .and_then(|v| v.get("Damage"))
@@ -3505,7 +3593,7 @@ impl Inventory {
             .map(ToOwned::to_owned);
         ItemSnapshot {
             runtime_id: stack.id,
-            name: self.names.get(&stack.id).map(String::as_str),
+            name: self.stack_item_name(stack),
             block_name: crate::registry::state(stack.block_runtime_id).map(|block| block.name.as_str()),
             count: stack.stack_size,
             damage,
@@ -4595,5 +4683,59 @@ mod tests {
         assert_eq!(inv.creative_slot_item(77, 0).unwrap()["count"], 1);
         assert!(inv.creative_slot_item(77, 9).is_none());
         assert!(!inv.resync_needed);
+    }
+
+    #[test]
+    fn infers_non_block_vanilla_items_from_recipes_and_preserves_names_on_world_reset() {
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:stick"),
+            Some("minecraft:stick")
+        );
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:stick_from_bamboo_item"),
+            Some("minecraft:stick")
+        );
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:diamond_from_diamond_block"),
+            Some("minecraft:diamond")
+        );
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:iron_ingot_from_iron_block"),
+            Some("minecraft:iron_ingot")
+        );
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:wooden_pickaxe"),
+            Some("minecraft:wooden_pickaxe")
+        );
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:diamond_chestplate"),
+            Some("minecraft:diamond_chestplate")
+        );
+        assert_eq!(
+            infer_vanilla_item_name_from_recipe_id("minecraft:not_a_real_item_xyz"),
+            None
+        );
+
+        let mut inv = Inventory::default();
+        inv.names.insert(318, "minecraft:stick".into());
+        inv.names.insert(306, "minecraft:diamond".into());
+        inv.reset_world();
+        assert_eq!(inv.item_name(318), Some("minecraft:stick"));
+        assert_eq!(inv.item_name(306), Some("minecraft:diamond"));
+    }
+
+    #[test]
+    fn v2259_inventory_resolves_armor_and_spears_without_item_components() {
+        let mut inv = Inventory::default();
+        let helmet = Stack { id: 754, stack_size: 1, ..empty_stack() };
+        inv.set_armor_slot(ArmorSlot::Head.index(), &helmet);
+
+        assert_eq!(inv.armor_points(), Some(2));
+        assert_eq!(inv.snapshot_item(&helmet).max_damage, Some(121));
+        assert_eq!(inv.item_name(860), Some("minecraft:diamond_spear"));
+        assert_eq!(inv.item_max_damage(860), Some(1560));
+        inv.names.insert(754, "custom:cap".into());
+        assert_eq!(inv.item_name(754), Some("custom:cap"));
+        assert_eq!(inv.armor_points(), Some(0));
     }
 }

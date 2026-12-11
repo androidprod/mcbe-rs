@@ -219,9 +219,10 @@ export function armorTextureInfo(
   if (clean === "elytra" && slot === "torso") {
     return { texture: "/mc-textures/models/armor/elytra.png", isLeather: false, isElytra: true };
   }
-  const match = /^(leather|chainmail|iron|golden|diamond|netherite|turtle)_(helmet|chestplate|leggings|boots)$/.exec(clean);
+  const match = /^(leather|chainmail|copper|iron|golden|diamond|netherite|turtle)_(helmet|chestplate|leggings|boots)$/.exec(clean);
   if (!match) return undefined;
-  const rawMat = match[1];
+  const [, rawMat, piece] = match;
+  if (piece !== { head: "helmet", torso: "chestplate", legs: "leggings", feet: "boots" }[slot]) return undefined;
   const material = ({ leather: "leather", chainmail: "chain", golden: "gold" } as Record<string, string>)[rawMat] ?? rawMat;
   const isLeggings = slot === "legs";
   return {

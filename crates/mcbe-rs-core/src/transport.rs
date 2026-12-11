@@ -529,8 +529,6 @@ impl XboxNetherNetTransport {
             let mut buf = vec![0u8; 65536];
             let mut wake = Instant::now() + MAX_IDLE;
             let mut ready_tx = Some(ready_tx);
-            let mut tx_log_count = 0u32;
-            let mut rx_log_count = 0u32;
 
             // Flush any initial ICE STUN probes immediately.
             while let Some(output) = sans_conn.poll() {
@@ -550,15 +548,9 @@ impl XboxNetherNetTransport {
                     biased;
                     cmd = cmd_rx.recv() => match cmd {
                         Some(SessionCmd::Send(data, reply)) => {
-                            let len = data.len();
-                            let head: Vec<u8> = data.iter().take(8).copied().collect();
                             let res = sans_conn
                                 .handle(ConnectionInput::Send(Channel::Reliable, data, Instant::now()))
                                 .map_err(|e| TransportLayerError::IOError(io::Error::other(e.to_string())));
-                            if tx_log_count < 6 {
-                                tx_log_count += 1;
-                                eprintln!("[nethernet-tx] reliable #{tx_log_count} ({len} bytes, head={head:02x?}) -> {:?}", res.as_ref().err());
-                            }
                             let _ = reply.send(res);
                         }
                         Some(SessionCmd::Signal(sig)) => {
@@ -616,11 +608,6 @@ impl XboxNetherNetTransport {
                             break 'drive;
                         }
                         SessionOutput::Message(Channel::Reliable, data) => {
-                            if rx_log_count < 6 {
-                                rx_log_count += 1;
-                                let head: Vec<u8> = data.iter().take(8).copied().collect();
-                                eprintln!("[nethernet-rx] reliable #{rx_log_count} ({} bytes, head={head:02x?})", data.len());
-                            }
                             if reliable_tx.send(Bytes::from(data)).await.is_err() {
                                 break 'drive;
                             }

@@ -5085,13 +5085,30 @@ impl Session {
                         )
                         .map(|h| h.packet_id)
                         .unwrap_or(0);
+                        if packet_id == 5
+                            && let Ok(info) = crate::lifecycle::decode_disconnect_tolerant(frame)
+                        {
+                            use bedrock::protocol::v712::packets::{DisconnectMessage, DisconnectPacket};
+                            use bedrock::protocol::v2259::enums::ConnectionFailReason;
+                            eprintln!(
+                                "[bedrock-session] Decoded DisconnectPacket via tolerant fallback (reason_code={}, message={:?})",
+                                info.reason_code, info.message
+                            );
+                            let msg = info.message.unwrap_or_else(|| format!("disconnect reason {}", info.reason_code));
+                            self.pending.push_back(Protocol::DisconnectPacket(Box::new(
+                                DisconnectPacket {
+                                    reason: ConnectionFailReason::Unknown,
+                                    message: Some(DisconnectMessage {
+                                        kick_message: msg.clone(),
+                                        filtered_message: msg,
+                                    }),
+                                },
+                            )));
+                            continue;
+                        }
                         if packet_id == 11 {
                             match decode_start_game_tolerant(frame) {
                                 Ok(pkt) => {
-                                    eprintln!(
-                                        "[bedrock-session] Decoded StartGamePacket via tolerant fallback (world={:?}, runtime_id={})",
-                                        pkt.level_name, pkt.target_runtime_id.0
-                                    );
                                     self.pending.push_back(Protocol::StartGamePacket(Box::new(pkt)));
                                     continue;
                                 }
@@ -7333,13 +7350,31 @@ fn decode_start_game_tolerant(
         <<Protocol as ProtoVersionTypes>::NetworkPermissions as ProtoCodec>::deserialize(&mut cur)
             .context("StartGame.network_permissions")?;
 
-    let tail_pos = cur.position() as usize;
-    let remaining = frame.len().saturating_sub(tail_pos);
-    if remaining > 0 {
-        let tail: Vec<u8> = frame[tail_pos..].iter().take(32).copied().collect();
-        eprintln!(
-            "[bedrock-session] StartGamePacket trailing {remaining} bytes ignored (head={tail:02x?})"
-        );
+    // Parse Bedrock 1.26.70 (V2259) trailing fields accurately:
+    // In real Bedrock 1.26.70 wire format, `ManagedChatJoinInfo.enabled` is a 1-byte `bool`
+    // (whereas bedrock-rs's generated struct expects `Option<bool>` = 2 bytes).
+    let mut server_join_information = None;
+    let mut server_id = String::new();
+    let mut scenario_id = String::new();
+    let mut world_id = String::new();
+    let mut owner_id = String::new();
+    let saved_pos = cur.position();
+    if let Ok((join_info, sid, scid, wid, oid)) = decode_start_game_v2259_tail(&mut cur) {
+        server_join_information = join_info;
+        server_id = sid;
+        scenario_id = scid;
+        world_id = wid;
+        owner_id = oid;
+    } else {
+        cur.set_position(saved_pos);
+        let tail_pos = cur.position() as usize;
+        let remaining = frame.len().saturating_sub(tail_pos);
+        if remaining > 0 {
+            let tail: Vec<u8> = frame[tail_pos..].iter().take(32).copied().collect();
+            eprintln!(
+                "[bedrock-session] StartGamePacket trailing {remaining} bytes ignored (head={tail:02x?})"
+            );
+        }
     }
 
     Ok(bedrock::protocol::v2259::packets::StartGamePacket {
@@ -7366,12 +7401,60 @@ fn decode_start_game_tolerant(
         server_enabled_client_side_generation,
         block_network_ids_are_hashes,
         network_permissions,
-        server_join_information: None,
-        server_id: String::new(),
-        scenario_id: String::new(),
-        world_id: String::new(),
-        owner_id: String::new(),
+        server_join_information,
+        server_id,
+        scenario_id,
+        world_id,
+        owner_id,
     })
+}
+
+fn decode_start_game_v2259_tail(
+    cur: &mut std::io::Cursor<&[u8]>,
+) -> Result<(
+    Option<bedrock::protocol::v2259::packets::ServerJoinInformation<Protocol>>,
+    String,
+    String,
+    String,
+    String,
+)> {
+    use bedrock::protocol::codec::ProtoCodec;
+    use bedrock::protocol::v2168::packets::{PresenceInfo, StoreEntryPointInfo};
+    use bedrock::protocol::v2259::packets::{ManagedChatJoinInfo, ServerJoinInformation};
+    use bedrock::protocol::ProtoVersionTypes;
+
+    let has_join_info = <bool as ProtoCodec>::deserialize(cur)?;
+    let server_join_information = if has_join_info {
+        let gathering_join_info =
+            <Option<<Protocol as ProtoVersionTypes>::GatheringsConfig> as ProtoCodec>::deserialize(
+                cur,
+            )?;
+        let store_entry_point_info =
+            <Option<StoreEntryPointInfo> as ProtoCodec>::deserialize(cur)?;
+        let presence_info = <Option<PresenceInfo> as ProtoCodec>::deserialize(cur)?;
+        let has_managed_chat = <bool as ProtoCodec>::deserialize(cur)?;
+        let managed_chat_join_info = if has_managed_chat {
+            let enabled = <bool as ProtoCodec>::deserialize(cur)?;
+            Some(ManagedChatJoinInfo {
+                enabled: Some(enabled),
+            })
+        } else {
+            None
+        };
+        Some(ServerJoinInformation {
+            gathering_join_info,
+            store_entry_point_info,
+            presence_info,
+            managed_chat_join_info,
+        })
+    } else {
+        None
+    };
+    let server_id = <String as ProtoCodec>::deserialize(cur)?;
+    let scenario_id = <String as ProtoCodec>::deserialize(cur)?;
+    let world_id = <String as ProtoCodec>::deserialize(cur)?;
+    let owner_id = <String as ProtoCodec>::deserialize(cur)?;
+    Ok((server_join_information, server_id, scenario_id, world_id, owner_id))
 }
 
 #[cfg(test)]
@@ -8880,5 +8963,25 @@ mod tests {
             "player failed to climb 1-block ledge diagonally: final state = {state:?}"
         );
         assert!(state.feet.2 > 1.5, "should keep sliding along Z while climbing: z={}", state.feet.2);
+    }
+
+    #[test]
+    fn decode_start_game_v2259_tail_parses_live_1_26_70_wire_bytes() {
+        // Exact 10-byte tail captured from a live Bedrock 1.26.70 (V2259) Friend World:
+        // server_join_information=Some(None, None, None, Some(enabled=true)), 4 empty strings.
+        let tail = [0x01u8, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let mut cur = std::io::Cursor::new(tail.as_slice());
+        let (join_info, server_id, scenario_id, world_id, owner_id) =
+            decode_start_game_v2259_tail(&mut cur).expect("decode live V2259 StartGame tail");
+        assert_eq!(cur.position() as usize, tail.len());
+        let join = join_info.expect("server_join_information present");
+        assert!(join.gathering_join_info.is_none());
+        assert!(join.store_entry_point_info.is_none());
+        assert!(join.presence_info.is_none());
+        assert_eq!(join.managed_chat_join_info.and_then(|m| m.enabled), Some(true));
+        assert!(server_id.is_empty());
+        assert!(scenario_id.is_empty());
+        assert!(world_id.is_empty());
+        assert!(owner_id.is_empty());
     }
 }

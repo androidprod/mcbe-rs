@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn new_cache_is_private_and_empty() {
         let (root, cache) = temp_cache();
-        assert!(cache.load("1.26.63").unwrap().is_none());
+        assert!(cache.load(mcbe_rs_core::GAME_VERSION).unwrap().is_none());
         assert_eq!(
             fs::metadata(&cache.directory).unwrap().permissions().mode() & 0o777,
             0o700
@@ -222,7 +222,7 @@ mod tests {
     fn symlink_cache_file_is_rejected() {
         let (root, cache) = temp_cache();
         std::os::unix::fs::symlink("account.lock", cache.file_path()).unwrap();
-        assert!(cache.load("1.26.63").is_err());
+        assert!(cache.load(mcbe_rs_core::GAME_VERSION).is_err());
         drop(cache);
         fs::remove_dir_all(root).unwrap();
     }

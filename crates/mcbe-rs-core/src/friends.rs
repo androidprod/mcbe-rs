@@ -865,7 +865,7 @@ mod tests {
                 "MemberCount": 2,
                 "MaxMemberCount": 8,
                 "version": "1.21.90",
-                "protocol": 2225,
+                "protocol": PROTOCOL_VERSION,
                 "TransportLayer": 2,
                 "Joinability": "joinable_by_friends",
                 "SupportedConnections": [
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(world.world_name, "Survival Friends");
         assert_eq!(world.player_count, 2);
         assert_eq!(world.max_players, 8);
-        assert_eq!(world.protocol, 2225);
+        assert_eq!(world.protocol, PROTOCOL_VERSION);
         assert_eq!(world.transport, FriendTransport::NetherNetXbox);
         assert_eq!(world.nethernet_id.as_deref(), Some("9876543210"));
         assert_eq!(world.pmsg_id, Some(pmsg));

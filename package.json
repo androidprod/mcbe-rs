@@ -9,6 +9,7 @@
     "prepare-textures": "node tools/prepare-webui-textures.mjs",
     "prepare-sounds": "node tools/prepare-vanilla-sounds.mjs",
     "prepare-blocks": "node tools/prepare-blocks.mjs",
+    "prepare-blocks-2259": "node tools/prepare-blocks.mjs --version=2259",
     "prepare-block-catalog": "node tools/generate-block-catalog.mjs",
     "prepare-entities": "node tools/prepare-entities.mjs",
     "prepare-actors": "node tools/generate-vanilla-pack-offline.mjs",
@@ -20,6 +21,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present"
   },
   "devDependencies": {
+    "prismarine-nbt": "2.8.0",
     "typescript": "^5.8.0"
   }
 }

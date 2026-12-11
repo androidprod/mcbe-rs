@@ -395,6 +395,11 @@ export function resolveBlockVisual(
   let textures: readonly [string, string, string] = materialDef?.textures ??
     (catalogSpec ? [catalogSpec[0], catalogSpec[1], catalogSpec[2]] : ["stone", "stone", "stone"]);
   const growth = properties?.growth;
+  const age = properties?.age;
+  if (shortName === "brittle_ice" && typeof age === "number" && Number.isInteger(age) && age >= 0 && age <= 3) {
+    const stem = `brittle_ice_${age}`;
+    textures = [stem, stem, stem];
+  }
   if (typeof growth === "number" && Number.isInteger(growth) && growth >= 0 && growth <= 7 &&
       ["wheat", "carrots", "potatoes", "beetroot"].includes(shortName)) {
     const stage = shortName === "wheat" ? growth : [0, 0, 1, 1, 2, 2, 2, 3][growth];
@@ -824,8 +829,7 @@ export function isCatalogBlockName(name: string | null | undefined): boolean {
 const ITEM_ICON_FIRST_RE = /(?:^bed$|_door|_bed|_sign|banner|cake|campfire|cauldron|brewing_stand|flower_pot|hopper|repeater|comparator|item_frame|candle)$/;
 
 /**
- * Resolve any inventory item or block name to a texture URL, supporting all 1,480
- * catalog blocks as well as `/mc-textures/items/` sprites.
+ * Resolve an inventory item or block to a catalog thumbnail or item sprite.
  */
 export function resolveAnyTexturePath(
   itemName: string | null | undefined,

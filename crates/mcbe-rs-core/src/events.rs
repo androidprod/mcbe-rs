@@ -234,14 +234,27 @@ impl EventCursor {
                 events.push(SessionEvent::CommandOutput {
                     request_id: output.origin_data.command_uuid.to_string(),
                     success_count: output.success_count,
-                    messages: output.output_messages.iter().map(|message| serde_json::json!({
-                        "message_id": message.message_id,
-                        "parameters": message.parameters,
-                    })).collect(),
+                    messages: output
+                        .output_messages
+                        .iter()
+                        .map(|message| {
+                            let mut obj = serde_json::json!({
+                                "message_id": message.message_id,
+                                "parameters": message.parameters,
+                            });
+                            if let Some(raw) = &message.raw_message {
+                                obj["raw_message"] = serde_json::json!(raw);
+                            }
+                            obj
+                        })
+                        .collect(),
                 });
             }
             Protocol::TextPacket(text) => {
                 events.push(SessionEvent::TextReceived(TextMessage::from_packet(text)));
+            }
+            Protocol::ChatPacket(chat) => {
+                events.push(SessionEvent::TextReceived(TextMessage::from_chat_packet(chat)));
             }
             Protocol::DisconnectPacket(disconnect) => {
                 events.push(SessionEvent::Disconnected(
@@ -902,5 +915,34 @@ mod tests {
                 id: Some("Chest".into()),
             }]
         );
+    }
+
+    #[test]
+    fn v2259_chat_packet_and_command_output_raw_message_emit_events() {
+        use bedrock::protocol::v2259::packets::{ChatPacket, SignedChat};
+
+        let mut cursor = EventCursor::new(initial());
+        let chat = Protocol::ChatPacket(Box::new(ChatPacket {
+            signed_chat: SignedChat {
+                key_id: "k1".into(),
+                sender_id: "s1".into(),
+                message_id: "m1".into(),
+                scan_text: "hello world".into(),
+                redacted_text: "hello *****".into(),
+                author_name: "Alex".into(),
+                signature: "sig".into(),
+            },
+            room_id: None,
+            formatting: None,
+        }));
+        let update = cursor.update(initial(), chat);
+        assert_eq!(update.events.len(), 1);
+        assert!(matches!(
+            &update.events[0],
+            SessionEvent::TextReceived(text)
+                if text.text == "hello *****"
+                    && text.source.as_deref() == Some("Alex")
+                    && text.filtered
+        ));
     }
 }

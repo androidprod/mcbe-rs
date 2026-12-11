@@ -1440,7 +1440,17 @@ mod tests {
             assert_eq!(player.feet.1, 67.0);
             assert!(player.on_ground);
         }
-        assert_eq!(crate::registry::state_count(), 23960);
+    }
+
+    #[test]
+    #[cfg(vanilla_registry_2259)]
+    fn v2259_palette_resolves_calcite_stairs_with_collision() {
+        let id = 905120385;
+        let block = crate::registry::state(id).expect("V2259 polished calcite stairs");
+        assert_eq!(crate::registry::state_count(), 25_047);
+        assert_eq!(block.name, "minecraft:polished_calcite_stairs");
+        assert_eq!(block.properties["minecraft:corner"], "none");
+        assert_eq!(crate::registry::boxes(block.shape).unwrap().len(), 2);
     }
 
     #[test]

@@ -135,6 +135,27 @@ impl TextMessage {
             filtered: packet.filtered_message.is_some(),
         }
     }
+
+    /// Convert a V2259 signed/managed `ChatPacket` (id=361) into a unified [`TextMessage`].
+    pub(crate) fn from_chat_packet(packet: &bedrock::protocol::v2259::packets::ChatPacket) -> Self {
+        let sc = &packet.signed_chat;
+        let filtered = !sc.redacted_text.is_empty() && sc.redacted_text != sc.scan_text;
+        let text = if !sc.redacted_text.is_empty() {
+            sc.redacted_text.clone()
+        } else {
+            sc.scan_text.clone()
+        };
+        let source = (!sc.author_name.is_empty()).then(|| sc.author_name.clone());
+        Self {
+            kind: TextKind::Chat,
+            source,
+            received_by: None,
+            text,
+            parameters: Vec::new(),
+            localize: false,
+            filtered,
+        }
+    }
 }
 
 /// Fixed at login; frontends cannot supply another sender for each message.

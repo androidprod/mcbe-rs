@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -11,6 +12,22 @@ const vite = await createServer({
 after(() => vite.close());
 const { resolveBlockVisual, resolveAnyTexturePath } = await vite.ssrLoadModule("/src/lib/mc/blockVisuals.ts");
 const { VoxelWorld } = await vite.ssrLoadModule("/src/lib/mc/world.ts");
+const { armorTextureInfo } = await vite.ssrLoadModule("/src/lib/mc/actorSkins.ts");
+
+test("V2259 block variants, spears and copper armor use packaged textures", () => {
+  const ice = resolveBlockVisual("minecraft:brittle_ice", { age: 3 });
+  assert.equal(ice.faceTextures[0], "brittle_ice_3");
+  assert.equal(resolveBlockVisual("minecraft:chiseled_soulshale").textures[1], "chiseled_soulshale");
+  const spear = resolveAnyTexturePath("minecraft:diamond_spear");
+  assert.equal(spear, "/mc-textures/items/spear/diamond_spear.png");
+  const armor = armorTextureInfo("minecraft:copper_leggings", "legs")?.texture;
+  assert.equal(armor, "/mc-textures/models/armor/copper_2.png");
+  for (const app of ["mcbe-rs-webui", "mcbe-rs-desktop"]) {
+    for (const path of [spear, armor, `/mc-textures/blocks/${ice.faceTextures[0]}.png`]) {
+      assert.ok(existsSync(new URL(`../../../apps/${app}/public${path}`, import.meta.url)), path);
+    }
+  }
+});
 
 test("blue wool retains its dye colour in the world and inventory", () => {
   assert.equal(resolveBlockVisual("minecraft:blue_wool").textures[1], "wool_colored_blue");

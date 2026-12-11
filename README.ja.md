@@ -96,15 +96,18 @@ OBS 向けの配信サーバー（`http://127.0.0.1:8788`）を同時に起動�
 
 ## WebUI とバニラアセットの準備
 
-WebUI は Bedrock 1.26.60 の [バニラリソースパック](https://github.com/YozakuraStudios/MCBVanillaResourcePack) から抽出したテクスチャとエンティティモデルを使用します。WebUI をビルドする前に準備スクリプトを実行してください。
+V2259 のブロック状態 25,047 件とアイテム ID 2,109 件を同梱しています。WebUI は Bedrock 1.26.70 の [バニラリソースパック](https://github.com/YozakuraStudios/MCBVanillaResourcePack) から抽出したテクスチャとエンティティモデルを使用します。WebUI をビルドする前に準備スクリプトを実行してください。
 
 ```sh
 npm install
 npm run prepare-vanilla-packs
+npm run prepare-block-catalog
 npm run build:webui
 ```
 
 フロントエンド開発時は `mcbe-rs-api` を起動した状態で `npm run dev:webui` を実行します。手元に展開済みのリソースパックを使う場合は環境変数 `MCBE_RESOURCE_PACK_DIR` を指定してください。
+
+Rust 側のブロック・アイテム表を再生成するには `npm run prepare-blocks-2259` を実行します。1.26.70 のデータに物理情報がない箇所には、1.26.60 の同じ状態または同等の形状を使用します。
 
 準備スクリプトで取得するバニラアセットの権利は Mojang / Microsoft に帰属します。アセットを同梱したビルドを再配布する場合は利用規約を確認してください。
 

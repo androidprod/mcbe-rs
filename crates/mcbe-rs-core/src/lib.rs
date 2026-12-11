@@ -456,15 +456,49 @@ async fn next_packet(
     connection: &mut transport::BedrockConnection,
     pending: &mut VecDeque<Protocol>,
 ) -> Result<Protocol> {
+    use bedrock::protocol::codec::{PacketHeader, ProtoCodec};
     loop {
         if let Some(packet) = pending.pop_front() {
             return Ok(packet);
         }
-        match connection.recv().await {
-            Ok(batch) => pending.extend(batch),
+        let raw_batch = match connection.recv_batch().await {
+            Ok(batch) => batch,
             Err(err) => {
-                eprintln!("[bedrock-login] connection.recv() error during login: {err:?}");
+                eprintln!("[bedrock-login] connection.recv_batch() error during login: {err:?}");
                 return Err(err).context("receiving login packets");
+            }
+        };
+        let frames = bedrock::network::codec::split_batch(&raw_batch)
+            .context("splitting login packet batch")?;
+        for frame in frames {
+            match bedrock::network::codec::decode_packet::<Protocol>(
+                frame,
+                bedrock::network::codec::UnreadBytes::Warn,
+            ) {
+                Ok((_, pkt)) => pending.push_back(pkt),
+                Err(err) => {
+                    let packet_id =
+                        PacketHeader::deserialize(&mut std::io::Cursor::new(frame))
+                            .map(|h| h.packet_id)
+                            .unwrap_or(0);
+                    if packet_id == 5
+                        && let Ok(info) = crate::lifecycle::decode_disconnect_tolerant(frame)
+                    {
+                        eprintln!(
+                            "[bedrock-login] Received DisconnectPacket (reason_code={}, message={:?})",
+                            info.reason_code, info.message
+                        );
+                        bail!(
+                            "server disconnected during login (reason {}): {:?}",
+                            info.reason_code,
+                            info.message
+                        );
+                    }
+                    eprintln!(
+                        "[bedrock-login] packet decode error (id={packet_id}): {err:?}"
+                    );
+                    return Err(err).context("decoding login packet");
+                }
             }
         }
     }
@@ -487,7 +521,7 @@ mod tests {
     #[test]
     fn online_identity_uses_token_envelope() {
         let key = ClientIdentity::generate_key();
-        let client_data = ClientData::offline("1.26.63", "127.0.0.1:19132", "Alex");
+        let client_data = ClientData::offline(GAME_VERSION, "127.0.0.1:19132", "Alex");
         let auth = AuthData {
             auth_type: AuthType::Online,
             auth_payload: AuthPayload::Token("sample.token.value".to_owned()),
@@ -501,7 +535,7 @@ mod tests {
     #[test]
     fn modern_online_request_keeps_signed_data_and_omits_certificate() {
         let key = ClientIdentity::generate_key();
-        let client_data = ClientData::offline("1.26.63", "127.0.0.1:19132", "Alex");
+        let client_data = ClientData::offline(GAME_VERSION, "127.0.0.1:19132", "Alex");
         let auth = AuthData {
             auth_type: AuthType::Online,
             auth_payload: AuthPayload::Token("sample.token.value".to_owned()),
@@ -525,7 +559,7 @@ mod tests {
     #[test]
     fn signaling_and_login_use_the_same_public_key() {
         let key = ClientIdentity::generate_key();
-        let client_data = ClientData::offline("1.26.63", "127.0.0.1:19132", "Alex");
+        let client_data = ClientData::offline(GAME_VERSION, "127.0.0.1:19132", "Alex");
         let identity = ClientIdentity::offline(key, "Alex", &client_data).unwrap();
         let signaling = signaling_identity(&identity).unwrap();
         assert_eq!(
@@ -538,12 +572,12 @@ mod tests {
     fn http_login_metadata_uses_selected_server_and_stable_device() {
         let device_id = Uuid::new_v4();
         let mut options = ConnectOptions::new("127.0.0.1:19132".parse().unwrap(), "Alex");
-        options.game_version = "1.26.63".into();
+        options.game_version = GAME_VERSION.into();
         options.device_id = Some(device_id);
         let data = client_data(&options, "Alex");
         data.validate().unwrap();
         assert_eq!(data.server_address, "http://127.0.0.1:19132:19132");
-        assert_eq!(data.game_version, "1.26.63");
+        assert_eq!(data.game_version, GAME_VERSION);
         assert_eq!(data.device_id, device_id.simple().to_string());
         assert_eq!(data.self_signed_id, device_id.to_string());
     }
