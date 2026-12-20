@@ -6,4 +6,4 @@ node_modules
 /apps/mcbe-rs-webui/dist/vanilla-packs/
 /bedrock_server/
 /.local/
-/data/
+/data/*
