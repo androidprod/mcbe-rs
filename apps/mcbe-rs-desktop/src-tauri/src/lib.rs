@@ -13,6 +13,10 @@ pub fn run() {
             commands::execute_command,
             commands::get_terrain,
             commands::get_block_state,
+            commands::ms_auth_status,
+            commands::ms_auth_start,
+            commands::ms_auth_cancel,
+            commands::ms_auth_sign_out,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

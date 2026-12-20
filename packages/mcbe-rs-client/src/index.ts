@@ -240,6 +240,15 @@ export interface SetSkinPayload {
   reconnect_if_connected?: boolean;
 }
 
+export interface MicrosoftAuthStatus {
+  signed_in: boolean;
+  gamertag?: string | null;
+  state: "idle" | "pending" | "completed" | "error";
+  verification_uri?: string | null;
+  user_code?: string | null;
+  error?: string | null;
+}
+
 export interface McbeClient {
   readonly mode: "tauri" | "websocket";
   getStatus(): Promise<StatusPayload>;
@@ -252,6 +261,10 @@ export interface McbeClient {
   getSkin?(): Promise<CustomSkinInfo | null>;
   setSkin?(skin: SetSkinPayload): Promise<CustomSkinInfo>;
   resetSkin?(): Promise<CustomSkinInfo>;
+  getMicrosoftAuthStatus?(): Promise<MicrosoftAuthStatus | null>;
+  startMicrosoftSignIn?(): Promise<MicrosoftAuthStatus>;
+  cancelMicrosoftSignIn?(): Promise<MicrosoftAuthStatus>;
+  signOutMicrosoft?(): Promise<MicrosoftAuthStatus>;
   subscribeEvents(handler: (event: SessionEventDto) => void): () => void;
   configureSession?(config: SessionConfig): Promise<void>;
   dispose?(): void;
@@ -565,6 +578,28 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
         method: "DELETE",
       })) as CustomSkinInfo;
     },
+    async getMicrosoftAuthStatus() {
+      try {
+        return (await callHttp("/auth/microsoft/status")) as MicrosoftAuthStatus;
+      } catch {
+        return null;
+      }
+    },
+    async startMicrosoftSignIn() {
+      return (await callHttp("/auth/microsoft/start", {
+        method: "POST",
+      })) as MicrosoftAuthStatus;
+    },
+    async cancelMicrosoftSignIn() {
+      return (await callHttp("/auth/microsoft/cancel", {
+        method: "POST",
+      })) as MicrosoftAuthStatus;
+    },
+    async signOutMicrosoft() {
+      return (await callHttp("/auth/microsoft", {
+        method: "DELETE",
+      })) as MicrosoftAuthStatus;
+    },
     subscribeEvents(handler) {
       listeners.add(handler);
       return () => {
@@ -631,6 +666,26 @@ export function createTauriClient(): McbeClient {
     async getBlockState(id: number) {
       const { invoke } = await getTauriCore();
       return invoke<BlockStatePayload | null>("get_block_state", { id });
+    },
+    async getMicrosoftAuthStatus() {
+      try {
+        const { invoke } = await getTauriCore();
+        return await invoke<MicrosoftAuthStatus>("ms_auth_status");
+      } catch {
+        return null;
+      }
+    },
+    async startMicrosoftSignIn() {
+      const { invoke } = await getTauriCore();
+      return invoke<MicrosoftAuthStatus>("ms_auth_start");
+    },
+    async cancelMicrosoftSignIn() {
+      const { invoke } = await getTauriCore();
+      return invoke<MicrosoftAuthStatus>("ms_auth_cancel");
+    },
+    async signOutMicrosoft() {
+      const { invoke } = await getTauriCore();
+      return invoke<MicrosoftAuthStatus>("ms_auth_sign_out");
     },
     subscribeEvents(handler) {
       listeners.add(handler);

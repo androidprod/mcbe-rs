@@ -645,6 +645,256 @@ impl XboxNetherNetTransport {
             _guard: guard,
         })
     }
+
+    /// Establish a NetherNet WebRTC/SCTP session over LAN UDP signaling (`LanSignaling`),
+    /// optionally attaching Bedrock 1.26+ `a=identity:` with a real Minecraft multiplayer token.
+    pub async fn connect_lan(
+        lan: Arc<nethernet_tokio::LanSignaling>,
+        remote_network_id: String,
+        sdp_auth: Option<(&p384::ecdsa::SigningKey, &str)>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let udp = Arc::new(
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .context("binding local UDP socket for LAN NetherNet")?,
+        );
+        let port = udp.local_addr()?.port();
+        let primary = local_advertisable_ipv4();
+        let bound_addr = SocketAddr::new(primary, port);
+        let advertised = if primary.is_loopback() {
+            vec![primary]
+        } else {
+            vec![primary, IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        };
+
+        let (mut sans_session, description) =
+            SansSession::with_advertised(bound_addr, &advertised, true, Instant::now())
+                .map_err(|e| anyhow!("creating LAN NetherNet session: {e}"))?;
+        sans_session.set_establish_deadline(timeout);
+
+        let mut conn_id_bytes = [0u8; 8];
+        rand::rng().fill_bytes(&mut conn_id_bytes);
+        let connection_id = u64::from_le_bytes(conn_id_bytes);
+
+        let (mut sans_conn, signals) = SansConnection::connect(
+            sans_session,
+            description,
+            connection_id,
+            remote_network_id.clone(),
+            IceMode::Trickle,
+        );
+
+        let mut signals_iter = signals.into_iter();
+        let offer = signals_iter
+            .next()
+            .ok_or_else(|| anyhow!("LAN NetherNet Connection::connect produced no offer"))?;
+
+        let offer_data = match sdp_auth {
+            Some((signing_key, token)) => {
+                augment_sdp_with_multiplayer_token(&offer.data, signing_key, token)?
+            }
+            None => offer.data,
+        };
+        let signed_offer = Signal::offer(connection_id, offer_data, remote_network_id.clone());
+
+        let mut sig_stream = lan.signals();
+        eprintln!(
+            "[friend-join] [LAN 3/4] Sending CONNECTREQUEST (signed={}, conn_id={connection_id}) + {} candidates...",
+            sdp_auth.is_some(),
+            signals_iter.len()
+        );
+        lan.signal(signed_offer)
+            .await
+            .map_err(|e| anyhow!("sending LAN CONNECTREQUEST: {e}"))?;
+        for cand in signals_iter {
+            lan.signal(cand)
+                .await
+                .map_err(|e| anyhow!("sending LAN CANDIDATEADD: {e}"))?;
+        }
+
+        let mut got_answer = false;
+        while !got_answer {
+            let sig = tokio::time::timeout_at(deadline, sig_stream.next())
+                .await
+                .context("timed out waiting for LAN host CONNECTRESPONSE")?
+                .ok_or_else(|| anyhow!("LAN signaling stream closed before CONNECTRESPONSE"))?;
+
+            if sig.connection_id != connection_id {
+                continue;
+            }
+            match sig.signal_type {
+                SignalType::Answer => {
+                    eprintln!("[friend-join] [LAN 3/4] Received CONNECTRESPONSE from LAN host!");
+                    sans_conn
+                        .handle(ConnectionInput::Signal(sig, Instant::now()))
+                        .map_err(|e| anyhow!("applying LAN CONNECTRESPONSE: {e}"))?;
+                    got_answer = true;
+                }
+                SignalType::Candidate => {
+                    eprintln!("[friend-join] [LAN 3/4] Received remote CANDIDATEADD (pre-answer)");
+                    let _ = sans_conn.handle(ConnectionInput::Signal(sig, Instant::now()));
+                }
+                SignalType::Error => {
+                    eprintln!("[friend-join] [LAN 3/4] Received CONNECTERROR: {}", sig.data);
+                    bail!("LAN host rejected NetherNet connection: error {}", sig.data);
+                }
+                SignalType::Offer => {}
+            }
+        }
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCmd>();
+        let (reliable_tx, reliable_rx) = mpsc::channel::<Bytes>(PACKET_CHANNEL_CAPACITY);
+        let (ready_tx, ready_rx) = oneshot::channel::<SocketAddr>();
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let sig_cmd_tx = cmd_tx.clone();
+        let sig_closed = closed.clone();
+        let lan_keepalive = lan.clone();
+        let ws_task = tokio::spawn(async move {
+            let _keep = lan_keepalive;
+            while let Some(sig) = sig_stream.next().await {
+                if sig_closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                if sig.connection_id == connection_id
+                    && sig.signal_type == SignalType::Candidate
+                    && sig_cmd_tx.send(SessionCmd::Signal(sig)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let task_closed = closed.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            let mut wake = Instant::now() + MAX_IDLE;
+            let mut ready_tx = Some(ready_tx);
+
+            // Flush initial ICE checks queued by applying CONNECTRESPONSE.
+            while let Some(output) = sans_conn.poll() {
+                match output {
+                    SessionOutput::Send(data, to) => {
+                        let _ = udp.send_to(&data, to).await;
+                    }
+                    SessionOutput::Wait(wait) => {
+                        wake = Instant::now() + wait.min(MAX_IDLE);
+                    }
+                    _ => {}
+                }
+            }
+
+            'drive: loop {
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(SessionCmd::Send(data, reply)) => {
+                            let res = sans_conn
+                                .handle(ConnectionInput::Send(
+                                    Channel::Reliable,
+                                    data,
+                                    Instant::now(),
+                                ))
+                                .map_err(|e| {
+                                    TransportLayerError::IOError(io::Error::other(e.to_string()))
+                                });
+                            let _ = reply.send(res);
+                        }
+                        Some(SessionCmd::Signal(sig)) => {
+                            let _ = sans_conn.handle(ConnectionInput::Signal(sig, Instant::now()));
+                        }
+                        Some(SessionCmd::Close) | None => {
+                            break 'drive;
+                        }
+                    },
+                    received = udp.recv_from(&mut buf) => match received {
+                        Ok((n, from)) => {
+                            let now = Instant::now();
+                            let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+                            let _ = sans_conn.handle(ConnectionInput::Packet(
+                                buf[..n].into(),
+                                from,
+                                now,
+                            ));
+                            for _ in 0..15 {
+                                match udp.try_recv_from(&mut buf) {
+                                    Ok((m, src)) => {
+                                        let src = SocketAddr::new(src.ip().to_canonical(), src.port());
+                                        let _ = sans_conn.handle(ConnectionInput::Packet(
+                                            buf[..m].into(),
+                                            src,
+                                            now,
+                                        ));
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(_) => break 'drive,
+                    },
+                    _ = tokio::time::sleep_until(wake.into()) => {
+                        let _ = sans_conn.handle(ConnectionInput::Timeout(Instant::now()));
+                    }
+                }
+
+                while let Some(output) = sans_conn.poll() {
+                    match output {
+                        SessionOutput::Send(data, to) => {
+                            let _ = udp.send_to(&data, to).await;
+                        }
+                        SessionOutput::Event(SessionEvent::Ready) => {
+                            let remote = sans_conn
+                                .remote_addr()
+                                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(remote);
+                            }
+                        }
+                        SessionOutput::Event(SessionEvent::Failed) => {
+                            eprintln!("[nethernet-lan] SessionEvent::Failed — closing transport");
+                            break 'drive;
+                        }
+                        SessionOutput::Message(Channel::Reliable, data) => {
+                            if reliable_tx.send(Bytes::from(data)).await.is_err() {
+                                break 'drive;
+                            }
+                        }
+                        SessionOutput::Message(Channel::Unreliable, _) => {}
+                        SessionOutput::Wait(wait) => {
+                            wake = Instant::now() + wait.min(MAX_IDLE);
+                        }
+                    }
+                }
+            }
+
+            task_closed.store(true, Ordering::SeqCst);
+        });
+
+        let guard = Arc::new(TaskGuard {
+            closed: closed.clone(),
+            task,
+            ws_task: Some(ws_task),
+            rta_task: None,
+        });
+
+        eprintln!("[friend-join] [LAN 4/4] Waiting for ICE/DTLS/SCTP data channel ready...");
+        let remote_addr = tokio::time::timeout_at(deadline, ready_rx)
+            .await
+            .context("LAN NetherNet ICE/DTLS/SCTP handshake timed out")?
+            .map_err(|_| anyhow!("LAN NetherNet session closed before becoming ready"))?;
+        eprintln!("[friend-join] [LAN 4/4] ICE/DTLS/SCTP ready (remote={remote_addr})!");
+
+        Ok(Self {
+            cmd_tx,
+            reliable_rx,
+            remote_addr,
+            closed,
+            _guard: guard,
+        })
+    }
 }
 
 /// Unified transport backing [`BedrockConnection`].

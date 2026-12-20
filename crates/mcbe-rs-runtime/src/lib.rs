@@ -1,5 +1,8 @@
 //! Session runtime owner shared by API server, CLI, and Tauri desktop frontends.
 
+pub mod ms_auth;
+pub use ms_auth::MicrosoftAuthManager;
+
 use anyhow::{Context, Result, bail};
 use mcbe_rs_core::events::SessionEvent;
 use mcbe_rs_core::{
@@ -1385,8 +1388,26 @@ async fn login_to(target: &ConnectTarget, login: &Login) -> Result<Session> {
             );
             match (login, needs_online) {
                 (Login::Offline(name), false) => {
-                    // For LAN/Direct friend worlds in offline mode, still try online account if
-                    // available, otherwise fall back to offline identity cleanly.
+                    // For LAN/Direct friend worlds in offline mode, still try the cached online
+                    // Microsoft account if available so official Bedrock hosts accept the join;
+                    // otherwise fall back to offline identity cleanly.
+                    if let Ok(mut store) = mcbe_rs_core::storage::open_default_store()
+                        && let Ok(Some((mut services, id))) = mcbe_rs_core::storage::load_account(
+                            store.as_mut(),
+                            mcbe_rs_core::GAME_VERSION,
+                        )
+                    {
+                        let mut opts = ConnectOptions::new(placeholder, "");
+                        opts.device_id = Some(id);
+                        let connected = mcbe_rs_core::connect_friend_world(
+                            friend_target,
+                            &opts,
+                            Some(&mut services),
+                        )
+                        .await;
+                        let _ = mcbe_rs_core::storage::save_account(store.as_mut(), &services, id);
+                        return connected;
+                    }
                     let opts = ConnectOptions::new(placeholder, name);
                     mcbe_rs_core::connect_friend_world(friend_target, &opts, None).await
                 }
@@ -1448,7 +1469,17 @@ async fn discover_friend_worlds(
 
     if include_lan {
         if let Ok(lan_worlds) = mcbe_rs_core::list_lan_worlds(lan_timeout).await {
-            worlds.extend(lan_worlds);
+            for lan in lan_worlds {
+                let duplicate_xbox = lan.nethernet_id.as_deref().is_some_and(|id| {
+                    worlds.iter().any(|w| {
+                        w.nethernet_id.as_deref() == Some(id)
+                            && w.transport == mcbe_rs_core::FriendTransport::NetherNetXbox
+                    })
+                });
+                if !duplicate_xbox {
+                    worlds.push(lan);
+                }
+            }
         }
     }
 

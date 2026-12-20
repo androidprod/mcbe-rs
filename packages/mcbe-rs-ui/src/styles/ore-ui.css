@@ -2009,3 +2009,191 @@ body,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Microsoft Account Device-Code Auth Dialog (Ore UI native surface language) */
+.ore-auth-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ore-auth-status {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--ore-surface-dark);
+  border: 2px solid var(--ore-border-outer);
+  box-shadow:
+    inset 0 2px 0 rgba(0, 0, 0, 0.45),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+  font-size: 13px;
+}
+
+.ore-auth-status__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ore-auth-status__dot {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  border: 1px solid var(--ore-border-outer);
+  background: #6b7280;
+}
+
+.ore-auth-status__dot[data-state="signed_in"] {
+  background: var(--ore-xp);
+  box-shadow: 0 0 6px rgba(128, 255, 32, 0.55);
+}
+
+.ore-auth-status__dot[data-state="pending"] {
+  background: #f5c542;
+  animation: ore-auth-pulse 2.4s ease-in-out infinite;
+}
+
+.ore-auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  background: linear-gradient(180deg, #252628 0%, #1b1c1e 100%);
+  border: 2px solid var(--ore-border-outer);
+  border-top: 3px solid var(--ore-primary-bevel-light);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -3px 0 rgba(0, 0, 0, 0.5);
+}
+
+.ore-auth-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ore-text-muted);
+}
+
+.ore-auth-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ore-text);
+}
+
+.ore-auth-step {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ore-auth-step__num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  font-family: var(--ore-font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: #ffffff;
+  background: var(--ore-primary);
+  border: 1px solid var(--ore-border-outer);
+  box-shadow: inset 0 1px 0 var(--ore-primary-bevel-light);
+}
+
+.ore-auth-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  background: var(--ore-surface-inset);
+  border: 2px solid var(--ore-border-outer);
+  box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.55);
+  color: #8ee66b;
+  font-family: var(--ore-font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  word-break: break-all;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ore-auth-link:hover {
+  background: #1c1e20;
+  border-color: var(--ore-primary-bevel-light);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ore-auth-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--ore-surface-inset);
+  border: 2px solid var(--ore-border-outer);
+  box-shadow:
+    inset 0 2px 0 rgba(0, 0, 0, 0.65),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.ore-auth-code {
+  font-family: var(--ore-font-mono);
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: #ffffff;
+  text-shadow: 0 2px 0 rgba(0, 0, 0, 0.85);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ore-auth-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ore-text-muted);
+}
+
+.ore-auth-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ore-auth-notice {
+  padding: 9px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  background: var(--ore-surface-inset);
+  border: 2px solid var(--ore-border-outer);
+  word-break: break-word;
+}
+
+.ore-auth-notice--success {
+  border-left: 4px solid var(--ore-primary-bevel-light);
+  color: #a7f396;
+}
+
+.ore-auth-notice--error {
+  border-left: 4px solid var(--ore-danger-bevel-light);
+  color: #fca5a5;
+}
+
+@keyframes ore-auth-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}

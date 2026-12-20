@@ -1,0 +1,49 @@
+# Default configuration for mcbe-rs-ai
+# Auth tokens must NOT be written here in plaintext.
+# Set the MCBE_API_TOKEN environment variable (or MCBE_API_TOKEN_FILE) instead.
+
+agent:
+  name: bedrock-ai
+  mode: autonomous
+  tick_interval_ms: 500
+  observation_interval_ms: 1000
+
+minecraft:
+  api_url: ws://127.0.0.1:8787/ws
+  auth_token_env: MCBE_API_TOKEN
+  reconnect: true
+  reconnect_interval_seconds: 5
+
+llm:
+  enabled: true
+  provider: llama_cpp
+  base_url: http://127.0.0.1:8081/v1
+  model: local-3b
+  timeout_seconds: 90
+  temperature: 0.4
+  max_tokens: 700
+
+system0:
+  enabled: true
+  emergency_stop: true
+  max_action_duration_ms: 1000
+  max_concurrent_actions: 1
+  stop_on_disconnect: true
+
+system1:
+  policy: rule_based
+  enabled: true
+
+system2:
+  enabled: true
+  goal_generation: true
+  reflection: true
+  reflection_interval_seconds: 1800
+
+memory:
+  database: ./data/bedrock-ai/memory.db
+  checkpoint_interval_seconds: 30
+
+logging:
+  level: info
+  directory: ./data/bedrock-ai/logs

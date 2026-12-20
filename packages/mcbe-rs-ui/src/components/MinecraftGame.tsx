@@ -6,7 +6,7 @@ import {
   useState,
 } from "react";
 import * as THREE from "three";
-import type { McbeClient } from "@mcbe-rs/client";
+import type { McbeClient, MicrosoftAuthStatus } from "@mcbe-rs/client";
 import type {
   Command,
   CreativeTakeResult,
@@ -298,6 +298,10 @@ export function MinecraftGame({
   const [pendingForm, setPendingForm] = useState<PendingModalForm | null>(null);
   const manualUiUntilRef = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [msAuthOpen, setMsAuthOpen] = useState(false);
+  const [msAuthStatus, setMsAuthStatus] = useState<MicrosoftAuthStatus | null>(null);
+  const [msAuthBusy, setMsAuthBusy] = useState(false);
+  const [msAuthCopied, setMsAuthCopied] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
 
   const [initialSettings] = useState(() => loadUiSettings());
@@ -396,6 +400,7 @@ export function MinecraftGame({
     pauseOpen ||
     invOpen ||
     settingsOpen ||
+    msAuthOpen ||
     chatOpen ||
     Boolean(manualContainerOpen && status?.open_container?.open) ||
     Boolean(pendingForm);
@@ -476,6 +481,66 @@ export function MinecraftGame({
   const [friendWorlds, setFriendWorlds] = useState<FriendWorldDto[]>([]);
   const [friendsXboxError, setFriendsXboxError] = useState<string | null>(null);
 
+  const refreshMsAuthStatus = useCallback(async () => {
+    if (!client.getMicrosoftAuthStatus) return;
+    const st = await client.getMicrosoftAuthStatus();
+    if (st) setMsAuthStatus(st);
+  }, [client]);
+
+  useEffect(() => {
+    void refreshMsAuthStatus();
+  }, [refreshMsAuthStatus]);
+
+  const handleStartMsSignIn = useCallback(async () => {
+    if (!client.startMicrosoftSignIn) return;
+    setMsAuthBusy(true);
+    setMsAuthCopied(false);
+    try {
+      const st = await client.startMicrosoftSignIn();
+      setMsAuthStatus(st);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Microsoft サインインの開始に失敗しました";
+      setMsAuthStatus((prev) => ({
+        signed_in: prev?.signed_in ?? false,
+        gamertag: prev?.gamertag ?? null,
+        state: "error",
+        error: msg,
+      }));
+    } finally {
+      setMsAuthBusy(false);
+    }
+  }, [client]);
+
+  const handleCancelMsSignIn = useCallback(async () => {
+    if (!client.cancelMicrosoftSignIn) return;
+    setMsAuthBusy(true);
+    try {
+      const st = await client.cancelMicrosoftSignIn();
+      setMsAuthStatus(st);
+    } finally {
+      setMsAuthBusy(false);
+    }
+  }, [client]);
+
+  const handleSignOutMs = useCallback(async () => {
+    if (!client.signOutMicrosoft) return;
+    setMsAuthBusy(true);
+    try {
+      const st = await client.signOutMicrosoft();
+      setMsAuthStatus(st);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "サインアウトに失敗しました";
+      setMsAuthStatus((prev) => ({
+        signed_in: prev?.signed_in ?? false,
+        gamertag: prev?.gamertag ?? null,
+        state: "error",
+        error: msg,
+      }));
+    } finally {
+      setMsAuthBusy(false);
+    }
+  }, [client]);
+
   const refreshFriendWorlds = useCallback(async () => {
     setFriendsLoading(true);
     setFriendsXboxError(null);
@@ -495,6 +560,20 @@ export function MinecraftGame({
       setFriendsLoading(false);
     }
   }, [client]);
+
+  useEffect(() => {
+    if (msAuthStatus?.state !== "pending" || !client.getMicrosoftAuthStatus) return;
+    const timer = setInterval(() => {
+      void client.getMicrosoftAuthStatus?.().then((st) => {
+        if (!st) return;
+        setMsAuthStatus(st);
+        if (st.state === "completed" && friendsOpen) {
+          void refreshFriendWorlds();
+        }
+      });
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [client, friendsOpen, msAuthStatus?.state, refreshFriendWorlds]);
 
   useEffect(() => {
     if (connectionSettings) {
@@ -2821,6 +2900,21 @@ export function MinecraftGame({
                 >
                   フレンドワールド (Friends / LAN)
                 </OreButton>
+                {client.startMicrosoftSignIn && (
+                  <OreButton
+                    disabled={busy}
+                    onClick={() => {
+                      setMsAuthOpen(true);
+                      void refreshMsAuthStatus();
+                    }}
+                  >
+                    {msAuthStatus?.signed_in
+                      ? `Microsoft アカウント: サインイン済み${msAuthStatus.gamertag ? ` (${msAuthStatus.gamertag})` : ""}`
+                      : msAuthStatus?.state === "pending"
+                        ? "Microsoft ログイン待機中..."
+                        : "Microsoft アカウントでログイン"}
+                  </OreButton>
+                )}
                 <OreButton
                   disabled={busy}
                   onClick={() => {
@@ -3326,8 +3420,20 @@ export function MinecraftGame({
             </OreButton>
           </div>
           {friendsXboxError && (
-            <div style={{ fontSize: 12, color: "#ffd580", background: "rgba(0,0,0,0.35)", padding: "6px 8px", borderRadius: 4 }}>
-              Xbox Live: {friendsXboxError}
+            <div style={{ fontSize: 12, color: "#ffd580", background: "rgba(0,0,0,0.35)", padding: "8px 10px", borderRadius: 4, display: "flex", flexDirection: "column", gap: 8 }}>
+              <span>Xbox Live: {friendsXboxError}</span>
+              {client.startMicrosoftSignIn && (
+                <OreButton
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    setMsAuthOpen(true);
+                    void refreshMsAuthStatus();
+                  }}
+                >
+                  Microsoft アカウントでログイン
+                </OreButton>
+              )}
             </div>
           )}
           {friendWorlds.length === 0 && !friendsLoading ? (
@@ -3388,6 +3494,126 @@ export function MinecraftGame({
                   </OreButton>
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+      </OreDialog>
+
+      {/* Microsoft Account Sign-In Dialog */}
+      <OreDialog
+        open={msAuthOpen}
+        title="Microsoft アカウント認証"
+        onClose={() => setMsAuthOpen(false)}
+      >
+        <div className="ore-auth-dialog">
+          <div className="ore-auth-status">
+            <span className="ore-auth-status__label">
+              <span
+                className="ore-auth-status__dot"
+                data-state={
+                  msAuthStatus?.state === "pending"
+                    ? "pending"
+                    : msAuthStatus?.signed_in
+                      ? "signed_in"
+                      : "idle"
+                }
+              />
+              <span>
+                {msAuthStatus?.state === "pending"
+                  ? "ブラウザ認証を待機中"
+                  : msAuthStatus?.signed_in
+                    ? `サインイン済み${msAuthStatus.gamertag ? ` (${msAuthStatus.gamertag})` : ""}`
+                    : "未サインイン"}
+              </span>
+            </span>
+            <OreButton size="sm" disabled={msAuthBusy} onClick={() => void refreshMsAuthStatus()}>
+              更新
+            </OreButton>
+          </div>
+
+          {msAuthStatus?.state === "pending" && msAuthStatus.verification_uri && msAuthStatus.user_code ? (
+            <div className="ore-auth-card">
+              <div className="ore-auth-steps">
+                <div className="ore-auth-step">
+                  <span className="ore-auth-step__num">1</span>
+                  <span>下のリンクをブラウザで開きます</span>
+                </div>
+                <div className="ore-auth-step">
+                  <span className="ore-auth-step__num">2</span>
+                  <span>ワンタイムコードを入力してサインインを完了します</span>
+                </div>
+              </div>
+              <a
+                className="ore-auth-link"
+                href={msAuthStatus.verification_uri}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>{msAuthStatus.verification_uri}</span>
+                <span>↗</span>
+              </a>
+              <div className="ore-auth-code-box">
+                <code className="ore-auth-code">{msAuthStatus.user_code}</code>
+                <OreButton
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    if (!msAuthStatus.user_code) return;
+                    void navigator.clipboard?.writeText(msAuthStatus.user_code).then(() => {
+                      setMsAuthCopied(true);
+                    });
+                  }}
+                >
+                  {msAuthCopied ? "コピー済み" : "コピー"}
+                </OreButton>
+              </div>
+              <div className="ore-auth-wait">
+                <span className="ore-auth-status__dot" data-state="pending" />
+                <span>認証完了を自動で検知しています...</span>
+              </div>
+              <OreButton size="sm" variant="danger" disabled={msAuthBusy} onClick={() => void handleCancelMsSignIn()}>
+                認証をキャンセル
+              </OreButton>
+            </div>
+          ) : (
+            <div className="ore-auth-card">
+              <p className="ore-auth-desc">
+                Microsoft デバイスコード認証でサインインし、オンラインサーバー接続および Xbox Live フレンドワールド用の認証情報をローカルへ保存します。
+              </p>
+              <div className="ore-auth-actions">
+                <OreButton
+                  variant="primary"
+                  disabled={msAuthBusy}
+                  onClick={() => void handleStartMsSignIn()}
+                >
+                  {msAuthBusy
+                    ? "認証コードを取得中..."
+                    : msAuthStatus?.signed_in
+                      ? "別アカウントで再ログイン"
+                      : "Microsoft アカウントでログイン"}
+                </OreButton>
+                {msAuthStatus?.signed_in && (
+                  <OreButton
+                    variant="danger"
+                    disabled={msAuthBusy}
+                    onClick={() => void handleSignOutMs()}
+                  >
+                    サインアウト（キャッシュ削除）
+                  </OreButton>
+                )}
+              </div>
+            </div>
+          )}
+
+          {msAuthStatus?.state === "completed" && (
+            <div className="ore-auth-notice ore-auth-notice--success">
+              Microsoft アカウントのログインが完了しました。オンライン接続やフレンドワールドを利用できます。
+            </div>
+          )}
+
+          {msAuthStatus?.error && (
+            <div className="ore-auth-notice ore-auth-notice--error">
+              エラー: {msAuthStatus.error}
             </div>
           )}
         </div>

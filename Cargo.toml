@@ -6,6 +6,7 @@ members = [
     "crates/mcbe-rs-stream",
     "crates/mcbe-rs-api",
     "crates/mcbe-rs-cli",
+    "crates/mcbe-rs-ai",
     "apps/mcbe-rs-desktop/src-tauri",
 ]
 resolver = "3"

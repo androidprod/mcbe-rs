@@ -57,6 +57,8 @@ export default defineConfig({
       "/terrain.bin": apiTarget,
       "/block-states": apiTarget,
       "/session-token": apiTarget,
+      "/auth": apiTarget,
+      "/skin": apiTarget,
       "/block-textures": apiTarget,
       "/gui-textures": apiTarget,
       "/block-textures.json": apiTarget,

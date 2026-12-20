@@ -3,7 +3,6 @@
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bedrock::network::tokio::Connection;
-use bedrock::network::tokio::transport::{NetherNetConnection, TransportLayerConnection};
 use bedrock_services::minecraft::{Minecraft, SERVICE_CONFIG_ID};
 use bedrock_services::xbox::{
     mpsd::{JoinOutcome, MemberData},
@@ -12,7 +11,7 @@ use bedrock_services::xbox::{
     social::{Activity, PeopleList, ProfileDetail},
 };
 use futures_util::{SinkExt, StreamExt};
-use nethernet_tokio::{ConnectionConfig, LanSignaling, NetherClient};
+use nethernet_tokio::{LanConfig, LanSignaling};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,7 +26,7 @@ use uuid::Uuid;
 use crate::transport::{BotTransport, XboxNetherNetTransport, connect_tls_websocket_with_headers};
 use crate::{
     ConnectOptions, GAME_VERSION, PROTOCOL_VERSION, Protocol, Session, build_offline_identity,
-    build_online_identity, build_online_identity_with_token, complete_login,
+    build_online_identity_with_token, complete_login,
 };
 
 /// Where a discovered friend world came from.
@@ -367,11 +366,29 @@ pub async fn list_xbox_friend_worlds(services: &mut Minecraft) -> Result<Vec<Fri
         }
     }
 
-    let activities = services
+    let mut activities = services
         .social()
         .activities(SERVICE_CONFIG_ID, &[])
         .await
         .context("querying Xbox Live multiplayer activities")?;
+
+    // Some Xbox Live accounts return 0 rows for the `people` moniker even when friends
+    // are actively hosting joinable worlds; fall back to explicit friend XUID batches.
+    if activities.is_empty() && !friend_names.is_empty() {
+        let all_xuids: Vec<String> = friend_names.keys().cloned().collect();
+        for chunk in all_xuids.chunks(50) {
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            if let Ok(batch) = services.social().activities(SERVICE_CONFIG_ID, &refs).await {
+                activities.extend(batch);
+            }
+        }
+    }
+
+    eprintln!(
+        "[friends] Xbox Live query: {} friends, {} active world activities",
+        friend_names.len(),
+        activities.len()
+    );
 
     let mut worlds = Vec::new();
     let mut handle_index: HashMap<Uuid, usize> = HashMap::new();
@@ -381,6 +398,17 @@ pub async fn list_xbox_friend_worlds(services: &mut Minecraft) -> Result<Vec<Fri
                 handle_index.insert(h, worlds.len());
             }
             worlds.push(world);
+        } else {
+            let keys: Vec<&str> = activity
+                .custom_properties
+                .as_ref()
+                .and_then(Value::as_object)
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            eprintln!(
+                "[friends] Skipped Xbox activity (id={:?}, owner={:?}, custom_keys={keys:?})",
+                activity.id, activity.owner_xuid
+            );
         }
     }
 
@@ -744,44 +772,167 @@ pub async fn connect_friend_world(
                 None => crate::connect_offline(&direct_opts).await,
             }
         }
-        FriendWorldTarget::Lan { network_id, .. } => {
-            eprintln!("[friend-join] Connecting to LAN NetherNet world (id={network_id})...");
-            let (identity, chat_identity) = match services {
-                Some(svc) => build_online_identity(options, svc).await?,
-                None => build_offline_identity(options)?,
-            };
-            let local_id: u64 = rand::random();
-            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-            let lan = Arc::new(
-                LanSignaling::new(local_id, bind_addr)
-                    .await
-                    .context("starting LAN NetherNet signaling")?,
+        FriendWorldTarget::Lan {
+            network_id, addr, ..
+        } => {
+            eprintln!(
+                "[friend-join] Connecting to LAN NetherNet world (id={network_id}, addr={addr:?})..."
             );
-            // Allow LAN discovery a moment to cache the peer's UDP address before dialing.
-            let discover_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            if let Ok(target_u64) = network_id.parse::<u64>() {
-                while tokio::time::Instant::now() < discover_deadline {
-                    if lan.get_address(target_u64).await.is_some() {
+            let mut services = services;
+            let (identity, chat_identity, multiplayer_token) = match services.as_deref_mut() {
+                Some(svc) => {
+                    let (id, chat, tok) =
+                        build_online_identity_with_token(options, svc, None).await?;
+                    (id, chat, Some(tok))
+                }
+                None => {
+                    let (id, chat) = build_offline_identity(options)?;
+                    (id, chat, None)
+                }
+            };
+            let signing_key = p384::ecdsa::SigningKey::from(identity.key().clone());
+            eprintln!(
+                "[friend-join] [LAN 1/4] Identity ready (player={}, online={})",
+                chat_identity.player_name,
+                multiplayer_token.is_some()
+            );
+
+            let lan_attempt = async {
+                let target_u64 = network_id
+                    .parse::<u64>()
+                    .context("invalid LAN NetherNet numeric ID")?;
+                let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+                // Prefer direct UDP discovery to the previously discovered peer address when known,
+                // falling back to standard LAN broadcast if needed.
+                let mut resolved_lan: Option<(Arc<LanSignaling>, SocketAddr)> = None;
+                let mut candidates: Vec<(Option<SocketAddr>, Duration)> = Vec::new();
+                if let Some(peer_addr) = *addr {
+                    candidates.push((Some(peer_addr), Duration::from_secs(3)));
+                }
+                candidates.push((None, Duration::from_secs(3)));
+
+                for (direct_peer, wait_dur) in candidates {
+                    let local_id: u64 = rand::random();
+                    let lan = if let Some(peer_addr) = direct_peer {
+                        let cfg = LanConfig {
+                            broadcast_address: Some(peer_addr),
+                            ..LanConfig::default()
+                        };
+                        Arc::new(
+                            LanSignaling::with_config(local_id, bind_addr, cfg)
+                                .await
+                                .context("starting directed LAN NetherNet signaling")?,
+                        )
+                    } else {
+                        Arc::new(
+                            LanSignaling::new(local_id, bind_addr)
+                                .await
+                                .context("starting broadcast LAN NetherNet signaling")?,
+                        )
+                    };
+
+                    let discover_deadline = tokio::time::Instant::now() + wait_dur;
+                    while tokio::time::Instant::now() < discover_deadline {
+                        if let Some(found_addr) = lan.get_address(target_u64).await {
+                            resolved_lan = Some((lan, found_addr));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if resolved_lan.is_some() {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+
+                let (lan, peer_addr) = resolved_lan.ok_or_else(|| {
+                    anyhow!(
+                        "LAN NetherNet host (id={network_id}) did not respond to UDP discovery"
+                    )
+                })?;
+                eprintln!(
+                    "[friend-join] [LAN 2/4] Discovered LAN peer at {peer_addr}; dialing NetherNet..."
+                );
+
+                // Try unsigned LAN offer first (fits cleanly inside a single UDP datagram
+                // without IP fragmentation). If rejected/timed out and we have a real
+                // multiplayer token, retry with a fresh LanSignaling socket and `a=identity:`.
+                let sdp_auth = multiplayer_token
+                    .as_deref()
+                    .map(|tok| (&signing_key, tok));
+                let dial_timeout = options.timeout.min(Duration::from_secs(10));
+                let first_try = XboxNetherNetTransport::connect_lan(
+                    lan,
+                    network_id.clone(),
+                    None,
+                    dial_timeout,
+                )
+                .await;
+
+                let lan_transport = match first_try {
+                    Ok(t) => t,
+                    Err(first_err) if sdp_auth.is_some() => {
+                        eprintln!(
+                            "[friend-join] [LAN 3/4] Unsigned LAN offer failed ({first_err:#}); retrying with signed a=identity on fresh socket..."
+                        );
+                        let fresh_cfg = LanConfig {
+                            broadcast_address: Some(peer_addr),
+                            ..LanConfig::default()
+                        };
+                        let fresh_lan = Arc::new(
+                            LanSignaling::with_config(rand::random(), bind_addr, fresh_cfg)
+                                .await
+                                .context("starting fresh LAN signaling for signed retry")?,
+                        );
+                        let redisco_deadline =
+                            tokio::time::Instant::now() + Duration::from_secs(3);
+                        while tokio::time::Instant::now() < redisco_deadline {
+                            if fresh_lan.get_address(target_u64).await.is_some() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        XboxNetherNetTransport::connect_lan(
+                            fresh_lan,
+                            network_id.clone(),
+                            sdp_auth,
+                            dial_timeout,
+                        )
+                        .await?
+                    }
+                    Err(err) => return Err(err),
+                };
+
+                let connection = Connection::<Protocol, BotTransport>::from_transport_conn(
+                    BotTransport::XboxNetherNet(lan_transport),
+                );
+                complete_login(connection, &identity, chat_identity, options).await
+            }
+            .await;
+
+            match lan_attempt {
+                Ok(session) => Ok(session),
+                Err(lan_err) => {
+                    // If we are signed in to Xbox Live and the same world is also advertised
+                    // via Xbox Live friend worlds (e.g. host on same LAN without invite),
+                    // automatically fall back to Xbox Live NetherNet signaling.
+                    if let Some(svc) = services.as_deref_mut()
+                        && let Ok(xbox_worlds) = list_xbox_friend_worlds(svc).await
+                        && let Some(xbox_target) = xbox_worlds
+                            .iter()
+                            .find(|w| w.nethernet_id.as_deref() == Some(network_id.as_str()))
+                            .and_then(FriendWorld::to_target)
+                        && matches!(xbox_target, FriendWorldTarget::XboxLive { .. })
+                    {
+                        eprintln!(
+                            "[friend-join] LAN NetherNet failed ({lan_err:#}); falling back to Xbox Live signaling for id={network_id}..."
+                        );
+                        return Box::pin(connect_friend_world(&xbox_target, options, Some(svc)))
+                            .await;
+                    }
+                    Err(lan_err)
                 }
             }
-            // LAN NetherNet worlds hosted by official Minecraft clients do not use
-            // HTTP-signaling SDP identity extensions (`a=identity:`).
-            let config = ConnectionConfig::default();
-            let client = tokio::time::timeout(
-                options.timeout,
-                NetherClient::connect_with(lan, network_id.clone(), config),
-            )
-            .await
-            .context("LAN NetherNet connection timed out")?
-            .context("LAN NetherNet connection failed")?;
-            let transport = NetherNetConnection::accepted(client.into_accepted()).await;
-            let connection = Connection::<Protocol, BotTransport>::from_transport_conn(
-                BotTransport::Standard(TransportLayerConnection::NetherNet(transport)),
-            );
-            complete_login(connection, &identity, chat_identity, options).await
         }
         FriendWorldTarget::XboxLive {
             nethernet_id,

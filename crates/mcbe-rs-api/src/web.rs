@@ -47,6 +47,13 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .layer(DefaultBodyLimit::max(512 * 1024))
         .with_state(controller.clone());
 
+    let ms_auth_routes = Router::new()
+        .route("/auth/microsoft/status", get(ms_auth_status))
+        .route("/auth/microsoft/start", post(ms_auth_start))
+        .route("/auth/microsoft/cancel", post(ms_auth_cancel))
+        .route("/auth/microsoft", axum::routing::delete(ms_auth_sign_out))
+        .with_state(mcbe_rs_runtime::MicrosoftAuthManager::new());
+
     let expected_header = token.as_deref().map(|t| format!("Bearer {t}"));
     let api_routes = Router::new()
         .route("/command", post(command))
@@ -65,6 +72,7 @@ pub fn router_with_auth(controller: Controller, token: Option<String>) -> Router
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(controller)
         .merge(skin_routes)
+        .merge(ms_auth_routes)
         .merge(mcp_routes)
         .layer(middleware::from_fn_with_state(
             expected_header,
@@ -537,6 +545,36 @@ async fn reset_skin(State(bot): State<Controller>) -> Response {
         }
     }))
     .into_response()
+}
+
+async fn ms_auth_status(State(mgr): State<mcbe_rs_runtime::MicrosoftAuthManager>) -> Response {
+    Json(json!({ "result": mgr.status().await })).into_response()
+}
+
+async fn ms_auth_start(State(mgr): State<mcbe_rs_runtime::MicrosoftAuthManager>) -> Response {
+    match mgr.start_sign_in().await {
+        Ok(res) => Json(json!({ "result": res })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "code": "auth_failed", "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ms_auth_cancel(State(mgr): State<mcbe_rs_runtime::MicrosoftAuthManager>) -> Response {
+    Json(json!({ "result": mgr.cancel_sign_in().await })).into_response()
+}
+
+async fn ms_auth_sign_out(State(mgr): State<mcbe_rs_runtime::MicrosoftAuthManager>) -> Response {
+    match mgr.sign_out().await {
+        Ok(res) => Json(json!({ "result": res })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "code": "clear_failed", "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn status(bot: State<Controller>) -> (StatusCode, Json<Value>) {

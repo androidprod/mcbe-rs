@@ -45,3 +45,31 @@ pub async fn get_block_state(id: u32) -> Result<Value, String> {
         Err(_) => Ok(Value::Null),
     }
 }
+
+#[tauri::command]
+pub async fn ms_auth_status(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(state.ms_auth().status().await)
+}
+
+#[tauri::command]
+pub async fn ms_auth_start(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .ms_auth()
+        .start_sign_in()
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn ms_auth_cancel(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(state.ms_auth().cancel_sign_in().await)
+}
+
+#[tauri::command]
+pub async fn ms_auth_sign_out(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .ms_auth()
+        .sign_out()
+        .await
+        .map_err(|e| format!("{e:#}"))
+}

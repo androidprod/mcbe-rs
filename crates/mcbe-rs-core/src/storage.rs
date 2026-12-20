@@ -19,6 +19,11 @@ mod unix;
 #[cfg(unix)]
 pub use unix::UnixAccountStore;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::WindowsAccountStore;
+
 /// Maximum size of the version-one JSON envelope, including base64 expansion.
 pub const MAX_ACCOUNT_BYTES: usize = MAX_CHECKPOINT_BYTES * 2;
 
@@ -181,7 +186,13 @@ pub fn open_default_store() -> Result<Box<dyn AccountStore>> {
             UnixAccountStore::default_path()?,
         )?))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        Ok(Box::new(WindowsAccountStore::open(
+            WindowsAccountStore::default_path()?,
+        )?))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         bail!("no protected account store is implemented for this platform")
     }
@@ -192,6 +203,13 @@ pub fn clear_default_account() -> Result<()> {
     #[cfg(unix)]
     {
         let path = UnixAccountStore::default_path()?.join("account.json");
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let path = WindowsAccountStore::default_path()?.join("account.json");
         if path.exists() {
             std::fs::remove_file(path)?;
         }

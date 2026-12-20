@@ -1,4 +1,4 @@
-use mcbe_rs_runtime::{Controller, Login};
+use mcbe_rs_runtime::{Controller, Login, MicrosoftAuthManager};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use tauri::{AppHandle, Emitter};
@@ -15,9 +15,13 @@ pub struct SessionConfig {
 #[derive(Default)]
 pub struct AppState {
     controller: RwLock<Option<Controller>>,
+    ms_auth: MicrosoftAuthManager,
 }
 
 impl AppState {
+    pub fn ms_auth(&self) -> &MicrosoftAuthManager {
+        &self.ms_auth
+    }
     pub async fn configure(&self, app: AppHandle, config: SessionConfig) -> Result<(), String> {
         let addr: SocketAddr = config
             .server
