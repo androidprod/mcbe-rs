@@ -4732,6 +4732,7 @@ name = "mcbe-rs-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "mcbe-rs-core",
  "mcbe-rs-types",
  "serde",

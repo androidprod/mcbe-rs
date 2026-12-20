@@ -72,6 +72,7 @@ impl SkillRegistry {
         reg.register(Arc::new(ExploreNearbySkill));
         reg.register(Arc::new(EvaluateEnvironmentSkill));
         reg.register(Arc::new(WaitAndObserveSkill));
+        crate::skills::survival::register_survival_skills(&mut reg);
         reg
     }
 

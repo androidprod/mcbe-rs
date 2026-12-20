@@ -326,6 +326,7 @@ impl System0Settings {
 #[serde(rename_all = "snake_case")]
 pub enum System1PolicyKind {
     RuleBased,
+    DragonHunter,
     Onnx,
 }
 

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+flate2 = "1"
 mcbe-rs-core = { path = "../mcbe-rs-core" }
 mcbe-rs-types = { path = "../mcbe-rs-types" }
 serde.workspace = true

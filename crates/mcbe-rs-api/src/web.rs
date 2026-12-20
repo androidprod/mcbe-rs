@@ -596,25 +596,23 @@ async fn terrain(bot: State<Controller>) -> (StatusCode, Json<Value>) {
 #[derive(serde::Deserialize, Default)]
 struct TerrainBinaryQuery {
     radius: Option<i32>,
+    base_rev: Option<u64>,
 }
 
 async fn terrain_binary(
     State(bot): State<Controller>,
     Query(query): Query<TerrainBinaryQuery>,
 ) -> Response {
-    match bot.terrain_snapshot(query.radius).await {
-        Ok(Some(terrain)) => match crate::binary::encode_terrain_binary(&terrain) {
-            Some(bytes) => (
-                StatusCode::OK,
-                [
-                    (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-                    (axum::http::header::CACHE_CONTROL, "no-store"),
-                ],
-                bytes,
-            )
-                .into_response(),
-            None => StatusCode::NO_CONTENT.into_response(),
-        },
+    match bot.terrain_snapshot_binary(query.radius, query.base_rev).await {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             let status = match error.downcast_ref::<Failure>() {
@@ -682,7 +680,13 @@ async fn send_ws_binary(socket: &mut WebSocket, bytes: Vec<u8>) -> bool {
 }
 
 fn is_coalescable_input(cmd: &Command) -> bool {
-    matches!(cmd, Command::Drive { .. } | Command::DriveFlight { .. })
+    matches!(
+        cmd,
+        Command::Drive { .. }
+            | Command::DriveFlight { .. }
+            | Command::DriveSwim { .. }
+            | Command::DriveClimb { .. }
+    )
 }
 
 async fn socket_loop(mut socket: WebSocket, bot: Controller, binary_mode: bool) {

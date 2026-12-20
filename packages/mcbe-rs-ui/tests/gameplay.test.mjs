@@ -423,3 +423,63 @@ test("biome color blending produces smooth gradients across biome borders", () =
   assert.equal(rAt(9), jungle.grass[0]);
   assert.ok(rAt(3) > rAt(4) && rAt(4) > rAt(5) && rAt(5) > rAt(6));
 });
+
+test("sprinting forward in water enters swimming with 0.6 hitbox and 0.4 eye height", () => {
+  const pool = {
+    isSolid: (_x, y) => y === 0,
+    isLiquidAt: (_x, y) => (y >= 1 && y <= 3 ? "water" : null),
+  };
+  const body = {
+    pos: { x: 0.5, y: 2.62, z: 0.5 },
+    vel: { x: 0, y: 0, z: 0 },
+    yaw: 0,
+    pitch: 0.35,
+    onGround: false,
+    sneaking: false,
+  };
+  for (let tick = 0; tick < 60; tick++) {
+    stepPlayer(pool, body, { ...idle, forward: 1, sprint: true }, 1 / 60);
+  }
+  assert.equal(body.swimming, true);
+  assert.equal(body.crawling, false);
+  assert.ok(Math.abs((body.eyeHeight ?? 1.62) - 0.4) < 0.02);
+  const box = playerAabb(body);
+  assert.ok(Math.abs(box[4] - box[1] - 0.6) < 0.001);
+  assert.ok(body.pos.z < 0.5);
+});
+
+test("1-block-tall tunnel automatically triggers crawling and allows passage", () => {
+  // Floor at y=0, ceiling at y=2 -> 1-block gap at y=1
+  const tunnel = {
+    isSolid: (_x, y) => y === 0 || y === 2,
+  };
+  const body = {
+    pos: { x: 0.5, y: 1.4, z: 0.5 },
+    vel: { x: 0, y: 0, z: 0 },
+    yaw: 0,
+    pitch: 0,
+    onGround: true,
+    sneaking: false,
+    eyeHeight: 0.4,
+  };
+  for (let tick = 0; tick < 30; tick++) {
+    stepPlayer(tunnel, body, { ...idle, forward: 1 }, 1 / 60);
+  }
+  assert.equal(body.crawling, true);
+  assert.equal(body.sneaking, false);
+  assert.ok(Math.abs((body.eyeHeight ?? 1.62) - 0.4) < 0.01);
+  const box = playerAabb(body);
+  assert.ok(Math.abs(box[4] - box[1] - 0.6) < 0.001);
+  assert.ok(body.pos.z < 0.2);
+});
+
+test("manual crawl input lowers hitbox and eye height on open ground", () => {
+  const body = bodyOnFloor();
+  for (let tick = 0; tick < 60; tick++) {
+    stepPlayer(floor, body, { ...idle, forward: 1, crawl: true }, 1 / 60);
+  }
+  assert.equal(body.crawling, true);
+  assert.ok(Math.abs((body.eyeHeight ?? 1.62) - 0.4) < 0.02);
+  assert.ok(body.pos.z < 0.5);
+});
+

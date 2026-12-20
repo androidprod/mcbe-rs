@@ -39,6 +39,21 @@ pub async fn get_terrain(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn get_terrain_binary(
+    state: State<'_, AppState>,
+    radius: Option<i32>,
+    base_rev: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    let controller = state.get_controller().await?;
+    let bytes = controller
+        .terrain_snapshot_binary(radius, base_rev)
+        .await
+        .map_err(|e| format!("{e:#}"))?
+        .unwrap_or_default();
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 pub async fn get_block_state(id: u32) -> Result<Value, String> {
     match mcbe_rs_runtime::block_state_json(id) {
         Ok(val) => Ok(val.get("result").cloned().unwrap_or(Value::Null)),

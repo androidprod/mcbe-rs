@@ -227,6 +227,7 @@ export interface StatusPayload {
   sprinting?: boolean;
   sneaking?: boolean;
   swimming?: boolean;
+  crawling?: boolean;
   gliding?: boolean;
   using_item?: boolean;
   walking_blocked?: boolean;
@@ -525,7 +526,7 @@ export type Command =
   | { op: "navigate_3d"; target?: [number, number, number] }
   | { op: "get_biome" | "request_sub_chunk"; position: [number, number, number] }
   | { op: "attack_nearest"; category?: "hostile" | "passive" | "player" | "boss" | "crystal"; cooldown_ms?: number; auto_equip?: boolean }
-  | { op: "set_locomotion"; mode: "flight" | "swim" | "glide"; enabled: boolean }
+  | { op: "set_locomotion"; mode: "flight" | "swim" | "glide" | "crawl"; enabled: boolean }
   | { op: "drive_flight" | "drive_swim" | "drive_climb"; x: number; y: number; z: number; pitch: number; yaw: number }
   | { op: "pickup_items"; radius?: number; runtime_id?: string }
   | { op: "get_entity_attributes" | "get_entity_equipment" | "get_effects"; runtime_id?: string }

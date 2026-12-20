@@ -115,9 +115,13 @@ pub(crate) fn footprint_bounds(center: f32) -> (i32, i32) {
 
 pub const STANDING_HEIGHT: f32 = 1.8;
 pub const SNEAKING_HEIGHT: f32 = 1.5;
+pub const SWIMMING_HEIGHT: f32 = 0.6;
+pub const CRAWLING_HEIGHT: f32 = 0.6;
 
-/// Standard standing and sneaking player eye offsets.
+/// Standard standing, sneaking, swimming, and crawling player eye offsets (Bedrock Edition).
 pub const STANDING_EYE_HEIGHT: f32 = 1.62;
+pub const SWIMMING_EYE_HEIGHT: f32 = 0.4;
+pub const CRAWLING_EYE_HEIGHT: f32 = 0.4;
 
 /// Advance elytra velocity by one tick from the current view and velocity.
 pub(crate) fn glide_velocity((mut x, mut y, mut z): (f32, f32, f32), pitch: f32, yaw: f32) -> (f32, f32, f32) {
@@ -186,13 +190,17 @@ impl VerticalMotion {
 
     /// World-space bounding box `[min_x, min_y, min_z, max_x, max_y, max_z]` at current feet.
     pub fn aabb(&self, sneaking: bool) -> [f32; 6] {
-        let h = if sneaking { SNEAKING_HEIGHT } else { STANDING_HEIGHT };
+        self.aabb_with_height(if sneaking { SNEAKING_HEIGHT } else { STANDING_HEIGHT })
+    }
+
+    /// World-space bounding box with an explicit hitbox height (`1.8` standing, `1.5` sneaking, `0.6` swimming/crawling).
+    pub fn aabb_with_height(&self, height: f32) -> [f32; 6] {
         [
             self.feet.0 - PLAYER_HALF_WIDTH,
             self.feet.1,
             self.feet.2 - PLAYER_HALF_WIDTH,
             self.feet.0 + PLAYER_HALF_WIDTH,
-            self.feet.1 + h,
+            self.feet.1 + height,
             self.feet.2 + PLAYER_HALF_WIDTH,
         ]
     }

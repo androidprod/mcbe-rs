@@ -351,34 +351,59 @@ export class VoxelWorld {
           z: oz + terrain.player[2],
         }
       : null;
+    // Pre-index palette by numeric runtimeId once (~100 entries) to avoid
+    // 500k+ String(runtimeId) allocations and blockByName() lookups in the cell loop.
+    type ResolvedPaletteMeta = {
+      blockId: BlockId;
+      isAir: boolean;
+      isWater: boolean;
+      hasBoxes: boolean;
+    };
+    const fastPalette = palette ? new Map<number, ResolvedPaletteMeta>() : null;
+    if (palette && fastPalette) {
+      for (const [k, v] of Object.entries(palette)) {
+        const rid = Number(k) >>> 0;
+        const name = v?.name;
+        const isAir = !name || isAirLikeBlockName(name);
+        fastPalette.set(rid, {
+          blockId: isAir ? AIR : blockByName(name),
+          isAir,
+          isWater: !isAir && isLiquidBlockName(name) === "water",
+          hasBoxes: v?.boxes != null,
+        });
+      }
+    }
+
     for (let y = 0; y < layers.length; y++) {
       const rows = layers[y];
       if (!rows) continue;
       for (let z = 0; z < rows.length; z++) {
         const row = rows[z];
         if (!row) continue;
+        const py = oy + y;
+        const pz = oz + z;
+        const cellRowBase = (y * depth + z) * width;
         for (let x = 0; x < row.length; x++) {
           const px = ox + x;
-          const py = oy + y;
-          const pz = oz + z;
           if (!this.inBounds(px, py, pz)) continue;
           let id = AIR;
           let primaryRuntime = NO_RUNTIME;
+          let primaryHasBoxes = false;
           let isWaterlogged = 0;
-          const cell = cells?.[(y * depth + z) * width + x];
-          if (cell && palette) {
+          const cell = cells?.[cellRowBase + x];
+          if (cell && fastPalette) {
             for (let layerIdx = 0; layerIdx < cell.length; layerIdx++) {
-              const runtimeId = cell[layerIdx];
-              const entry = palette[String(runtimeId)];
-              const name = entry?.name;
-              if (!name || isAirLikeBlockName(name)) continue;
-              if (layerIdx > 0 && isLiquidBlockName(name) === "water") {
+              const runtimeId = cell[layerIdx] >>> 0;
+              const meta = fastPalette.get(runtimeId);
+              if (!meta || meta.isAir) continue;
+              if (layerIdx > 0 && meta.isWater) {
                 isWaterlogged = 1;
                 continue;
               }
               if (primaryRuntime === NO_RUNTIME) {
-                primaryRuntime = runtimeId >>> 0;
-                id = blockByName(name);
+                primaryRuntime = runtimeId;
+                id = meta.blockId;
+                primaryHasBoxes = meta.hasBoxes;
               }
             }
           }
@@ -388,7 +413,7 @@ export class VoxelWorld {
           next[index] = id;
           nextRuntime[index] = primaryRuntime;
           nextWaterlogged[index] = isWaterlogged;
-          if (primaryRuntime !== NO_RUNTIME && palette?.[String(primaryRuntime)]?.boxes != null) continue;
+          if (primaryRuntime !== NO_RUNTIME && primaryHasBoxes) continue;
           if (symbol === "-") this.collisionOverrides.set(index, BOTTOM_SLAB);
           else if (symbol === "^") this.collisionOverrides.set(index, TOP_SLAB);
           else if (symbol === "=") this.collisionOverrides.set(index, DIRT_PATH);

@@ -1,16 +1,18 @@
 //! Main 3-layer autonomous orchestrator combining System 0, System 1, System 2, Memory, and Adapter.
 
-use crate::config::Settings;
+use crate::config::{Settings, System1PolicyKind};
 use crate::memory::{ControlSignal, EpisodeRecord, MemoryDb};
 use crate::minecraft::{
-    ActionExecutor, ConnectionState, MinecraftAdapter, Observation, ObservationCollector,
-    ObserveOptions, current_unix_ms,
+    ActionExecutor, ActionType, ConnectionState, MinecraftAdapter, Observation,
+    ObservationCollector, ObserveOptions, current_unix_ms,
 };
 use crate::runtime::lifecycle::{RestartRecoveryReport, run_startup_sequence};
 use crate::runtime::scheduler::LoopScheduler;
 use crate::skills::{SkillExecutor, SkillRegistry};
 use crate::system0::{SafetyState, System0Guard};
-use crate::system1::{Policy, PolicyContext, RuleBasedPolicy, System1Executor};
+use crate::system1::{
+    DragonHunterPolicy, DragonStage, Policy, PolicyContext, RuleBasedPolicy, System1Executor,
+};
 use crate::system2::{GoalManager, LlmClient, PlanTrigger, System2Planner, System2Reflector};
 use anyhow::Result;
 use serde_json::Value;
@@ -27,6 +29,8 @@ pub struct RunSummary {
     pub llm_plans_applied: u64,
     pub reflections_completed: u64,
     pub final_safety_state: SafetyState,
+    pub final_dragon_stage: Option<DragonStage>,
+    pub dragon_defeated: bool,
     pub recovery: RestartRecoveryReport,
 }
 
@@ -36,6 +40,7 @@ pub struct Orchestrator {
     memory: MemoryDb,
     system0: System0Guard,
     system1: System1Executor,
+    dragon_policy: Option<Arc<DragonHunterPolicy>>,
     planner: System2Planner,
     reflector: System2Reflector,
     goal_manager: GoalManager,
@@ -62,7 +67,14 @@ impl Orchestrator {
             settings.system0.max_action_duration_ms,
             max_obs_age_ms,
         );
-        let policy: Arc<dyn Policy> = Arc::new(RuleBasedPolicy);
+        let (policy, dragon_policy): (Arc<dyn Policy>, Option<Arc<DragonHunterPolicy>>) =
+            match settings.system1.policy {
+                System1PolicyKind::DragonHunter => {
+                    let dp = Arc::new(DragonHunterPolicy::new());
+                    (dp.clone(), Some(dp))
+                }
+                _ => (Arc::new(RuleBasedPolicy), None),
+            };
         let system1 = System1Executor::new(policy, skill_executor);
         let system0 = System0Guard::new(settings.system0.clone(), settings.agent.mode);
         let min_llm_interval_ms = settings.agent.tick_interval_ms.saturating_mul(6).max(500);
@@ -83,6 +95,7 @@ impl Orchestrator {
             memory,
             system0,
             system1,
+            dragon_policy,
             planner,
             reflector,
             goal_manager: GoalManager::new(),
@@ -144,6 +157,9 @@ impl Orchestrator {
         let mut observations_collected: u64 = u64::from(last_obs.is_some());
         let mut llm_plans_applied: u64 = u64::from(recovery.initial_plan.is_some());
         let mut reflections_completed: u64 = 0;
+        let mut last_dragon_stage: Option<DragonStage> = None;
+        let mut dragon_defeated = false;
+        let mut refresh_obs_next_tick = false;
         let max_obs_age_ms = self
             .settings
             .agent
@@ -151,6 +167,18 @@ impl Orchestrator {
             .saturating_mul(5)
             .max(3000);
         let read_only = self.settings.agent.mode == crate::config::AgentMode::ReadOnly;
+        let observe_opts = if self.dragon_policy.is_some() {
+            ObserveOptions {
+                include_raycast: false,
+                include_nearby_blocks: true,
+                nearby_blocks_radius: 10,
+                nearby_blocks_height: 10,
+                nearby_blocks_limit: 256,
+                ..ObserveOptions::default()
+            }
+        } else {
+            ObserveOptions::default()
+        };
 
         loop {
             if *shutdown_rx.borrow() {
@@ -202,19 +230,19 @@ impl Orchestrator {
             let now_ms = current_unix_ms();
             let conn_status = self.adapter.connection_status();
 
-            // 2. Collect fresh observation whenever due or required after disconnect/timeout.
+            // 2. Collect fresh observation whenever due, required after disconnect/timeout, or after a mutating skill.
             if conn_status.state == ConnectionState::Connected
-                && self
-                    .scheduler
-                    .should_observe(now_ms, conn_status.needs_reobservation)
+                && (refresh_obs_next_tick
+                    || self
+                        .scheduler
+                        .should_observe(now_ms, conn_status.needs_reobservation))
             {
-                match ObservationCollector::collect(self.adapter.as_ref(), &ObserveOptions::default())
-                    .await
-                {
+                match ObservationCollector::collect(self.adapter.as_ref(), &observe_opts).await {
                     Ok(obs) => {
                         self.scheduler.mark_observed(current_unix_ms());
                         last_obs = Some(obs);
                         observations_collected += 1;
+                        refresh_obs_next_tick = false;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "Observation collection failed");
@@ -308,6 +336,43 @@ impl Orchestrator {
                     )
                     .await;
                 actions_executed += outcome.action_results.len() as u64;
+                if outcome
+                    .action_results
+                    .iter()
+                    .any(|r| r.action_type.is_mutating())
+                {
+                    refresh_obs_next_tick = true;
+                }
+
+                // Update LLM-free DragonHunter progression & check for Ender Dragon victory.
+                if let Some(dp) = &self.dragon_policy {
+                    for res in &outcome.action_results {
+                        if res.action_type == ActionType::CheckDragonDefeated
+                            && res
+                                .output
+                                .as_ref()
+                                .and_then(|v| v.get("defeated"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                        {
+                            dp.mark_dragon_defeated();
+                            dragon_defeated = true;
+                            tracing::info!("Ender Dragon defeated! Autonomous victory achieved.");
+                        }
+                    }
+                    let stage = dp.evaluate_stage(obs);
+                    if stage == DragonStage::Victory {
+                        dragon_defeated = true;
+                    }
+                    if last_dragon_stage != Some(stage) {
+                        tracing::info!(
+                            stage = stage.as_str(),
+                            goal = stage.goal_title(),
+                            "Dragon progression stage updated"
+                        );
+                        last_dragon_stage = Some(stage);
+                    }
+                }
 
                 // Clear one-shot preferred skill after execution; if failed, let System 2 replan on next eligible trigger.
                 preferred_skill = None;
@@ -393,6 +458,8 @@ impl Orchestrator {
             llm_plans_applied,
             reflections_completed,
             final_safety_state: final_state,
+            final_dragon_stage: last_dragon_stage,
+            dragon_defeated,
             recovery,
         })
     }

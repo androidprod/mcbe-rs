@@ -5,10 +5,13 @@ export default defineConfig({
   plugins: [react()],
   clearScreen: false,
   build: {
-    chunkSizeWarningLimit: 600,
+    chunkSizeWarningLimit: 750,
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes("node_modules/three/build/three.webgpu.nodes")) return "vendor-three-webgpu-nodes";
+          if (id.includes("node_modules/three/build/three.webgpu")) return "vendor-three-webgpu";
+          if (id.includes("node_modules/three/build/three.core")) return "vendor-three-core";
           if (id.includes("node_modules/three/examples/")) return "vendor-three-addons";
           if (id.includes("node_modules/three/")) return "vendor-three";
           if (

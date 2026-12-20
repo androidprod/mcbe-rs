@@ -12,6 +12,7 @@ pub fn run() {
             commands::get_status,
             commands::execute_command,
             commands::get_terrain,
+            commands::get_terrain_binary,
             commands::get_block_state,
             commands::ms_auth_status,
             commands::ms_auth_start,

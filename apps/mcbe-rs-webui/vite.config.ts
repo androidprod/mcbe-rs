@@ -6,7 +6,7 @@ const apiTarget = process.env.MCBE_API_BASE ?? "http://127.0.0.1:8787";
 export default defineConfig({
   plugins: [react()],
   build: {
-    chunkSizeWarningLimit: 600,
+    chunkSizeWarningLimit: 750,
     rollupOptions: {
       output: {
         manualChunks(id) {

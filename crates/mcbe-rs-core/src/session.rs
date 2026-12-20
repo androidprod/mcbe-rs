@@ -290,8 +290,11 @@ pub struct Session {
     vertical_drive: Option<VerticalDrive>,
     sprinting: bool,
     sneaking: bool,
+    swimming: bool,
+    crawling: bool,
     prev_sprinting: bool,
     prev_sneaking: bool,
+    prev_crawling: bool,
     look: Option<(f32, f32)>,
     walk_blocked: bool,
     movement_protocol: MovementProtocol,
@@ -381,8 +384,11 @@ impl Session {
             vertical_drive: None,
             sprinting: false,
             sneaking: false,
+            swimming: false,
+            crawling: false,
             prev_sprinting: false,
             prev_sneaking: false,
+            prev_crawling: false,
             look: None,
             walk_blocked: false,
             movement_protocol: MovementProtocol::PlayerAuthInput,
@@ -578,6 +584,14 @@ impl Session {
 
     pub fn is_sneaking(&self) -> bool {
         self.sneaking
+    }
+
+    pub fn is_swimming(&self) -> bool {
+        self.swimming
+    }
+
+    pub fn is_crawling(&self) -> bool {
+        self.crawling
     }
 
     pub fn set_sprinting(&mut self, enabled: bool) {
@@ -1173,6 +1187,8 @@ impl Session {
                 "on_ground": self.motion.map(|motion| motion.on_ground),
                 "sprinting": self.sprinting,
                 "sneaking": self.sneaking,
+                "swimming": self.swimming,
+                "crawling": self.crawling,
                 "using_item": self.using_item.is_some(),
                 "mount": self.mount_info(),
                 "may_fly": self.may_fly(),
@@ -1271,7 +1287,9 @@ impl Session {
     }
 
     fn eye_height(&self) -> f32 {
-        if self.sneaking {
+        if self.swimming || self.crawling {
+            physics::CRAWLING_EYE_HEIGHT
+        } else if self.sneaking {
             physics::SNEAKING_EYE_HEIGHT
         } else {
             physics::STANDING_EYE_HEIGHT
@@ -2026,9 +2044,16 @@ impl Session {
 
     /// Player world-space bounding box `[min_x, min_y, min_z, max_x, max_y, max_z]`.
     pub fn player_aabb(&self) -> Option<[f32; 6]> {
+        let height = if self.swimming || self.crawling {
+            physics::CRAWLING_HEIGHT
+        } else if self.sneaking {
+            physics::SNEAKING_HEIGHT
+        } else {
+            physics::STANDING_HEIGHT
+        };
         self.motion
             .or_else(|| self.world_init.player.map(|p| physics::VerticalMotion::from_eye_position(p.position)))
-            .map(|m| m.aabb(self.sneaking))
+            .map(|m| m.aabb_with_height(height))
     }
 
     /// Last difficulty received in a SetDifficulty packet, if any.
@@ -4083,6 +4108,8 @@ impl Session {
             (Locomotion::Flight, false) => PlayerAuthInputData::StopFlying,
             (Locomotion::Swim, true) => PlayerAuthInputData::StartSwimming,
             (Locomotion::Swim, false) => PlayerAuthInputData::StopSwimming,
+            (Locomotion::Crawl, true) => PlayerAuthInputData::StartCrawling,
+            (Locomotion::Crawl, false) => PlayerAuthInputData::StopCrawling,
             (Locomotion::Glide, true) => {
                 let elytra = self.inventory.armor_slots()[ArmorSlot::Torso.index()].as_ref()
                     .and_then(|stack| self.inventory.item_name(stack.id));
@@ -4134,7 +4161,25 @@ impl Session {
             }
             return Ok(());
         }
-        self.send_locomotion_input(input).await
+        self.send_locomotion_input(input).await?;
+        match mode {
+            Locomotion::Swim => {
+                self.swimming = enabled;
+                if enabled {
+                    self.sneaking = false;
+                }
+            }
+            Locomotion::Crawl => {
+                self.crawling = enabled;
+                self.prev_crawling = enabled;
+                if enabled {
+                    self.sprinting = false;
+                    self.sneaking = false;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn send_locomotion_input(&mut self, input: PlayerAuthInputPacket<Protocol>) -> Result<()> {
@@ -4198,11 +4243,14 @@ impl Session {
         if self.movement_protocol != MovementProtocol::PlayerAuthInput || self.mounted_on.is_some() || self.is_spectator() {
             return false;
         }
-        let (x, y, z) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+        let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         match medium {
             VerticalMedium::Flight => self.supports_flight(),
-            VerticalMedium::Swim => self.blocks.water_only(x, y, z),
-            VerticalMedium::Climb => self.blocks.block(x, y, z) == physics::BlockCollision::Passable,
+            VerticalMedium::Swim => {
+                self.blocks.water_only(bx, by, bz)
+                    || self.blocks.water_only(bx, (y + 0.4).floor() as i32, bz)
+            }
+            VerticalMedium::Climb => self.blocks.block(bx, by, bz) == physics::BlockCollision::Passable,
         }
     }
 
@@ -4233,7 +4281,7 @@ impl Session {
         let horiz_norm = (x * x + z * z).sqrt().max(1.0);
         let (horiz_speed, vert_speed) = match drive.medium {
             VerticalMedium::Flight => (if self.sprinting { 0.8 } else { 0.45 }, 0.35),
-            VerticalMedium::Swim => (0.12, 0.12),
+            VerticalMedium::Swim => if self.swimming { (0.22, 0.20) } else { (0.12, 0.12) },
             VerticalMedium::Climb => (0.1, 0.1),
         };
         let dx = (x / horiz_norm) * horiz_speed;
@@ -4241,11 +4289,16 @@ impl Session {
         let dz = (z / horiz_norm) * horiz_speed;
         let no_clip = drive.medium == VerticalMedium::Flight
             && (self.is_spectator() || self.world_init.unanimous_ability(ABILITY_NO_CLIP) == Some(true));
+        let swim_height = if self.swimming {
+            physics::SWIMMING_HEIGHT
+        } else {
+            physics::STANDING_HEIGHT
+        };
         let is_clear = |pos: (f32, f32, f32)| -> bool {
             if no_clip {
                 true
             } else if drive.medium == VerticalMedium::Swim {
-                body_clear_with_height(pos, &SwimCollision(&self.blocks), physics::STANDING_HEIGHT).is_some()
+                body_clear_with_height(pos, &SwimCollision(&self.blocks), swim_height).is_some()
             } else {
                 body_clear_with_height(pos, &self.blocks, physics::STANDING_HEIGHT).is_some()
             }
@@ -4797,11 +4850,26 @@ impl Session {
         }
         // `before` is the state at the start of the tick (used for pos_delta);
         // `next` is the predicted state after the tick.
-        let effective_sneak = sneaking
-            || (body_clear_with_height(current.feet, &self.blocks, physics::STANDING_HEIGHT).is_none()
-                && body_clear_with_height(current.feet, &self.blocks, physics::SNEAKING_HEIGHT).is_some());
-        let (next, moving, before) = if jump_now && current.on_ground {
-            match choose_standing_step_with_sneak(base, proposed, &self.blocks, effective_sneak, true) {
+        let standing_clear =
+            body_clear_with_height(current.feet, &self.blocks, physics::STANDING_HEIGHT).is_some();
+        let sneaking_clear = standing_clear
+            || body_clear_with_height(current.feet, &self.blocks, physics::SNEAKING_HEIGHT)
+                .is_some();
+        let crawling_clear = sneaking_clear
+            || body_clear_with_height(current.feet, &self.blocks, physics::CRAWLING_HEIGHT)
+                .is_some();
+        let ceiling_forces_crawl = !standing_clear && !sneaking_clear && crawling_clear;
+        let effective_crawl = self.crawling || ceiling_forces_crawl;
+        let effective_sneak = !effective_crawl && (sneaking || (!standing_clear && sneaking_clear));
+        let step_height = if effective_crawl {
+            physics::CRAWLING_HEIGHT
+        } else if effective_sneak {
+            physics::SNEAKING_HEIGHT
+        } else {
+            physics::STANDING_HEIGHT
+        };
+        let (next, moving, before) = if jump_now && current.on_ground && !effective_crawl {
+            match choose_standing_step_with_height(base, proposed, &self.blocks, step_height, effective_sneak, true) {
                 Some((next, moving)) => (next, moving, current),
                 None => {
                     self.walk_blocked = true;
@@ -4810,7 +4878,7 @@ impl Session {
             }
         } else {
             let Some((next, moving)) =
-                choose_standing_step_with_sneak(base, proposed, &self.blocks, effective_sneak, false)
+                choose_standing_step_with_height(base, proposed, &self.blocks, step_height, effective_sneak, false)
             else {
                 self.walk_blocked = self.drive.is_some() || self.walk_goal_z.is_some();
                 return Ok(false);
@@ -4819,15 +4887,18 @@ impl Session {
         };
         let sneaking = effective_sneak;
         self.sneaking = effective_sneak;
+        self.crawling = effective_crawl;
+        let eye_height = if effective_crawl {
+            physics::CRAWLING_EYE_HEIGHT
+        } else if sneaking {
+            physics::SNEAKING_EYE_HEIGHT
+        } else {
+            physics::STANDING_EYE_HEIGHT
+        };
         self.walk_blocked = !moving && !jump_now
             && (self.drive.is_some() || self.walk_goal_z.is_some_and(|goal| (goal - coord).abs() > 0.0001));
         let packet = match self.movement_protocol {
             MovementProtocol::PlayerAuthInput => {
-                let eye_height = if sneaking {
-                    physics::SNEAKING_EYE_HEIGHT
-                } else {
-                    physics::STANDING_EYE_HEIGHT
-                };
                 let eye = before.eye_position_with_offset(eye_height);
                 let placement_ready = self.placement.as_ref().is_some_and(|placement| {
                     placement.timing == PlacementTiming::Immediate
@@ -4864,22 +4935,23 @@ impl Session {
                 }
                 apply_sprint_sneak_input(
                     &mut input,
-                    sprinting,
+                    sprinting && !effective_crawl,
                     self.prev_sprinting,
                     sneaking,
                     self.prev_sneaking,
                 );
+                if effective_crawl && !self.prev_crawling {
+                    input.input_data.push(PlayerAuthInputData::StartCrawling);
+                } else if !effective_crawl && self.prev_crawling {
+                    input.input_data.push(PlayerAuthInputData::StopCrawling);
+                }
                 self.attach_gameplay_actions(&mut input, before, placement);
                 Protocol::PlayerAuthInputPacket(Box::new(input))
             }
             MovementProtocol::MovePlayer => {
                 Protocol::MovePlayerPacket(Box::new(MovePlayerPacket {
                     player_runtime_id: ActorRuntimeID(player.runtime_id),
-                    position: next.eye_position_with_offset(if sneaking {
-                        physics::SNEAKING_EYE_HEIGHT
-                    } else {
-                        physics::STANDING_EYE_HEIGHT
-                    }),
+                    position: next.eye_position_with_offset(eye_height),
                     rotation,
                     y_head_rotation: rotation.1,
                     position_mode: PlayerPositionMode::Normal,
@@ -4928,8 +5000,9 @@ impl Session {
         }
         self.client_tick = self.client_tick.saturating_add(1);
         self.motion = Some(next);
-        self.prev_sprinting = sprinting;
+        self.prev_sprinting = sprinting && !effective_crawl;
         self.prev_sneaking = sneaking;
+        self.prev_crawling = effective_crawl;
         if jump_now {
             self.jump_pending = 0;
         }
@@ -5775,6 +5848,7 @@ fn choose_standing_step(
     choose_standing_step_with_sneak(current, proposed, world, false, false)
 }
 
+#[cfg(test)]
 fn choose_standing_step_with_sneak(
     current: physics::VerticalMotion,
     proposed: physics::VerticalMotion,
@@ -5787,6 +5861,17 @@ fn choose_standing_step_with_sneak(
     } else {
         physics::STANDING_HEIGHT
     };
+    choose_standing_step_with_height(current, proposed, world, height, sneaking, jumping)
+}
+
+fn choose_standing_step_with_height(
+    current: physics::VerticalMotion,
+    proposed: physics::VerticalMotion,
+    world: &impl physics::CollisionWorld,
+    height: f32,
+    sneaking: bool,
+    jumping: bool,
+) -> Option<(physics::VerticalMotion, bool)> {
     // A block update can fill the player's *current* feet cell after a
     // predicted fall. Resolve only grounded penetration, never a wall at the
     // proposed walk destination. Do not search upward through solid ceilings.

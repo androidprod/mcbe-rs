@@ -13,6 +13,7 @@ export type PaperDollState = {
   isSwinging: boolean;
   pitch?: number;
   isSwimming?: boolean;
+  isCrawling?: boolean;
   isGliding?: boolean;
 };
 
@@ -434,6 +435,7 @@ export class PaperDollRenderer {
       !state.isOnGround ||
       state.isSwinging ||
       Boolean(state.isSwimming) ||
+      Boolean(state.isCrawling) ||
       Boolean(state.isGliding);
     this.targetOpacity = active ? 1 : 0.45;
     this.opacity += (this.targetOpacity - this.opacity) * Math.min(1, dt * 7);
@@ -454,12 +456,12 @@ export class PaperDollRenderer {
     this.rightArm.rotation.x = legAngle * 0.8;
 
     const headPitch = typeof state.pitch === "number" ? Math.max(-0.8, Math.min(0.8, -state.pitch * 0.6)) : 0;
-    const sneakTarget = state.isSneaking && !state.isSwimming && !state.isGliding ? 1 : 0;
+    const sneakTarget = state.isSneaking && !state.isSwimming && !state.isCrawling && !state.isGliding ? 1 : 0;
     this.sneakBlend += (sneakTarget - this.sneakBlend) * Math.min(1, dt * 16);
     const sb = this.sneakBlend;
 
-    // Swimming / Gliding / Minecraft-style Sneaking / Sprinting pose
-    if (state.isSwimming || state.isGliding) {
+    // Swimming / Crawling / Gliding / Minecraft-style Sneaking / Sprinting pose
+    if (state.isSwimming || state.isCrawling || state.isGliding) {
       this.modelRoot.position.y = -0.15;
       this.modelRoot.rotation.x = 1.05;
       this.body.rotation.x = 0;

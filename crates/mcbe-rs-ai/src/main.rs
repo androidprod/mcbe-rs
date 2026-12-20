@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mcbe_rs_ai::config::{AgentMode, Settings};
+use mcbe_rs_ai::config::{AgentMode, Settings, System1PolicyKind};
 use mcbe_rs_ai::memory::{ControlSignal, MemoryDb};
 use mcbe_rs_ai::minecraft::{WsAdapterConfig, WsMinecraftAdapter};
 use mcbe_rs_ai::runtime::Orchestrator;
@@ -31,6 +31,12 @@ enum SubCommand {
         /// Force safe read-only observation mode regardless of config.
         #[arg(long)]
         read_only: bool,
+        /// Disable System 2 / LLM and run purely with local deterministic System 1 autonomy.
+        #[arg(long)]
+        no_llm: bool,
+        /// Use the autonomous Ender Dragon progression policy (`dragon_hunter`).
+        #[arg(long)]
+        dragon: bool,
         /// Optional maximum tick count (useful for bounded test runs).
         #[arg(long)]
         max_ticks: Option<u64>,
@@ -98,10 +104,19 @@ async fn main() -> Result<()> {
         }
         SubCommand::Start {
             read_only,
+            no_llm,
+            dragon,
             max_ticks,
         } => {
             if read_only {
                 settings.agent.mode = AgentMode::ReadOnly;
+            }
+            if no_llm {
+                settings.llm.enabled = false;
+                settings.system2.enabled = false;
+            }
+            if dragon {
+                settings.system1.policy = System1PolicyKind::DragonHunter;
             }
             let memory = MemoryDb::open(&settings.memory.database).await?;
             let adapter_cfg = WsAdapterConfig::from_settings(&settings.minecraft)?;

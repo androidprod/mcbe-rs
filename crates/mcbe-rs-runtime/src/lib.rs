@@ -1,6 +1,7 @@
 //! Session runtime owner shared by API server, CLI, and Tauri desktop frontends.
 
 pub mod ms_auth;
+pub mod terrain;
 pub use ms_auth::MicrosoftAuthManager;
 
 use anyhow::{Context, Result, bail};
@@ -51,6 +52,11 @@ enum Request {
     TerrainSnapshot {
         radius: i32,
         reply: oneshot::Sender<Result<Option<Value>>>,
+    },
+    TerrainBinary {
+        radius: i32,
+        base_rev: Option<u64>,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>>>,
     },
 }
 
@@ -891,6 +897,34 @@ impl Controller {
             .context(Failure::Unavailable)?
     }
 
+    /// Return a zlib-compressed binary terrain snapshot (or world-space delta against `base_rev`)
+    /// built directly from sub-chunks with zero intermediate `serde_json::Value` allocations.
+    pub async fn terrain_snapshot_binary(
+        &self,
+        radius: Option<i32>,
+        base_rev: Option<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let radius = radius.unwrap_or(16).clamp(16, 64);
+        let (reply, result) = oneshot::channel();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tx.send(Request::TerrainBinary {
+                radius,
+                base_rev,
+                reply,
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("bot busy (terrain binary queue timed out)"))
+        .context(Failure::Unavailable)?
+        .map_err(|_| anyhow::anyhow!("bot controller stopped"))
+        .context(Failure::Unavailable)?;
+        result
+            .await
+            .context("bot controller stopped")
+            .context(Failure::Unavailable)?
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<SessionEventDto> {
         self.events.subscribe()
     }
@@ -1486,6 +1520,7 @@ async fn discover_friend_worlds(
     (worlds, xbox_signed_in, xbox_error)
 }
 
+#[cfg(test)]
 fn terrain_anchor(coordinate: f32) -> i32 {
     // Keep the same sampled window for an eight-block band around its centre.
     // In particular, crossing an integer boundary or jumping need not remesh.
@@ -1572,162 +1607,7 @@ fn collision_name(collision: BlockCollision) -> &'static str {
 }
 
 fn build_terrain_payload(s: &Session, sample_radius: i32) -> Option<Value> {
-    let snap = s.snapshot();
-    let feet = s
-        .simulated_position()
-        .map(|motion| motion.feet)
-        .or_else(|| {
-            snap.player.map(|p| {
-                (
-                    p.position.0,
-                    p.position.1 - mcbe_rs_core::physics::STANDING_EYE_HEIGHT,
-                    p.position.2,
-                )
-            })
-        });
-    feet.filter(|(x, y, z)| x.is_finite() && y.is_finite() && z.is_finite())
-        .map(|(x, feet, z)| {
-            let sample_radius = sample_radius.clamp(16, 64);
-            const SAMPLE_HEIGHT: i32 = 32;
-            let y = terrain_anchor(feet);
-            let cx = terrain_anchor(x);
-            let cz = terrain_anchor(z);
-            let bottom = y.saturating_sub(SAMPLE_HEIGHT / 2);
-            let mut palette = std::collections::BTreeMap::new();
-            let width = (sample_radius * 2 + 1) as usize;
-            let mut cells = Vec::with_capacity(SAMPLE_HEIGHT as usize * width * width);
-            let layers: Vec<Vec<String>> = (0..SAMPLE_HEIGHT)
-                .map(|dy| {
-                    (-sample_radius..=sample_radius)
-                        .map(|dz| {
-                            (-sample_radius..=sample_radius)
-                                .map(|dx| {
-                                    let bx = cx.saturating_add(dx);
-                                    let by = bottom.saturating_add(dy);
-                                    let bz = cz.saturating_add(dz);
-                                    let ids = s.blocks().runtime_ids(bx, by, bz);
-                                    let mut visible = None;
-                                    if s.blocks().uses_hashed_ids() {
-                                        for &id in ids.iter().flatten() {
-                                            if let Some(state) =
-                                                mcbe_rs_core::registry::resolve_block(id)
-                                            {
-                                                let is_air = state.name == "minecraft:air";
-                                                let state_name = if visible.is_none() && !is_air {
-                                                    Some(state.name.clone())
-                                                } else {
-                                                    None
-                                                };
-                                                palette.entry(id).or_insert_with(|| {
-                                                    json!({
-                                                        "name": state.name,
-                                                        "properties": state.properties,
-                                                        "boxes": state.collision_boxes,
-                                                        "outline_box": state.outline_box,
-                                                        "visual_box": state.visual_box,
-                                                        "hardness": state.hardness,
-                                                        "friction": state.friction,
-                                                        "is_solid": state.is_solid,
-                                                        "break_seconds": state.break_seconds,
-                                                        "source": state.source
-                                                    })
-                                                });
-                                                if state_name.is_some() {
-                                                    visible = state_name;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let collision = s
-                                        .blocks()
-                                        .collision_for_ids(ids.as_deref().unwrap_or_default());
-                                    let known_ids =
-                                        ids.as_ref().is_some_and(|ids| !ids.is_empty());
-                                    cells.push(ids);
-                                    if matches!(
-                                        visible.as_deref(),
-                                        Some(
-                                            "minecraft:short_grass"
-                                                | "minecraft:tall_grass"
-                                                | "minecraft:fern"
-                                                | "minecraft:large_fern"
-                                        )
-                                    ) {
-                                        return 'g';
-                                    }
-                                    if visible.as_deref() == Some("minecraft:grass_block") {
-                                        return 'b';
-                                    }
-                                    match collision {
-                                        BlockCollision::Solid => '#',
-                                        BlockCollision::DirtPath => '=',
-                                        BlockCollision::TopSlab => '^',
-                                        BlockCollision::BottomSlab => '-',
-                                        BlockCollision::Air if visible.is_some() => '+',
-                                        BlockCollision::Air => '.',
-                                        BlockCollision::Passable => '+',
-                                        BlockCollision::Fluid => '~',
-                                        BlockCollision::Shape(_) | BlockCollision::Dynamic(_) => 's',
-                                        BlockCollision::Unknown
-                                            if s.blocks().uses_hashed_ids() && known_ids =>
-                                        {
-                                            'u'
-                                        }
-                                        BlockCollision::Unknown => '?',
-                                    }
-                                })
-                                .collect()
-                        })
-                        .collect()
-                })
-                .collect();
-            let mut biome_palette: Vec<String> = Vec::new();
-            let mut biome_to_idx: HashMap<String, u16> = HashMap::new();
-            let mut biomes: Vec<u16> = Vec::with_capacity(width * width);
-            for dz in -sample_radius..=sample_radius {
-                for dx in -sample_radius..=sample_radius {
-                    let bx = cx.saturating_add(dx);
-                    let bz = cz.saturating_add(dz);
-                    if let Some(name) = s.blocks().biome_name_at(bx, y, bz) {
-                        let short = name.strip_prefix("minecraft:").unwrap_or(name);
-                        let idx = if let Some(&existing) = biome_to_idx.get(short) {
-                            existing
-                        } else if biome_palette.len() < 0xFFFE {
-                            let next_idx = biome_palette.len() as u16;
-                            biome_palette.push(short.to_owned());
-                            biome_to_idx.insert(short.to_owned(), next_idx);
-                            next_idx
-                        } else {
-                            0xFFFF
-                        };
-                        biomes.push(idx);
-                    } else {
-                        biomes.push(0xFFFF);
-                    }
-                }
-            }
-            json!({
-                "y": y,
-                "rows": layers[5],
-                "layers": layers,
-                "bottom": bottom,
-                "origin": [
-                    cx.saturating_sub(sample_radius),
-                    bottom,
-                    cz.saturating_sub(sample_radius)
-                ],
-                "cells": cells,
-                "palette": palette,
-                "biome_palette": biome_palette,
-                "biomes": biomes,
-                "registry_size": mcbe_rs_core::registry::state_count(),
-                "player": [
-                    x - cx.saturating_sub(sample_radius) as f32,
-                    feet - bottom as f32,
-                    z - cz.saturating_sub(sample_radius) as f32
-                ]
-            })
-        })
+    terrain::build_terrain_snapshot(s, sample_radius, 0).map(|snap| snap.to_json_value())
 }
 
 fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
@@ -1760,6 +1640,8 @@ fn build_status_payload(s: &Session, include_terrain: bool) -> Value {
         "on_ground": s.simulated_position().map(|p| p.on_ground),
         "sprinting": s.is_sprinting(),
         "sneaking": s.is_sneaking(),
+        "swimming": s.is_swimming(),
+        "crawling": s.is_crawling(),
         "using_item": s.is_using_item(),
         "walking_blocked": s.walking_blocked(),
         "drive_unavailable": s.drive_unavailable_reason(),
@@ -4397,6 +4279,8 @@ async fn owner(
     let mut last_action: Option<Value> = None;
     let mut action_history: VecDeque<Value> = VecDeque::with_capacity(256);
     let mut next_action_id: u64 = 1;
+    let mut terrain_rev: u64 = 1;
+    let mut terrain_history: VecDeque<terrain::TerrainSnapshot> = VecDeque::with_capacity(4);
     let mut observed = ObservedState::default();
     let mut timer = tokio::time::interval(Duration::from_millis(50));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4616,6 +4500,40 @@ async fn owner(
                         Ok(build_terrain_payload(s, radius))
                     }
                     None => Ok(None),
+                };
+                let _ = reply.send(res);
+                continue;
+            }
+            Some(Request::TerrainBinary {
+                radius,
+                base_rev,
+                reply,
+            }) => {
+                let res = match session.as_mut() {
+                    Some(s) => {
+                        let needed_window = ((radius * 2 + 47) / 16).clamp(4, 10);
+                        s.set_chunk_window(needed_window);
+                        let rev = terrain_rev;
+                        terrain_rev = terrain_rev.wrapping_add(1).max(1);
+                        let encoded = terrain::build_terrain_snapshot(s, radius, rev).and_then(
+                            |snap| {
+                                let bytes = base_rev
+                                    .and_then(|br| terrain_history.iter().find(|h| h.rev == br))
+                                    .and_then(|base| snap.encode_binary_delta(base))
+                                    .or_else(|| snap.encode_binary_full());
+                                if terrain_history.len() >= 4 {
+                                    terrain_history.pop_front();
+                                }
+                                terrain_history.push_back(snap);
+                                bytes
+                            },
+                        );
+                        Ok(encoded)
+                    }
+                    None => {
+                        terrain_history.clear();
+                        Ok(None)
+                    }
                 };
                 let _ = reply.send(res);
                 continue;

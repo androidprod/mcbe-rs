@@ -57,6 +57,7 @@ pub enum Locomotion {
     Flight,
     Swim,
     Glide,
+    Crawl,
 }
 
 /// Supported result-producing workstations.

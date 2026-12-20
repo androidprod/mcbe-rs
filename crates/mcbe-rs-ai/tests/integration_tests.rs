@@ -627,3 +627,315 @@ async fn integration_09_long_run_test() {
     assert_eq!(mem_summary.episodes_total, 1);
     assert!(mem_summary.action_logs_total >= 6);
 }
+
+#[tokio::test]
+async fn integration_10_llm_free_full_ender_dragon_playthrough() {
+    use futures_util::future::BoxFuture;
+    use mcbe_rs_ai::config::System1PolicyKind;
+    use mcbe_rs_ai::minecraft::{ConnectionState, ConnectionStatus};
+    use mcbe_rs_ai::protocol::{AdapterError, AgentEvent};
+    use mcbe_rs_ai::system1::DragonStage;
+    use mcbe_rs_types::command::Command;
+    use std::sync::Mutex;
+    use tokio::sync::broadcast;
+
+    struct DragonWorldSim {
+        dimension: i32,
+        phase: u8, // 0=wood, 1=craft_wood, 2=stone, 3=iron, 4=nether_portal, 5=blazes, 6=pearls, 7=return, 8=stronghold, 9=end_portal, 10=crystals, 11=dragon, 12=defeated
+        placed_table: bool,
+        crystals_left: u8,
+        dragon_hp: f32,
+        eyes_placed: u8,
+        player_pos: [f32; 3],
+    }
+
+    struct SimDragonAdapter {
+        sim: Mutex<DragonWorldSim>,
+        events: broadcast::Sender<AgentEvent>,
+    }
+
+    impl SimDragonAdapter {
+        fn new() -> Self {
+            let (events, _) = broadcast::channel(16);
+            Self {
+                sim: Mutex::new(DragonWorldSim {
+                    dimension: 0,
+                    phase: 0,
+                    placed_table: false,
+                    crystals_left: 2,
+                    dragon_hp: 40.0,
+                    eyes_placed: 0,
+                    player_pos: [0.0, 64.0, 0.0],
+                }),
+                events,
+            }
+        }
+    }
+
+    impl MinecraftAdapter for SimDragonAdapter {
+        fn connect(&self) -> BoxFuture<'_, Result<(), AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn disconnect(&self) -> BoxFuture<'_, Result<(), AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reconnect(&self) -> BoxFuture<'_, Result<(), AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn connection_status(&self) -> ConnectionStatus {
+            ConnectionStatus {
+                state: ConnectionState::Connected,
+                epoch: 1,
+                needs_reobservation: false,
+                last_error: None,
+            }
+        }
+        fn ping(&self) -> BoxFuture<'_, Result<bool, AdapterError>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn observe_raw(&self) -> BoxFuture<'_, Result<Value, AdapterError>> {
+            let st = self.sim.lock().unwrap();
+            let slots: Vec<Value> = match st.phase {
+                0 => vec![],
+                1 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:oak_log", "count": 4}),
+                    json!({"runtime_id": 2, "name": "minecraft:oak_planks", "count": 12}),
+                    json!({"runtime_id": 3, "name": "minecraft:stick", "count": 4}),
+                    json!({"runtime_id": 4, "name": "minecraft:crafting_table", "count": 1}),
+                ],
+                2 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:wooden_pickaxe", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:cobblestone", "count": 16}),
+                    json!({"runtime_id": 3, "name": "minecraft:stick", "count": 4}),
+                ],
+                3 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:stone_pickaxe", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:stone_sword", "count": 1}),
+                    json!({"runtime_id": 3, "name": "minecraft:furnace", "count": 1}),
+                    json!({"runtime_id": 4, "name": "minecraft:iron_ingot", "count": 12}),
+                    json!({"runtime_id": 5, "name": "minecraft:flint", "count": 2}),
+                ],
+                4 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:iron_pickaxe", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:iron_sword", "count": 1}),
+                    json!({"runtime_id": 3, "name": "minecraft:water_bucket", "count": 1}),
+                    json!({"runtime_id": 4, "name": "minecraft:flint_and_steel", "count": 1}),
+                    json!({"runtime_id": 5, "name": "minecraft:cooked_beef", "count": 16}),
+                    json!({"runtime_id": 6, "name": "minecraft:cobblestone", "count": 32}),
+                    json!({"runtime_id": 7, "name": "minecraft:bow", "count": 1}),
+                    json!({"runtime_id": 8, "name": "minecraft:arrow", "count": 48}),
+                ],
+                5 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:iron_sword", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:bow", "count": 1}),
+                    json!({"runtime_id": 3, "name": "minecraft:arrow", "count": 48}),
+                    json!({"runtime_id": 4, "name": "minecraft:cooked_beef", "count": 16}),
+                    json!({"runtime_id": 5, "name": "minecraft:flint_and_steel", "count": 1}),
+                ],
+                6 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:iron_sword", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:blaze_rod", "count": 8}),
+                    json!({"runtime_id": 3, "name": "minecraft:cooked_beef", "count": 16}),
+                    json!({"runtime_id": 4, "name": "minecraft:flint_and_steel", "count": 1}),
+                ],
+                7..=9 => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:iron_sword", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:bow", "count": 1}),
+                    json!({"runtime_id": 3, "name": "minecraft:arrow", "count": 48}),
+                    json!({"runtime_id": 4, "name": "minecraft:ender_eye", "count": 14}),
+                    json!({"runtime_id": 5, "name": "minecraft:cooked_beef", "count": 16}),
+                    json!({"runtime_id": 6, "name": "minecraft:cobblestone", "count": 32}),
+                ],
+                _ => vec![
+                    json!({"runtime_id": 1, "name": "minecraft:iron_sword", "count": 1}),
+                    json!({"runtime_id": 2, "name": "minecraft:bow", "count": 1}),
+                    json!({"runtime_id": 3, "name": "minecraft:arrow", "count": 48}),
+                    json!({"runtime_id": 4, "name": "minecraft:cooked_beef", "count": 16}),
+                    json!({"runtime_id": 5, "name": "minecraft:cobblestone", "count": 32}),
+                ],
+            };
+            let actors: Vec<Value> = match st.phase {
+                5 => vec![json!({
+                    "runtime_id": "501",
+                    "kind": "minecraft:blaze",
+                    "category": "hostile",
+                    "feet": [6.0, 65.0, 0.0],
+                    "distance": 6.0
+                })],
+                6 => vec![json!({
+                    "runtime_id": "601",
+                    "kind": "minecraft:enderman",
+                    "category": "hostile",
+                    "feet": [3.0, 64.0, 0.0],
+                    "distance": 3.0
+                })],
+                10 if st.crystals_left > 0 => vec![
+                    json!({
+                        "runtime_id": "901",
+                        "kind": "minecraft:ender_crystal",
+                        "category": "crystal",
+                        "feet": [20.0, 88.0, 0.0],
+                        "distance": 31.0
+                    }),
+                    json!({
+                        "runtime_id": "999",
+                        "kind": "minecraft:ender_dragon",
+                        "category": "boss",
+                        "feet": [0.0, 75.0, 10.0],
+                        "distance": 15.0
+                    }),
+                ],
+                11 if st.dragon_hp > 0.0 => vec![json!({
+                    "runtime_id": "999",
+                    "kind": "minecraft:ender_dragon",
+                    "category": "boss",
+                    "feet": [0.0, 65.0, 3.0],
+                    "distance": 3.1,
+                    "health": st.dragon_hp
+                })],
+                _ => vec![],
+            };
+            let obs = json!({
+                "connected": true,
+                "phase": "Initialized",
+                "dimension": st.dimension,
+                "predicted_feet": st.player_pos,
+                "rotation": [0.0, 0.0],
+                "on_ground": true,
+                "vitals": { "health": 20.0, "max_health": 20.0, "hunger": 20.0, "air": 300 },
+                "inventory": { "selected": 0, "slots": slots, "armor": [] },
+                "actors": actors
+            });
+            Box::pin(async move { Ok(obs) })
+        }
+        fn send_command(
+            &self,
+            command: Command,
+            _timeout: Duration,
+        ) -> BoxFuture<'_, Result<Value, AdapterError>> {
+            let mut st = self.sim.lock().unwrap();
+            // Slightly advance player position to reflect motion during simulation.
+            st.player_pos[0] += 0.3;
+            let resp = match command {
+                Command::GetNearbyBlocks { .. } => {
+                    let blocks = match st.phase {
+                        0 => vec![json!({"position": [1, 64, 0], "runtime_id": 10, "name": "minecraft:oak_log", "distance": 1.2, "face": 1})],
+                        1 if st.placed_table => vec![json!({"position": [1, 64, 0], "runtime_id": 11, "name": "minecraft:crafting_table", "distance": 1.2, "face": 1})],
+                        4 => vec![json!({"position": [2, 64, 0], "runtime_id": 20, "name": "minecraft:portal", "distance": 2.0, "face": 1})],
+                        7 => vec![json!({"position": [2, 64, 0], "runtime_id": 20, "name": "minecraft:portal", "distance": 2.0, "face": 1})],
+                        9 if st.eyes_placed == 0 => vec![json!({"position": [2, 64, 0], "runtime_id": 30, "name": "minecraft:end_portal_frame", "distance": 2.0, "face": 1})],
+                        9 => vec![json!({"position": [2, 64, 0], "runtime_id": 31, "name": "minecraft:end_portal", "distance": 2.0, "face": 1})],
+                        _ => vec![],
+                    };
+                    json!({"center": [0, 64, 0], "radius": 10, "count": blocks.len(), "truncated": false, "blocks": blocks})
+                }
+                Command::Mine { .. } => {
+                    if st.phase == 0 {
+                        st.phase = 1;
+                    }
+                    json!({"accepted": true})
+                }
+                Command::Craft { item, .. } => {
+                    if st.phase == 1 && item.as_deref() == Some("minecraft:wooden_pickaxe") {
+                        st.phase = 2;
+                    } else if st.phase == 2 && item.as_deref() == Some("minecraft:stone_pickaxe") {
+                        st.phase = 3;
+                    } else if st.phase == 3 && item.as_deref() == Some("minecraft:iron_pickaxe") {
+                        st.phase = 4;
+                    }
+                    json!({"accepted": true})
+                }
+                Command::PlaceBlockAt { .. } => {
+                    if st.phase == 1 {
+                        st.placed_table = true;
+                    }
+                    json!({"accepted": true})
+                }
+                Command::Navigate3d { .. } => {
+                    if st.phase == 4 {
+                        st.dimension = 1;
+                        st.phase = 5;
+                    } else if st.phase == 7 {
+                        st.dimension = 0;
+                        st.phase = 8;
+                    } else if st.phase == 9 && st.eyes_placed > 0 {
+                        st.dimension = 2;
+                        st.phase = 10;
+                    }
+                    json!({"accepted": true})
+                }
+                Command::UseItem { position, .. } => {
+                    if st.phase == 8 && position.is_none() {
+                        st.phase = 9;
+                    } else if st.phase == 9 && position.is_some() {
+                        st.eyes_placed += 1;
+                    }
+                    json!({"accepted": true})
+                }
+                Command::ReleaseItem { .. } => {
+                    if st.phase == 5 {
+                        st.phase = 6;
+                    } else if st.phase == 10 && st.crystals_left > 0 {
+                        st.crystals_left -= 1;
+                        if st.crystals_left == 0 {
+                            st.phase = 11;
+                        }
+                    }
+                    json!({"accepted": true})
+                }
+                Command::Attack { .. } | Command::AttackNearest { .. } => {
+                    if st.phase == 6 {
+                        st.phase = 7;
+                    } else if st.phase == 11 {
+                        st.dragon_hp = (st.dragon_hp - 25.0).max(0.0);
+                        if st.dragon_hp <= 0.0 {
+                            st.phase = 12;
+                        }
+                    }
+                    json!({"accepted": true})
+                }
+                Command::CheckDragonDefeated => {
+                    json!({"defeated": st.phase >= 12})
+                }
+                _ => json!({"accepted": true}),
+            };
+            Box::pin(async move { Ok(resp) })
+        }
+        fn cancel_all(&self) -> BoxFuture<'_, Result<(), AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    let mut settings = Settings::default();
+    settings.llm.enabled = false;
+    settings.system2.enabled = false;
+    settings.system1.policy = System1PolicyKind::DragonHunter;
+    settings.agent.tick_interval_ms = 50;
+    settings.agent.observation_interval_ms = 100;
+
+    let memory = MemoryDb::open_in_memory().await.unwrap();
+    let adapter_ref = Arc::new(SimDragonAdapter::new());
+    let adapter: Arc<dyn MinecraftAdapter> = adapter_ref.clone();
+    let llm_client: Arc<dyn LlmClient> = Arc::new(LlamaCppClient::new(&settings.llm).unwrap());
+    let mut orchestrator = Orchestrator::new(settings, adapter, memory.clone(), llm_client);
+
+    let (_tx, rx) = watch::channel(false);
+    let summary = orchestrator.run(Some(45), rx).await.unwrap();
+
+    let final_phase = adapter_ref.sim.lock().unwrap().phase;
+    assert_eq!(summary.llm_plans_applied, 0, "must run 100% LLM-free");
+    assert!(
+        summary.dragon_defeated,
+        "Ender Dragon should be defeated autonomously (final_phase={final_phase}, final_stage={:?}, actions={})",
+        summary.final_dragon_stage, summary.actions_executed
+    );
+    assert_eq!(summary.final_dragon_stage, Some(DragonStage::Victory));
+    assert!(summary.actions_executed >= 20);
+
+    let mem_summary = memory.summary().await.unwrap();
+    assert_eq!(mem_summary.llm_runs_total, 0);
+    assert!(mem_summary.action_logs_total >= 20);
+}

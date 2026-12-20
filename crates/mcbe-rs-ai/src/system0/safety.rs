@@ -299,10 +299,14 @@ impl System0Guard {
                 )));
             }
             if !self.state.allows_mutating_actions() {
-                // In Recovery, only ConsumeItem (eating) or Halt/Observe is allowed.
-                let allowed_in_recovery = self.state == SafetyState::Recovery
-                    && action.action_type == ActionType::ConsumeItem;
-                if !allowed_in_recovery {
+                let permitted = match self.state {
+                    SafetyState::Caution => action.action_type.is_allowed_in_caution(),
+                    SafetyState::Recovery => action.action_type.is_allowed_in_recovery(),
+                    SafetyState::Retreat => action.action_type.is_allowed_in_retreat(),
+                    SafetyState::Emergency | SafetyState::Paused => false,
+                    SafetyState::Normal => true,
+                };
+                if !permitted {
                     return Err(Box::new(ActionResult::rejected(
                         &action,
                         format!(

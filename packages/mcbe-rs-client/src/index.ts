@@ -13,7 +13,16 @@ const OP_MOTION_UPDATED = 0x01;
 const OP_ACTORS_UPDATED = 0x02;
 const OP_BLOCK_UPDATED = 0x03;
 const OP_TERRAIN_ZLIB = 0x04;
+const OP_TERRAIN_DELTA_ZLIB = 0x05;
+const OP_TIME_UPDATED = 0x06;
+const OP_SUBCHUNKS_RECEIVED = 0x07;
+const OP_LOCAL_SWING = 0x08;
+const OP_ENTITY_HURT = 0x09;
+const OP_BLOCK_BREAK_PROGRESS = 0x0A;
 const OP_C2S_DRIVE = 0x10;
+const OP_C2S_DRIVE_FLIGHT = 0x11;
+const OP_C2S_DRIVE_SWIM = 0x12;
+const OP_C2S_DRIVE_CLIMB = 0x13;
 
 const textDecoder = new TextDecoder();
 
@@ -77,6 +86,32 @@ export function decodeBinaryEvent(buf: ArrayBuffer): SessionEventDto | null {
       layer: view.getUint32(17, true),
     };
   }
+  if (op === OP_TIME_UPDATED) {
+    if (buf.byteLength < 5) return null;
+    return { type: "time_updated", time: view.getInt32(1, true) };
+  }
+  if (op === OP_SUBCHUNKS_RECEIVED) {
+    if (buf.byteLength < 5) return null;
+    return { type: "sub_chunks_received", loaded_sub_chunks: view.getUint32(1, true) };
+  }
+  if (op === OP_LOCAL_SWING) {
+    return { type: "local_swing" };
+  }
+  if (op === OP_ENTITY_HURT) {
+    if (buf.byteLength < 9) return null;
+    return { type: "entity_hurt", runtime_id: view.getBigUint64(1, true).toString() };
+  }
+  if (op === OP_BLOCK_BREAK_PROGRESS) {
+    if (buf.byteLength < 18) return null;
+    const actionCode = view.getUint8(13);
+    const action = actionCode === 1 ? "start" : actionCode === 2 ? "stop" : "update";
+    return {
+      type: "block_break_progress",
+      position: [view.getInt32(1, true), view.getInt32(5, true), view.getInt32(9, true)],
+      action,
+      rate: view.getInt32(14, true),
+    };
+  }
   return null;
 }
 
@@ -100,11 +135,64 @@ export function encodeBinaryDrive(
   return new Uint8Array(buf);
 }
 
-/** Decompress and decode a zlib-compressed `/terrain.bin` response into `TerrainPayload`. */
-export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayload | null> {
+/** Encode a 20 Hz 3D flight/swim/climb movement update into a 21-byte binary frame. */
+export function encodeBinaryVerticalDrive(
+  mode: "flight" | "swim" | "climb",
+  x: number,
+  y: number,
+  z: number,
+  pitch: number,
+  yaw: number,
+): Uint8Array {
+  const buf = new ArrayBuffer(21);
+  const view = new DataView(buf);
+  view.setUint8(
+    0,
+    mode === "flight" ? OP_C2S_DRIVE_FLIGHT : mode === "swim" ? OP_C2S_DRIVE_SWIM : OP_C2S_DRIVE_CLIMB,
+  );
+  view.setFloat32(1, x, true);
+  view.setFloat32(5, y, true);
+  view.setFloat32(9, z, true);
+  view.setFloat32(13, pitch, true);
+  view.setFloat32(17, yaw, true);
+  return new Uint8Array(buf);
+}
+
+export interface DecodedTerrainBinary {
+  terrain: TerrainPayload;
+  rev?: number;
+}
+
+async function decompressZlibSlice(buf: ArrayBuffer, offset: number): Promise<ArrayBuffer | null> {
+  if (typeof DecompressionStream === "undefined") return null;
+  const compressedSlice = new Uint8Array(buf, offset);
+  const stream = new Blob([compressedSlice]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return new Response(stream).arrayBuffer();
+}
+
+function decodeAsciiLayers(bytes: Uint8Array, off: number, sizeX: number, sizeY: number, sizeZ: number): string[][] {
+  const layers: string[][] = new Array(sizeY);
+  let cursor = off;
+  for (let y = 0; y < sizeY; y++) {
+    const rows: string[] = new Array(sizeZ);
+    for (let z = 0; z < sizeZ; z++) {
+      rows[z] = textDecoder.decode(bytes.subarray(cursor, cursor + sizeX));
+      cursor += sizeX;
+    }
+    layers[y] = rows;
+  }
+  return layers;
+}
+
+/** Decompress and decode a zlib-compressed full (`0x04`) or delta (`0x05`) terrain binary frame. */
+export async function decodeTerrainBinaryWithRev(
+  buf: ArrayBuffer,
+  base?: DecodedTerrainBinary | null,
+): Promise<DecodedTerrainBinary | null> {
   if (buf.byteLength < 20) return null;
   const header = new DataView(buf, 0, 20);
-  if (header.getUint8(0) !== OP_TERRAIN_ZLIB) return null;
+  const op = header.getUint8(0);
+  if (op !== OP_TERRAIN_ZLIB && op !== OP_TERRAIN_DELTA_ZLIB) return null;
   const compression = header.getUint8(1);
   const ox = header.getInt32(2, true);
   const oy = header.getInt32(6, true);
@@ -114,18 +202,167 @@ export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayl
   const sizeZ = header.getUint16(18, true);
 
   let rawBuf: ArrayBuffer;
-  const compressedSlice = new Uint8Array(buf, 20);
-  if (compression === 1) {
-    if (typeof DecompressionStream === "undefined") return null;
-    const stream = new Blob([compressedSlice]).stream().pipeThrough(new DecompressionStream("deflate"));
-    rawBuf = await new Response(stream).arrayBuffer();
+  if (compression === 1 || compression === 2) {
+    const decompressed = await decompressZlibSlice(buf, 20);
+    if (!decompressed) return null;
+    rawBuf = decompressed;
   } else {
-    rawBuf = compressedSlice.slice().buffer;
+    rawBuf = new Uint8Array(buf, 20).slice().buffer;
   }
 
   const view = new DataView(rawBuf);
   const bytes = new Uint8Array(rawBuf);
   let off = 0;
+
+  if (op === OP_TERRAIN_DELTA_ZLIB) {
+    const baseRev = Number(view.getBigUint64(off, true)); off += 8;
+    const newRev = Number(view.getBigUint64(off, true)); off += 8;
+    if (!base || base.rev !== baseRev || !base.terrain.origin || !base.terrain.layers || !base.terrain.cells) {
+      return null;
+    }
+    const baseTerrain = base.terrain;
+    const baseOrigin = base.terrain.origin;
+    const baseLayers = base.terrain.layers;
+    const baseCells = base.terrain.cells;
+    const anchorY = view.getInt32(off, true); off += 4;
+    const bottom = view.getInt32(off, true); off += 4;
+    const px = view.getFloat32(off, true); off += 4;
+    const py = view.getFloat32(off, true); off += 4;
+    const pz = view.getFloat32(off, true); off += 4;
+    const registrySize = view.getUint32(off, true); off += 4;
+
+    const palette: Record<string, TerrainPaletteEntry> = { ...(baseTerrain.palette ?? {}) };
+    const newPalCount = view.getUint16(off, true); off += 2;
+    for (let i = 0; i < newPalCount; i++) {
+      const rid = view.getUint32(off, true); off += 4;
+      const jsonLen = view.getUint16(off, true); off += 2;
+      const jsonStr = textDecoder.decode(bytes.subarray(off, off + jsonLen));
+      off += jsonLen;
+      try {
+        palette[String(rid)] = JSON.parse(jsonStr) as TerrainPaletteEntry;
+      } catch {
+        palette[String(rid)] = {};
+      }
+    }
+
+    const deltaRidCount = view.getUint16(off, true); off += 2;
+    const deltaRids: number[] = new Array(deltaRidCount);
+    for (let i = 0; i < deltaRidCount; i++) {
+      deltaRids[i] = view.getUint32(off, true); off += 4;
+    }
+
+    const baseSy = baseLayers.length;
+    const baseSz = baseLayers[0]?.length ?? 0;
+    const baseSx = baseLayers[0]?.[0]?.length ?? 0;
+    const [box, boy, boz] = baseOrigin;
+    const shiftX = ox - box;
+    const shiftY = oy - boy;
+    const shiftZ = oz - boz;
+
+    const totalCells = sizeX * sizeY * sizeZ;
+    const cells: (number[] | null)[] = new Array(totalCells);
+    const ascii = new Uint8Array(totalCells);
+    ascii.fill(63); // '?'
+
+    // Copy overlapping region from base snapshot in world-space coordinates.
+    let dstIdx = 0;
+    for (let y = 0; y < sizeY; y++) {
+      const by = y + shiftY;
+      const yOk = by >= 0 && by < baseSy;
+      const baseLayer = yOk ? baseLayers[by] : undefined;
+      for (let z = 0; z < sizeZ; z++) {
+        const bz = z + shiftZ;
+        const yzOk = yOk && bz >= 0 && bz < baseSz;
+        const baseRow = yzOk ? baseLayer?.[bz] : undefined;
+        const baseRowOff = yzOk ? (by * baseSz + bz) * baseSx : 0;
+        for (let x = 0; x < sizeX; x++) {
+          const bx = x + shiftX;
+          if (yzOk && bx >= 0 && bx < baseSx) {
+            const prevCell = baseCells[baseRowOff + bx];
+            cells[dstIdx] = prevCell ? prevCell.slice() : null;
+            ascii[dstIdx] = baseRow ? baseRow.charCodeAt(bx) : 63;
+          } else {
+            cells[dstIdx] = null;
+          }
+          dstIdx++;
+        }
+      }
+    }
+
+    // Apply sparse changed cells.
+    const changedCount = view.getUint32(off, true); off += 4;
+    for (let i = 0; i < changedCount; i++) {
+      const ci = view.getUint32(off, true); off += 4;
+      const pIdx = view.getUint16(off, true); off += 2;
+      const sym = bytes[off++];
+      if (ci < totalCells) {
+        if (pIdx === 0xffff) {
+          cells[ci] = null;
+        } else if (pIdx === 0xfffe) {
+          cells[ci] = [];
+        } else {
+          cells[ci] = [deltaRids[pIdx]];
+        }
+        ascii[ci] = sym;
+      }
+    }
+
+    const extraCount = view.getUint32(off, true); off += 4;
+    for (let i = 0; i < extraCount; i++) {
+      const ci = view.getUint32(off, true); off += 4;
+      const rid = view.getUint32(off, true); off += 4;
+      const cell = cells[ci];
+      if (cell) cell.push(rid);
+    }
+
+    let biome_palette = baseTerrain.biome_palette;
+    let biomes = baseTerrain.biomes;
+    if (off < bytes.byteLength) {
+      const biomesChanged = bytes[off++];
+      if (biomesChanged === 1 && off + 2 <= bytes.byteLength) {
+        const bCount = view.getUint16(off, true); off += 2;
+        if (bCount > 0) {
+          biome_palette = new Array(bCount);
+          for (let i = 0; i < bCount; i++) {
+            if (off + 2 > bytes.byteLength) break;
+            const nameLen = view.getUint16(off, true); off += 2;
+            biome_palette[i] = textDecoder.decode(bytes.subarray(off, off + nameLen));
+            off += nameLen;
+          }
+          const colCount = sizeX * sizeZ;
+          if (off + colCount * 2 <= bytes.byteLength) {
+            biomes = new Array(colCount);
+            for (let i = 0; i < colCount; i++) {
+              biomes[i] = view.getUint16(off, true); off += 2;
+            }
+          }
+        }
+      }
+    }
+
+    const layers = decodeAsciiLayers(ascii, 0, sizeX, sizeY, sizeZ);
+    return {
+      rev: newRev,
+      terrain: {
+        y: anchorY,
+        bottom,
+        origin: [ox, oy, oz],
+        player: [px, py, pz],
+        registry_size: registrySize,
+        palette,
+        cells,
+        layers,
+        rows: layers[5] ?? layers[0] ?? [],
+        ...(biome_palette && biomes ? { biome_palette, biomes } : {}),
+      },
+    };
+  }
+
+  // Full terrain snapshot (`OP_TERRAIN_ZLIB = 0x04`): v2 starts with `rev: u64` and uses raw ASCII layers.
+  let rev: number | undefined;
+  if (compression === 2) {
+    rev = Number(view.getBigUint64(off, true)); off += 8;
+  }
   const anchorY = view.getInt32(off, true); off += 4;
   const bottom = view.getInt32(off, true); off += 4;
   const px = view.getFloat32(off, true); off += 4;
@@ -173,9 +410,15 @@ export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayl
   }
 
   const layersLen = view.getUint32(off, true); off += 4;
-  const layersStr = textDecoder.decode(bytes.subarray(off, off + layersLen));
-  off += layersLen;
-  const layers = JSON.parse(layersStr) as string[][];
+  let layers: string[][];
+  if (compression === 2 && layersLen === totalCells) {
+    layers = decodeAsciiLayers(bytes, off, sizeX, sizeY, sizeZ);
+    off += layersLen;
+  } else {
+    const layersStr = textDecoder.decode(bytes.subarray(off, off + layersLen));
+    off += layersLen;
+    layers = JSON.parse(layersStr) as string[][];
+  }
 
   let biome_palette: string[] | undefined;
   let biomes: number[] | undefined;
@@ -200,17 +443,26 @@ export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayl
   }
 
   return {
-    y: anchorY,
-    bottom,
-    origin: [ox, oy, oz],
-    player: [px, py, pz],
-    registry_size: registrySize,
-    palette,
-    cells,
-    layers,
-    rows: layers[5] ?? layers[0] ?? [],
-    ...(biome_palette && biomes ? { biome_palette, biomes } : {}),
+    rev,
+    terrain: {
+      y: anchorY,
+      bottom,
+      origin: [ox, oy, oz],
+      player: [px, py, pz],
+      registry_size: registrySize,
+      palette,
+      cells,
+      layers,
+      rows: layers[5] ?? layers[0] ?? [],
+      ...(biome_palette && biomes ? { biome_palette, biomes } : {}),
+    },
   };
+}
+
+/** Decompress and decode a zlib-compressed `/terrain.bin` response into `TerrainPayload`. */
+export async function decodeTerrainBinary(buf: ArrayBuffer): Promise<TerrainPayload | null> {
+  const decoded = await decodeTerrainBinaryWithRev(buf);
+  return decoded?.terrain ?? null;
 }
 
 export interface SessionConfig {
@@ -255,6 +507,7 @@ export interface McbeClient {
   getObservation?(): Promise<StatusPayload>;
   sendCommand(cmd: Command): Promise<unknown>;
   sendDriveBinary?(x: number, z: number, pitch: number, yaw: number, sprint: boolean, sneak: boolean): boolean;
+  sendDriveVerticalBinary?(mode: "flight" | "swim" | "climb", x: number, y: number, z: number, pitch: number, yaw: number): boolean;
   getTerrain(): Promise<TerrainPayload | null>;
   getTerrainBinary?(radius?: number): Promise<TerrainPayload | null>;
   getBlockState(id: number): Promise<BlockStatePayload | null>;
@@ -303,6 +556,7 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
   const lifetime = new AbortController();
   let token = options.token;
   let tokenRequest: Promise<string> | null = null;
+  let lastTerrainBase: DecodedTerrainBinary | null = null;
 
   async function getToken(): Promise<string> {
     if (lifetime.signal.aborted) throw new Error("WebSocket client disposed");
@@ -388,6 +642,9 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
           const data = JSON.parse(String(ev.data)) as Record<string, unknown>;
           if ("event" in data && data.event) {
             const event = data.event as SessionEventDto;
+            if (event.type === "world_reset" || event.type === "disconnected") {
+              lastTerrainBase = null;
+            }
             for (const listener of listeners) {
               listener(event);
             }
@@ -412,6 +669,7 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
       socket.onclose = () => {
         if (ws !== socket) return;
         ws = null;
+        lastTerrainBase = null;
         if (!opened && !options.token && token === apiToken) token = undefined;
         rejectPending("WebSocket disconnected");
         scheduleReconnect();
@@ -527,28 +785,47 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
         return false;
       }
     },
+    sendDriveVerticalBinary(mode, x, y, z, pitch, yaw) {
+      if (!binaryMode || disposed) return false;
+      const socket = ws;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+      try {
+        socket.send(encodeBinaryVerticalDrive(mode, x, y, z, pitch, yaw));
+        return true;
+      } catch {
+        return false;
+      }
+    },
     async getTerrain() {
       return (await sendCommand({ op: "terrain" })) as TerrainPayload | null;
     },
     async getTerrainBinary(radius?: number) {
       try {
         const apiToken = await getToken();
-        const query =
-          typeof radius === "number" && Number.isFinite(radius)
-            ? `?radius=${Math.max(16, Math.min(64, Math.round(radius)))}`
-            : "";
+        const params: string[] = [];
+        if (typeof radius === "number" && Number.isFinite(radius)) {
+          params.push(`radius=${Math.max(16, Math.min(64, Math.round(radius)))}`);
+        }
+        if (lastTerrainBase?.rev) {
+          params.push(`base_rev=${lastTerrainBase.rev}`);
+        }
+        const query = params.length > 0 ? `?${params.join("&")}` : "";
         const res = await fetch(`${httpBase}/terrain.bin${query}`, {
           headers: { Authorization: `Bearer ${apiToken}` },
           signal: lifetime.signal,
         });
         if (res.status === 204) return null;
         if (res.ok) {
-          const decoded = await decodeTerrainBinary(await res.arrayBuffer());
-          if (decoded) return decoded;
+          const decoded = await decodeTerrainBinaryWithRev(await res.arrayBuffer(), lastTerrainBase);
+          if (decoded) {
+            lastTerrainBase = decoded;
+            return decoded.terrain;
+          }
         }
       } catch {
         // Fallback to status terrain if binary decompression fails.
       }
+      lastTerrainBase = null;
       const status = (await sendCommand({ op: "status" })) as StatusPayload | null;
       return status?.terrain ?? null;
     },
@@ -630,6 +907,7 @@ export function createWebSocketClient(options: WebSocketClientOptions = {}): Mcb
 export function createTauriClient(): McbeClient {
   const listeners = new Set<(event: SessionEventDto) => void>();
   let unlistenPromise: Promise<() => void> | null = null;
+  let lastTerrainBase: DecodedTerrainBinary | null = null;
 
   async function getTauriCore() {
     return import("@tauri-apps/api/core");
@@ -639,6 +917,9 @@ export function createTauriClient(): McbeClient {
     if (unlistenPromise) return;
     const { listen } = await import("@tauri-apps/api/event");
     unlistenPromise = listen<SessionEventDto>("mcbe://session-event", (event) => {
+      if (event.payload.type === "world_reset" || event.payload.type === "disconnected") {
+        lastTerrainBase = null;
+      }
       for (const listener of listeners) {
         listener(event.payload);
       }
@@ -660,6 +941,31 @@ export function createTauriClient(): McbeClient {
       return invoke<unknown>("execute_command", { cmd });
     },
     async getTerrain() {
+      const { invoke } = await getTauriCore();
+      return invoke<TerrainPayload | null>("get_terrain");
+    },
+    async getTerrainBinary(radius?: number) {
+      try {
+        const { invoke } = await getTauriCore();
+        const clamped =
+          typeof radius === "number" && Number.isFinite(radius)
+            ? Math.max(16, Math.min(64, Math.round(radius)))
+            : undefined;
+        const buf = await invoke<ArrayBuffer>("get_terrain_binary", {
+          radius: clamped,
+          baseRev: lastTerrainBase?.rev ?? null,
+        });
+        if (buf && buf.byteLength >= 20) {
+          const decoded = await decodeTerrainBinaryWithRev(buf, lastTerrainBase);
+          if (decoded) {
+            lastTerrainBase = decoded;
+            return decoded.terrain;
+          }
+        }
+      } catch {
+        // Fallback to JSON terrain if binary decode fails.
+      }
+      lastTerrainBase = null;
       const { invoke } = await getTauriCore();
       return invoke<TerrainPayload | null>("get_terrain");
     },

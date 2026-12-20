@@ -144,10 +144,11 @@ async function prepareContent(pack) {
   const icons = {};
   const textures = new Map();
   for (const file of itemFiles.sort()) {
-    if (!/\.(png|tga)$/.test(file) || /_mers\.tga$/.test(file)) continue;
-    const stem = basename(file).slice(0, -4);
+    const normalized = file.replaceAll("\\", "/");
+    if (!/\.(png|tga)$/.test(normalized) || /_mers\.tga$/.test(normalized)) continue;
+    const stem = basename(normalized).slice(0, -4);
     const current = filesByStem.get(stem);
-    if (!current || file.endsWith(".png") && current.endsWith(".tga")) filesByStem.set(stem, file);
+    if (!current || normalized.endsWith(".png") && current.endsWith(".tga")) filesByStem.set(stem, normalized);
   }
   for (const { name } of Object.values(items)) {
     const stem = name.slice("minecraft:".length);
@@ -269,7 +270,9 @@ async function prepare(pack) {
         : (await stat(join(pack, tga)).catch(() => null))?.isFile() ? tga : null;
       if (!file) continue;
       textures.add(file);
-      maps[alias.toLowerCase()] = file;
+      // Convert .tga entity textures to .png during pack preparation so WebGL loads
+      // the latest Bedrock 1.26.70 textures directly without stale /mc-textures fallbacks.
+      maps[alias.toLowerCase()] = file.endsWith(".tga") ? `${file.slice(0, -4)}.png` : file;
     }
     if (!Object.keys(maps).length) continue;
     const layers = (entity.render_controllers ?? []).filter((entry) => {
@@ -302,7 +305,15 @@ async function prepare(pack) {
     const folders = new Set([...textures].map((file) => dirname(file)));
     await mkdir(output, { recursive: true });
     await Promise.all([...folders].map((dir) => mkdir(new URL(`${dir}/`, output), { recursive: true })));
-    await Promise.all([...textures].map((file) => copyFile(join(pack, file), new URL(file, output))));
+    await Promise.all([...textures].map(async (file) => {
+      if (file.endsWith(".tga")) {
+        const bytes = await readFile(join(pack, file));
+        const { width, height, rgba } = decodeTga(bytes);
+        await writeFile(new URL(`${file.slice(0, -4)}.png`, output), encodeRgbaToPng(width, height, rgba));
+      } else {
+        await copyFile(join(pack, file), new URL(file, output));
+      }
+    }));
     const temp = new URL("actors.json.tmp", output);
     await writeFile(temp, JSON.stringify(manifest));
     await rename(temp, new URL("actors.json", output));

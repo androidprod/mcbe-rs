@@ -3,7 +3,7 @@
 use crate::minecraft::MinecraftAdapter;
 use crate::minecraft::observation::current_unix_ms;
 use crate::protocol::AdapterError;
-use mcbe_rs_types::command::{Command, MinePhase};
+use mcbe_rs_types::command::{ArmorSlot, Command, EquipTarget, MinePhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -30,14 +30,34 @@ pub enum ActionType {
     Stop,
     Look,
     LookDelta,
+    LookAt,
+    LookAtActor,
     WalkZ,
     WalkX,
     Jump,
     Navigate,
+    DriveSwim,
     PickupItems,
     SelectHotbar,
     ConsumeItem,
     MineBlock,
+    PlaceBlock,
+    JumpPlaceBlock,
+    CraftItem,
+    EquipBestWeapon,
+    EquipItem,
+    EquipArmor,
+    UseItem,
+    ReleaseItem,
+    AttackEntity,
+    AttackNearest,
+    InteractActor,
+    TransferContainer,
+    CloseContainer,
+    TrackEntity,
+    FindEndCrystals,
+    TrackEnderDragon,
+    CheckDragonDefeated,
 }
 
 impl ActionType {
@@ -52,14 +72,34 @@ impl ActionType {
             "stop" => Some(Self::Stop),
             "look" => Some(Self::Look),
             "look_delta" => Some(Self::LookDelta),
+            "look_at" => Some(Self::LookAt),
+            "look_at_actor" => Some(Self::LookAtActor),
             "walk_z" => Some(Self::WalkZ),
             "walk_x" => Some(Self::WalkX),
             "jump" => Some(Self::Jump),
             "navigate" => Some(Self::Navigate),
+            "drive_swim" => Some(Self::DriveSwim),
             "pickup_items" => Some(Self::PickupItems),
             "select_hotbar" => Some(Self::SelectHotbar),
             "consume_item" => Some(Self::ConsumeItem),
             "mine_block" => Some(Self::MineBlock),
+            "place_block" => Some(Self::PlaceBlock),
+            "jump_place_block" => Some(Self::JumpPlaceBlock),
+            "craft_item" => Some(Self::CraftItem),
+            "equip_best_weapon" => Some(Self::EquipBestWeapon),
+            "equip_item" => Some(Self::EquipItem),
+            "equip_armor" => Some(Self::EquipArmor),
+            "use_item" => Some(Self::UseItem),
+            "release_item" => Some(Self::ReleaseItem),
+            "attack_entity" => Some(Self::AttackEntity),
+            "attack_nearest" => Some(Self::AttackNearest),
+            "interact_actor" => Some(Self::InteractActor),
+            "transfer_container" => Some(Self::TransferContainer),
+            "close_container" => Some(Self::CloseContainer),
+            "track_entity" => Some(Self::TrackEntity),
+            "find_end_crystals" => Some(Self::FindEndCrystals),
+            "track_ender_dragon" => Some(Self::TrackEnderDragon),
+            "check_dragon_defeated" => Some(Self::CheckDragonDefeated),
             _ => None,
         }
     }
@@ -74,14 +114,34 @@ impl ActionType {
             Self::Stop => "stop",
             Self::Look => "look",
             Self::LookDelta => "look_delta",
+            Self::LookAt => "look_at",
+            Self::LookAtActor => "look_at_actor",
             Self::WalkZ => "walk_z",
             Self::WalkX => "walk_x",
             Self::Jump => "jump",
             Self::Navigate => "navigate",
+            Self::DriveSwim => "drive_swim",
             Self::PickupItems => "pickup_items",
             Self::SelectHotbar => "select_hotbar",
             Self::ConsumeItem => "consume_item",
             Self::MineBlock => "mine_block",
+            Self::PlaceBlock => "place_block",
+            Self::JumpPlaceBlock => "jump_place_block",
+            Self::CraftItem => "craft_item",
+            Self::EquipBestWeapon => "equip_best_weapon",
+            Self::EquipItem => "equip_item",
+            Self::EquipArmor => "equip_armor",
+            Self::UseItem => "use_item",
+            Self::ReleaseItem => "release_item",
+            Self::AttackEntity => "attack_entity",
+            Self::AttackNearest => "attack_nearest",
+            Self::InteractActor => "interact_actor",
+            Self::TransferContainer => "transfer_container",
+            Self::CloseContainer => "close_container",
+            Self::TrackEntity => "track_entity",
+            Self::FindEndCrystals => "find_end_crystals",
+            Self::TrackEnderDragon => "track_ender_dragon",
+            Self::CheckDragonDefeated => "check_dragon_defeated",
         }
     }
 
@@ -95,7 +155,61 @@ impl ActionType {
                 | Self::ScanNearbyBlocks
                 | Self::Wait
                 | Self::Stop
+                | Self::FindEndCrystals
+                | Self::CheckDragonDefeated
         )
+    }
+
+    /// True if this action is permitted during `Caution` (combat, self-defense, eating, evasion).
+    pub const fn is_allowed_in_caution(self) -> bool {
+        self.is_read_only_or_halt()
+            || matches!(
+                self,
+                Self::ConsumeItem
+                    | Self::EquipBestWeapon
+                    | Self::EquipArmor
+                    | Self::EquipItem
+                    | Self::SelectHotbar
+                    | Self::AttackEntity
+                    | Self::AttackNearest
+                    | Self::TrackEntity
+                    | Self::TrackEnderDragon
+                    | Self::UseItem
+                    | Self::ReleaseItem
+                    | Self::Look
+                    | Self::LookDelta
+                    | Self::LookAt
+                    | Self::LookAtActor
+                    | Self::WalkZ
+                    | Self::WalkX
+                    | Self::Jump
+                    | Self::Navigate
+                    | Self::DriveSwim
+                    | Self::PickupItems
+                    | Self::PlaceBlock
+                    | Self::JumpPlaceBlock
+            )
+    }
+
+    /// True if this action is permitted during `Recovery` (healing, armor, swimming out of hazard).
+    pub const fn is_allowed_in_recovery(self) -> bool {
+        self.is_read_only_or_halt()
+            || matches!(self, Self::ConsumeItem | Self::EquipArmor | Self::DriveSwim)
+    }
+
+    /// True if this action is permitted during `Retreat` (eating, evasive movement, swimming).
+    pub const fn is_allowed_in_retreat(self) -> bool {
+        self.is_read_only_or_halt()
+            || matches!(
+                self,
+                Self::ConsumeItem
+                    | Self::EquipArmor
+                    | Self::WalkZ
+                    | Self::WalkX
+                    | Self::Jump
+                    | Self::DriveSwim
+                    | Self::LookDelta
+            )
     }
 
     /// True if this action is permitted when `needs_reobservation` is set.
@@ -322,18 +436,338 @@ impl AgentAction {
                 if face > 5 {
                     return Err("mine_block face must be in 0..=5".to_owned());
                 }
+                let wait = self
+                    .parameters
+                    .get("wait")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 Ok(Some(Command::Mine {
                     phase: Some(MinePhase::Start),
                     position: Some(position),
                     face: Some(face as u8),
                     aim: Some(true),
                     enforce_reach: Some(true),
-                    wait: Some(false),
+                    wait: Some(wait),
                     timeout_ms: Some(self.max_duration_ms),
                 }))
             }
+            ActionType::LookAt => {
+                let target = req_fvec3(&self.parameters, "target")?;
+                Ok(Some(Command::LookAt { target }))
+            }
+            ActionType::LookAtActor => {
+                let runtime_id = req_nonempty_str(&self.parameters, "runtime_id")?;
+                Ok(Some(Command::LookAtActor {
+                    runtime_id,
+                    lead_ticks: opt_f32(&self.parameters, "lead_ticks"),
+                    projectile_speed: opt_f32(&self.parameters, "projectile_speed"),
+                    projectile_gravity: opt_f32(&self.parameters, "projectile_gravity"),
+                }))
+            }
+            ActionType::DriveSwim => {
+                let x = req_f32(&self.parameters, "x")?.clamp(-1.0, 1.0);
+                let y = req_f32(&self.parameters, "y")?.clamp(-1.0, 1.0);
+                let z = req_f32(&self.parameters, "z")?.clamp(-1.0, 1.0);
+                let pitch = self
+                    .parameters
+                    .get("pitch")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                let yaw = self
+                    .parameters
+                    .get("yaw")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                if !pitch.is_finite() || !yaw.is_finite() {
+                    return Err("drive_swim pitch/yaw must be finite".to_owned());
+                }
+                Ok(Some(Command::DriveSwim {
+                    x,
+                    y,
+                    z,
+                    pitch: pitch.clamp(-90.0, 90.0),
+                    yaw,
+                }))
+            }
+            ActionType::PlaceBlock => {
+                let position = req_ivec3(&self.parameters, "position")?;
+                let slot = self
+                    .parameters
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8);
+                let item = self
+                    .parameters
+                    .get("item")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if slot.is_some_and(|s| s > 8) {
+                    return Err("place_block slot must be in 0..=8".to_owned());
+                }
+                Ok(Some(Command::PlaceBlockAt {
+                    position,
+                    slot,
+                    item,
+                }))
+            }
+            ActionType::JumpPlaceBlock => {
+                let slot = self
+                    .parameters
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8);
+                if slot.is_some_and(|s| s > 8) {
+                    return Err("jump_place_block slot must be in 0..=8".to_owned());
+                }
+                Ok(Some(Command::JumpPlaceBlock { slot }))
+            }
+            ActionType::CraftItem => {
+                let item = req_nonempty_str(&self.parameters, "item")?;
+                let count = self
+                    .parameters
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 64) as u8;
+                Ok(Some(Command::Craft {
+                    item: Some(item),
+                    recipe_network_id: None,
+                    count: Some(count),
+                    destination_slot: None,
+                    filter: None,
+                }))
+            }
+            ActionType::EquipBestWeapon => Ok(Some(Command::EquipBestWeapon)),
+            ActionType::EquipItem => {
+                let item = self
+                    .parameters
+                    .get("item")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let slot = self
+                    .parameters
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8);
+                if item.is_none() && slot.is_none() {
+                    return Err("equip_item requires 'item' or 'slot'".to_owned());
+                }
+                let target = match self.parameters.get("target").and_then(Value::as_str) {
+                    Some("offhand") => Some(EquipTarget::Offhand),
+                    Some("head") => Some(EquipTarget::Head),
+                    Some("torso") => Some(EquipTarget::Torso),
+                    Some("legs") => Some(EquipTarget::Legs),
+                    Some("feet") => Some(EquipTarget::Feet),
+                    _ => Some(EquipTarget::MainHand),
+                };
+                Ok(Some(Command::EquipItem {
+                    slot,
+                    item,
+                    target,
+                    hotbar_slot: None,
+                }))
+            }
+            ActionType::EquipArmor => {
+                let slot = self
+                    .parameters
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "equip_armor requires integer 'slot'".to_owned())?;
+                if slot > 35 {
+                    return Err("equip_armor slot must be in 0..=35".to_owned());
+                }
+                let armor_slot = match self.parameters.get("armor_slot").and_then(Value::as_str) {
+                    Some("head") => Some(ArmorSlot::Head),
+                    Some("torso") => Some(ArmorSlot::Torso),
+                    Some("legs") => Some(ArmorSlot::Legs),
+                    Some("feet") => Some(ArmorSlot::Feet),
+                    _ => None,
+                };
+                Ok(Some(Command::EquipArmor {
+                    slot: slot as u8,
+                    armor_slot,
+                }))
+            }
+            ActionType::UseItem => {
+                let slot = self
+                    .parameters
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8);
+                let position = self
+                    .parameters
+                    .get("position")
+                    .map(|_| req_ivec3(&self.parameters, "position"))
+                    .transpose()?;
+                let face = self
+                    .parameters
+                    .get("face")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.min(5) as u8);
+                Ok(Some(Command::UseItem {
+                    slot,
+                    position,
+                    face,
+                    click: None,
+                }))
+            }
+            ActionType::ReleaseItem => {
+                let slot = self
+                    .parameters
+                    .get("slot")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8);
+                let consume = self.parameters.get("consume").and_then(Value::as_bool);
+                Ok(Some(Command::ReleaseItem { slot, consume }))
+            }
+            ActionType::AttackEntity => {
+                let runtime_id = req_nonempty_str(&self.parameters, "runtime_id")?;
+                let enforce_reach = self
+                    .parameters
+                    .get("enforce_reach")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Ok(Some(Command::Attack {
+                    runtime_id,
+                    enforce_reach: Some(enforce_reach),
+                }))
+            }
+            ActionType::AttackNearest => {
+                let category = self
+                    .parameters
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let cooldown_ms = self.parameters.get("cooldown_ms").and_then(Value::as_u64);
+                let auto_equip = self
+                    .parameters
+                    .get("auto_equip")
+                    .and_then(Value::as_bool)
+                    .or(Some(true));
+                Ok(Some(Command::AttackNearest {
+                    category,
+                    cooldown_ms,
+                    auto_equip,
+                }))
+            }
+            ActionType::InteractActor => {
+                let runtime_id = req_nonempty_str(&self.parameters, "runtime_id")?;
+                Ok(Some(Command::InteractActor { runtime_id }))
+            }
+            ActionType::TransferContainer => {
+                let inventory_slot = self
+                    .parameters
+                    .get("inventory_slot")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "transfer_container requires 'inventory_slot'".to_owned())?
+                    as u8;
+                let container_slot = self
+                    .parameters
+                    .get("container_slot")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "transfer_container requires 'container_slot'".to_owned())?
+                    as u8;
+                let to_container = self
+                    .parameters
+                    .get("to_container")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let count = self
+                    .parameters
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 64) as u8;
+                Ok(Some(Command::TransferContainer {
+                    inventory_slot,
+                    container_slot,
+                    to_container,
+                    count,
+                }))
+            }
+            ActionType::CloseContainer => Ok(Some(Command::CloseContainer)),
+            ActionType::TrackEntity => {
+                let runtime_id = self
+                    .parameters
+                    .get("runtime_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let clear = self.parameters.get("clear").and_then(Value::as_bool);
+                let aim = self
+                    .parameters
+                    .get("aim")
+                    .and_then(Value::as_bool)
+                    .or(Some(true));
+                Ok(Some(Command::TrackEntity {
+                    runtime_id,
+                    clear,
+                    aim,
+                    lead_ticks: opt_f32(&self.parameters, "lead_ticks"),
+                    projectile_speed: opt_f32(&self.parameters, "projectile_speed"),
+                    projectile_gravity: opt_f32(&self.parameters, "projectile_gravity"),
+                }))
+            }
+            ActionType::FindEndCrystals => {
+                let radius = opt_f32(&self.parameters, "radius").or(Some(128.0));
+                Ok(Some(Command::FindEndCrystals { radius }))
+            }
+            ActionType::TrackEnderDragon => {
+                let aim = self
+                    .parameters
+                    .get("aim")
+                    .and_then(Value::as_bool)
+                    .or(Some(true));
+                Ok(Some(Command::TrackEnderDragon {
+                    aim,
+                    lead_ticks: opt_f32(&self.parameters, "lead_ticks").or(Some(4.0)),
+                    projectile_speed: opt_f32(&self.parameters, "projectile_speed").or(Some(3.0)),
+                    projectile_gravity: opt_f32(&self.parameters, "projectile_gravity")
+                        .or(Some(0.05)),
+                }))
+            }
+            ActionType::CheckDragonDefeated => Ok(Some(Command::CheckDragonDefeated)),
         }
     }
+}
+
+fn req_nonempty_str(params: &Value, key: &str) -> Result<String, String> {
+    let val = params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing non-empty string parameter '{key}'"))?;
+    Ok(val.to_owned())
+}
+
+fn opt_f32(params: &Value, key: &str) -> Option<f32> {
+    params
+        .get(key)
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+}
+
+fn req_fvec3(params: &Value, key: &str) -> Result<[f32; 3], String> {
+    let arr = params
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("missing array parameter '{key}'"))?;
+    if arr.len() != 3 {
+        return Err(format!("parameter '{key}' must have 3 numbers"));
+    }
+    let mut out = [0.0f32; 3];
+    for (i, v) in arr.iter().enumerate() {
+        let n = v
+            .as_f64()
+            .ok_or_else(|| format!("parameter '{key}[{i}]' must be numeric"))?
+            as f32;
+        if !n.is_finite() {
+            return Err(format!("parameter '{key}[{i}]' must be finite"));
+        }
+        out[i] = n;
+    }
+    Ok(out)
 }
 
 fn req_f32(params: &Value, key: &str) -> Result<f32, String> {

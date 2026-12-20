@@ -504,6 +504,31 @@ impl BlockWorld {
         self.chunks.contains_key(&(cx, cy, cz))
     }
 
+    /// Borrow a retained sub-chunk directly for zero-allocation bulk scanning.
+    pub fn sub_chunk(&self, cx: i32, cy: i32, cz: i32) -> Option<&SubChunk> {
+        self.chunks.get(&(cx, cy, cz))
+    }
+
+    /// Zero-allocation stack lookup of block layer runtime IDs (up to 4 layers).
+    pub fn runtime_ids_into(&self, x: i32, y: i32, z: i32, out: &mut [u32; 4]) -> Option<usize> {
+        let chunk = self
+            .chunks
+            .get(&(x.div_euclid(16), y.div_euclid(16), z.div_euclid(16)))?;
+        let lx = x.rem_euclid(16) as u8;
+        let ly = y.rem_euclid(16) as u8;
+        let lz = z.rem_euclid(16) as u8;
+        let mut count = 0usize;
+        for layer in &chunk.layers {
+            if let Some(id) = layer.runtime_id(lx, ly, lz) {
+                if count < out.len() {
+                    out[count] = id;
+                    count += 1;
+                }
+            }
+        }
+        Some(count)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
@@ -514,8 +539,9 @@ impl CollisionWorld for BlockWorld {
         if !self.hashed_ids {
             return BlockCollision::Unknown;
         }
-        self.runtime_ids(x, y, z)
-            .map_or(BlockCollision::Unknown, |ids| self.collision_for_ids(&ids))
+        let mut ids = [0u32; 4];
+        self.runtime_ids_into(x, y, z, &mut ids)
+            .map_or(BlockCollision::Unknown, |n| self.collision_for_ids(&ids[..n]))
     }
 }
 

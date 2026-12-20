@@ -175,12 +175,7 @@ export class VanillaActors {
   }
 
   private texture(path: string) {
-    // Prefer pre-converted PNG in /mc-textures/ for TGA vanilla entity textures (e.g. dragon.tga)
-    // to avoid slow or alpha-quirky client-side TGA decoding in WebGL.
-    const resolvedPath =
-      path.endsWith(".tga") && path.startsWith(`${ROOT}textures/`)
-        ? `/mc-textures/${path.slice(`${ROOT}textures/`.length, -4)}.png`
-        : path;
+    const resolvedPath = path;
     let record = this.textures.get(resolvedPath);
     if (!record) {
       record = { ready: false, image: null };

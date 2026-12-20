@@ -266,7 +266,7 @@ mod tests {
     fn symlink_cache_file_is_rejected() {
         let (root, cache) = temp_cache();
         std::os::unix::fs::symlink("account.lock", cache.file_path()).unwrap();
-        assert!(cache.load(mcbe_rs_core::GAME_VERSION).unwrap_err().to_string().len() > 0);
+        assert!(cache.load(mcbe_rs_core::GAME_VERSION).is_err());
         drop(cache);
         fs::remove_dir_all(root).unwrap();
     }

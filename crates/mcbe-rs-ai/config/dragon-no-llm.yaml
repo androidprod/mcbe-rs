@@ -1,0 +1,49 @@
+# Autonomous Ender Dragon progression config (100% LLM-free)
+# Auth tokens must NOT be written here in plaintext.
+# Set MCBE_API_TOKEN (or MCBE_API_TOKEN_FILE) in your environment.
+
+agent:
+  name: bedrock-dragon-ai
+  mode: autonomous
+  tick_interval_ms: 400
+  observation_interval_ms: 800
+
+minecraft:
+  api_url: ws://127.0.0.1:8787/ws
+  auth_token_env: MCBE_API_TOKEN
+  reconnect: true
+  reconnect_interval_seconds: 5
+
+llm:
+  enabled: false
+  provider: llama_cpp
+  base_url: http://127.0.0.1:8081/v1
+  model: local-3b
+  timeout_seconds: 90
+  temperature: 0.4
+  max_tokens: 700
+
+system0:
+  enabled: true
+  emergency_stop: true
+  max_action_duration_ms: 1500
+  max_concurrent_actions: 1
+  stop_on_disconnect: true
+
+system1:
+  policy: dragon_hunter
+  enabled: true
+
+system2:
+  enabled: false
+  goal_generation: false
+  reflection: false
+  reflection_interval_seconds: 1800
+
+memory:
+  database: ./data/bedrock-ai/dragon-memory.db
+  checkpoint_interval_seconds: 20
+
+logging:
+  level: info
+  directory: ./data/bedrock-ai/logs

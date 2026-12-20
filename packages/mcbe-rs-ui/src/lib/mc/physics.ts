@@ -17,6 +17,8 @@ export type PlayerBody = {
   pitch: number;
   onGround: boolean;
   sneaking: boolean;
+  swimming?: boolean;
+  crawling?: boolean;
   eyeHeight?: number;
   inLiquid?: "water" | "lava" | null;
   climbing?: boolean;
@@ -25,8 +27,10 @@ export type PlayerBody = {
 export const WIDTH = 0.6;
 export const STANDING_HEIGHT = 1.8;
 export const SNEAKING_HEIGHT = 1.5;
+export const SWIM_CRAWL_HEIGHT = 0.6;
 export const STANDING_EYE = 1.62;
 export const SNEAKING_EYE = 1.27;
+export const SWIM_CRAWL_EYE = 0.4;
 const GRAVITY = 28;
 const JUMP = 9.2;
 const MAX_FALL_SPEED = 16;
@@ -34,15 +38,18 @@ const MAX_FALL_SPEED = 16;
 const WALK = 4.317;
 const SPRINT = 5.8;
 const SNEAK = 1.8;
+const CRAWL = 1.3;
 const WATER_SPEED = 2.4;
+const SWIM_SPEED = 4.5;
 const LAVA_SPEED = 1.35;
 const EPSILON = 0.0001;
 export const FULL_BLOCK: readonly CollisionBox[] = [[0, 0, 0, 1, 1, 1]];
 const NO_BOXES: readonly CollisionBox[] = [];
 
 export function playerAabb(body: PlayerBody): CollisionBox {
-  const eye = body.eyeHeight ?? (body.sneaking ? SNEAKING_EYE : STANDING_EYE);
-  const h = body.sneaking ? SNEAKING_HEIGHT : STANDING_HEIGHT;
+  const prone = Boolean(body.swimming || body.crawling);
+  const eye = body.eyeHeight ?? (prone ? SWIM_CRAWL_EYE : body.sneaking ? SNEAKING_EYE : STANDING_EYE);
+  const h = prone ? SWIM_CRAWL_HEIGHT : body.sneaking ? SNEAKING_HEIGHT : STANDING_HEIGHT;
   const feetY = body.pos.y - eye;
   return [
     body.pos.x - WIDTH / 2,
@@ -178,6 +185,7 @@ export type MoveInput = {
   jump: boolean;
   sneak: boolean;
   sprint: boolean;
+  crawl?: boolean;
 };
 
 export function movementDirection(forward: number, strafe: number, yaw: number) {
@@ -200,13 +208,31 @@ export function stepPlayer(
   const prevEye = body.eyeHeight ?? STANDING_EYE;
   const feetY = body.pos.y - prevEye;
 
-  const ceilingForcesSneak =
-    !input.sneak &&
-    aabbOverlapsWorld(world, body.pos.x, feetY, body.pos.z, STANDING_HEIGHT) &&
-    !aabbOverlapsWorld(world, body.pos.x, feetY, body.pos.z, SNEAKING_HEIGHT);
-  const effectiveSneak = input.sneak || ceilingForcesSneak;
-  const hitboxHeight = effectiveSneak ? SNEAKING_HEIGHT : STANDING_HEIGHT;
-  const targetEye = effectiveSneak ? SNEAKING_EYE : STANDING_EYE;
+  const bx = Math.floor(body.pos.x);
+  const bz = Math.floor(body.pos.z);
+  const liquid =
+    world.isLiquidAt?.(bx, Math.floor(feetY + 0.15), bz) ??
+    world.isLiquidAt?.(bx, Math.floor(feetY + 0.55), bz) ??
+    null;
+
+  const standingBlocked = aabbOverlapsWorld(world, body.pos.x, feetY, body.pos.z, STANDING_HEIGHT);
+  const sneakingBlocked =
+    standingBlocked && aabbOverlapsWorld(world, body.pos.x, feetY, body.pos.z, SNEAKING_HEIGHT);
+  const crawlingClear = !aabbOverlapsWorld(world, body.pos.x, feetY, body.pos.z, SWIM_CRAWL_HEIGHT);
+
+  const waterAtHead = world.isLiquidAt?.(bx, Math.floor(feetY + 0.75), bz) === "water";
+  const swimming =
+    liquid === "water" &&
+    ((input.sprint && input.forward > 0) ||
+      (Boolean(body.swimming) && (input.forward > 0 || waterAtHead || (standingBlocked && crawlingClear))));
+  const ceilingForcesCrawl = !swimming && sneakingBlocked && crawlingClear;
+  const crawling = !swimming && !liquid && (ceilingForcesCrawl || Boolean(input.crawl));
+  const ceilingForcesSneak = !swimming && !crawling && !input.sneak && standingBlocked && !sneakingBlocked;
+  const effectiveSneak = !swimming && !crawling && (input.sneak || ceilingForcesSneak);
+
+  const prone = swimming || crawling;
+  const hitboxHeight = prone ? SWIM_CRAWL_HEIGHT : effectiveSneak ? SNEAKING_HEIGHT : STANDING_HEIGHT;
+  const targetEye = prone ? SWIM_CRAWL_EYE : effectiveSneak ? SNEAKING_EYE : STANDING_EYE;
   const nextEye =
     Math.abs(targetEye - prevEye) < 0.002
       ? targetEye
@@ -214,15 +240,12 @@ export function stepPlayer(
   body.eyeHeight = nextEye;
   body.pos.y = feetY + nextEye;
   body.sneaking = effectiveSneak;
+  body.swimming = swimming;
+  body.crawling = crawling;
 
-  const bx = Math.floor(body.pos.x);
-  const bz = Math.floor(body.pos.z);
-  const liquid =
-    world.isLiquidAt?.(bx, Math.floor(feetY + 0.15), bz) ??
-    world.isLiquidAt?.(bx, Math.floor(feetY + hitboxHeight * 0.55), bz) ??
-    null;
   const climbing =
     !liquid &&
+    !crawling &&
     Boolean(
       world.isClimbable?.(bx, Math.floor(feetY + 0.15), bz) ||
         world.isClimbable?.(bx, Math.floor(feetY + 0.9), bz),
@@ -232,20 +255,36 @@ export function stepPlayer(
 
   const speed = liquid === "lava"
     ? LAVA_SPEED
-    : liquid === "water"
-      ? WATER_SPEED
-      : effectiveSneak
-        ? SNEAK
-        : input.sprint
-          ? SPRINT
-          : WALK;
+    : swimming
+      ? SWIM_SPEED
+      : liquid === "water"
+        ? WATER_SPEED
+        : crawling
+          ? CRAWL
+          : effectiveSneak
+            ? SNEAK
+            : input.sprint
+              ? SPRINT
+              : WALK;
   const { x: wishX, z: wishZ } = movementDirection(input.forward, input.strafe, body.yaw);
 
   body.vel.x = wishX * speed;
   body.vel.z = wishZ * speed;
 
   let jumped = false;
-  if (liquid) {
+  if (swimming) {
+    const look = lookDirection(body.yaw, body.pitch);
+    if (input.jump) {
+      body.vel.y = 3.2;
+    } else if (input.sneak) {
+      body.vel.y = -3.0;
+    } else if (input.forward > 0) {
+      body.vel.y = look.y * SWIM_SPEED * input.forward;
+    } else {
+      body.vel.y *= Math.max(0, 1 - 6 * dt);
+    }
+    body.onGround = false;
+  } else if (liquid) {
     const buoyGravity = liquid === "lava" ? GRAVITY * 0.14 : GRAVITY * 0.2;
     const sinkCap = liquid === "lava" ? -1.4 : -2.6;
     if (input.jump) {
@@ -266,7 +305,7 @@ export function stepPlayer(
     }
   } else {
     body.vel.y = Math.max(-MAX_FALL_SPEED, body.vel.y - GRAVITY * dt);
-    jumped = input.jump && body.onGround;
+    jumped = input.jump && body.onGround && !ceilingForcesCrawl;
     if (jumped) {
       body.vel.y = JUMP;
       body.onGround = false;

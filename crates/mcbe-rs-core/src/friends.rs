@@ -801,41 +801,51 @@ pub async fn connect_friend_world(
                 let target_u64 = network_id
                     .parse::<u64>()
                     .context("invalid LAN NetherNet numeric ID")?;
-                let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+                // Official Bedrock clients may send LAN MessagePacket replies to UDP port 7551.
+                // Prefer binding port 7551 (with explicit broadcast_address so discovery still runs),
+                // falling back to ephemeral port 0 when port 7551 is already in use locally.
+                async fn open_lan_signaling(
+                    target_broadcast: SocketAddr,
+                ) -> Result<(Arc<LanSignaling>, u16)> {
+                    let cfg = LanConfig {
+                        broadcast_address: Some(target_broadcast),
+                        ..LanConfig::default()
+                    };
+                    let port_7551 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7551);
+                    match LanSignaling::with_config(rand::random(), port_7551, cfg.clone()).await {
+                        Ok(lan) => Ok((Arc::new(lan), 7551)),
+                        Err(_) => {
+                            let port_ephemeral =
+                                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                            let lan = LanSignaling::with_config(
+                                rand::random(),
+                                port_ephemeral,
+                                cfg,
+                            )
+                            .await
+                            .context("starting LAN NetherNet signaling")?;
+                            Ok((Arc::new(lan), 0))
+                        }
+                    }
+                }
 
                 // Prefer direct UDP discovery to the previously discovered peer address when known,
                 // falling back to standard LAN broadcast if needed.
-                let mut resolved_lan: Option<(Arc<LanSignaling>, SocketAddr)> = None;
-                let mut candidates: Vec<(Option<SocketAddr>, Duration)> = Vec::new();
+                let mut resolved_lan: Option<(Arc<LanSignaling>, SocketAddr, u16)> = None;
+                let broadcast_7551 = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 7551);
+                let mut candidates: Vec<(SocketAddr, Duration)> = Vec::new();
                 if let Some(peer_addr) = *addr {
-                    candidates.push((Some(peer_addr), Duration::from_secs(3)));
+                    candidates.push((peer_addr, Duration::from_secs(3)));
                 }
-                candidates.push((None, Duration::from_secs(3)));
+                candidates.push((broadcast_7551, Duration::from_secs(3)));
 
-                for (direct_peer, wait_dur) in candidates {
-                    let local_id: u64 = rand::random();
-                    let lan = if let Some(peer_addr) = direct_peer {
-                        let cfg = LanConfig {
-                            broadcast_address: Some(peer_addr),
-                            ..LanConfig::default()
-                        };
-                        Arc::new(
-                            LanSignaling::with_config(local_id, bind_addr, cfg)
-                                .await
-                                .context("starting directed LAN NetherNet signaling")?,
-                        )
-                    } else {
-                        Arc::new(
-                            LanSignaling::new(local_id, bind_addr)
-                                .await
-                                .context("starting broadcast LAN NetherNet signaling")?,
-                        )
-                    };
-
+                for (target_dest, wait_dur) in candidates {
+                    let (lan, bound_port) = open_lan_signaling(target_dest).await?;
                     let discover_deadline = tokio::time::Instant::now() + wait_dur;
                     while tokio::time::Instant::now() < discover_deadline {
                         if let Some(found_addr) = lan.get_address(target_u64).await {
-                            resolved_lan = Some((lan, found_addr));
+                            resolved_lan = Some((lan, found_addr, bound_port));
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -845,13 +855,13 @@ pub async fn connect_friend_world(
                     }
                 }
 
-                let (lan, peer_addr) = resolved_lan.ok_or_else(|| {
+                let (lan, peer_addr, bound_port) = resolved_lan.ok_or_else(|| {
                     anyhow!(
                         "LAN NetherNet host (id={network_id}) did not respond to UDP discovery"
                     )
                 })?;
                 eprintln!(
-                    "[friend-join] [LAN 2/4] Discovered LAN peer at {peer_addr}; dialing NetherNet..."
+                    "[friend-join] [LAN 2/4] Discovered LAN peer at {peer_addr} (local_port={bound_port}); dialing NetherNet..."
                 );
 
                 // Try unsigned LAN offer first (fits cleanly inside a single UDP datagram
@@ -875,15 +885,7 @@ pub async fn connect_friend_world(
                         eprintln!(
                             "[friend-join] [LAN 3/4] Unsigned LAN offer failed ({first_err:#}); retrying with signed a=identity on fresh socket..."
                         );
-                        let fresh_cfg = LanConfig {
-                            broadcast_address: Some(peer_addr),
-                            ..LanConfig::default()
-                        };
-                        let fresh_lan = Arc::new(
-                            LanSignaling::with_config(rand::random(), bind_addr, fresh_cfg)
-                                .await
-                                .context("starting fresh LAN signaling for signed retry")?,
-                        );
+                        let (fresh_lan, _) = open_lan_signaling(peer_addr).await?;
                         let redisco_deadline =
                             tokio::time::Instant::now() + Duration::from_secs(3);
                         while tokio::time::Instant::now() < redisco_deadline {

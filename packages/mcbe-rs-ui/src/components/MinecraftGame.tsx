@@ -216,6 +216,7 @@ export function MinecraftGame({
   const keysRef = useRef<Keys>({ ...RELEASED_KEYS });
   const sprintToggleRef = useRef(false);
   const sneakToggleRef = useRef(false);
+  const crawlToggleRef = useRef(false);
   const lastForwardPressRef = useRef(0);
   const touchMoveRef = useRef<{ forward: number; strafe: number }>({ forward: 0, strafe: 0 });
   const touchJumpHeldRef = useRef(false);
@@ -238,6 +239,7 @@ export function MinecraftGame({
   const externalSwingUntil = useRef(0);
   const externalMotionRef = useRef<ExternalMotion | null>(null);
   const worldTimeRef = useRef<{ baseTicks: number; receivedAt: number } | null>(null);
+  const damageFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastHealthRef = useRef<number | null>(null);
   const lastLevelRef = useRef<number | null>(null);
 
@@ -433,6 +435,7 @@ export function MinecraftGame({
       keysRef.current = { ...RELEASED_KEYS };
       sprintToggleRef.current = false;
       sneakToggleRef.current = false;
+      crawlToggleRef.current = false;
       touchMoveRef.current = { forward: 0, strafe: 0 };
       touchJumpHeldRef.current = false;
       jumpUntil.current = 0;
@@ -823,23 +826,49 @@ export function MinecraftGame({
     }
   }, [status?.connected, status?.inventory]);
 
+  // Clean up damage flash timer on unmount
+  useEffect(() => () => {
+    if (damageFlashTimerRef.current !== null) {
+      clearTimeout(damageFlashTimerRef.current);
+      damageFlashTimerRef.current = null;
+    }
+  }, []);
+
   // Monitor vitals for hurt flash & level up sound
   useEffect(() => {
-    if (!playing || practice) {
+    const clearDamageFlash = () => {
+      if (damageFlashTimerRef.current !== null) {
+        clearTimeout(damageFlashTimerRef.current);
+        damageFlashTimerRef.current = null;
+      }
+      setDamageFlash(false);
+    };
+
+    if (!playing || practice || status?.respawning) {
+      clearDamageFlash();
       lastHealthRef.current = null;
       lastLevelRef.current = null;
       return;
     }
     const hp = status?.vitals?.health ?? null;
+    if (hp !== null && hp <= 0) {
+      clearDamageFlash();
+      lastHealthRef.current = hp;
+      return;
+    }
     if (hp !== null && lastHealthRef.current !== null && hp < lastHealthRef.current) {
       sound.playHurt();
       setDamageFlash(true);
-      const t = setTimeout(() => setDamageFlash(false), 260);
-      lastHealthRef.current = hp;
-      return () => clearTimeout(t);
+      if (damageFlashTimerRef.current !== null) {
+        clearTimeout(damageFlashTimerRef.current);
+      }
+      damageFlashTimerRef.current = setTimeout(() => {
+        damageFlashTimerRef.current = null;
+        setDamageFlash(false);
+      }, 260);
     }
     if (hp !== null) lastHealthRef.current = hp;
-  }, [playing, practice, status?.vitals?.health]);
+  }, [playing, practice, status?.respawning, status?.vitals?.health]);
 
   useEffect(() => {
     if (!playing || practice) return;
@@ -1763,6 +1792,7 @@ export function MinecraftGame({
       keysRef.current = { ...RELEASED_KEYS };
       sprintToggleRef.current = false;
       sneakToggleRef.current = false;
+      crawlToggleRef.current = false;
       touchMoveRef.current = { forward: 0, strafe: 0 };
       touchJumpHeldRef.current = false;
       jumpUntil.current = 0;
@@ -1793,7 +1823,8 @@ export function MinecraftGame({
     let stepDistance = 0;
     let mineTickAccum = 0;
     let currentFov = viewOptions.current.fov;
-    let sneakDrop = 0;
+    let lastSentSwim = false;
+    let lastSentCrawl = false;
     let lastLiquid: "water" | "lava" | null = null;
     let lastAiBadge = false;
     let lastUserControlAt = 0;
@@ -1876,6 +1907,9 @@ export function MinecraftGame({
         body.vel.z = 0;
         body.onGround = false;
         body.sneaking = false;
+        body.swimming = false;
+        body.crawling = false;
+        crawlToggleRef.current = false;
         body.eyeHeight = STANDING_EYE;
         const { x: fx, z: fz } = movementDirection(forward, strafe, body.yaw);
         const hSpeed = sprinting ? 14.0 : 8.5;
@@ -1924,8 +1958,12 @@ export function MinecraftGame({
             jump: jumpHeldInWaterOrClimb || (jumpUntil.current !== 0 && jumpRequest !== 0),
             sneak: sneaking,
             sprint: sprinting,
+            crawl: crawlToggleRef.current,
           }, fixedStep);
-          if (jumped) jumpUntil.current = 0;
+          if (jumped) {
+            jumpUntil.current = 0;
+            crawlToggleRef.current = false;
+          }
           physicsTime -= fixedStep;
         }
       } else if (!practice && serverReady) {
@@ -1965,9 +2003,30 @@ export function MinecraftGame({
         physicsTime = 0;
       }
 
-      const moveKeys = `${forward}:${strafe}:${flyY}:${sprinting ? 1 : 0}:${sneaking ? 1 : 0}:${flightActive ? 1 : 0}`;
+      const swimActive = Boolean(!flightActive && body.inLiquid === "water");
+      const wantSwim = Boolean(!flightActive && body.swimming);
+      const wantCrawl = Boolean(!flightActive && body.crawling);
+      if (driveReady && wantSwim !== lastSentSwim) {
+        lastSentSwim = wantSwim;
+        void client.sendCommand({ op: "set_locomotion", mode: "swim", enabled: wantSwim }).catch(() => {});
+      }
+      if (driveReady && wantCrawl !== lastSentCrawl) {
+        lastSentCrawl = wantCrawl;
+        void client.sendCommand({ op: "set_locomotion", mode: "crawl", enabled: wantCrawl }).catch(() => {});
+      }
+
+      const swimY = swimActive
+        ? (keys.jump || touchJumpHeldRef.current
+            ? 1
+            : sneaking
+              ? -1
+              : wantSwim && forward > 0
+                ? Math.max(-1, Math.min(1, lookDirection(body.yaw, body.pitch).y))
+                : 0)
+        : 0;
+      const moveKeys = `${forward}:${strafe}:${flightActive ? flyY : swimY.toFixed(2)}:${sprinting ? 1 : 0}:${sneaking ? 1 : 0}:${flightActive ? 1 : 0}:${swimActive ? 1 : 0}:${wantCrawl ? 1 : 0}`;
       const shouldSendStop = !userControlling && wasUserActive;
-      const driveIntervalMs = flightActive ? 50 : client.sendDriveBinary ? 50 : 100;
+      const driveIntervalMs = flightActive || swimActive ? 50 : client.sendDriveBinary ? 50 : 100;
       if (driveReady && !driving && (userControlling ? (moveKeys !== lastKeys || now - lastDriveAt >= driveIntervalMs) : shouldSendStop)) {
         const { x, z } = movementDirection(forward, strafe, body.yaw);
         const { pitch: mcPitch, yaw: mcYaw } = mcYawPitch(body.yaw, body.pitch);
@@ -1979,17 +2038,49 @@ export function MinecraftGame({
           setAiSyncing(false);
         }
         if (flightActive) {
-          driving = true;
-          void client.sendCommand({
-            op: "drive_flight",
-            x: forward !== 0 || strafe !== 0 ? x : 0,
-            y: flyY,
-            z: forward !== 0 || strafe !== 0 ? z : 0,
-            pitch: mcPitch,
-            yaw: mcYaw,
-          })
-            .catch(() => {})
-            .finally(() => { driving = false; });
+          const sentBin = client.sendDriveVerticalBinary?.(
+            "flight",
+            forward !== 0 || strafe !== 0 ? x : 0,
+            flyY,
+            forward !== 0 || strafe !== 0 ? z : 0,
+            mcPitch,
+            mcYaw,
+          );
+          if (!sentBin) {
+            driving = true;
+            void client.sendCommand({
+              op: "drive_flight",
+              x: forward !== 0 || strafe !== 0 ? x : 0,
+              y: flyY,
+              z: forward !== 0 || strafe !== 0 ? z : 0,
+              pitch: mcPitch,
+              yaw: mcYaw,
+            })
+              .catch(() => {})
+              .finally(() => { driving = false; });
+          }
+        } else if (swimActive) {
+          const sentBin = client.sendDriveVerticalBinary?.(
+            "swim",
+            forward !== 0 || strafe !== 0 ? x : 0,
+            swimY,
+            forward !== 0 || strafe !== 0 ? z : 0,
+            mcPitch,
+            mcYaw,
+          );
+          if (!sentBin) {
+            driving = true;
+            void client.sendCommand({
+              op: "drive_swim",
+              x: forward !== 0 || strafe !== 0 ? x : 0,
+              y: swimY,
+              z: forward !== 0 || strafe !== 0 ? z : 0,
+              pitch: mcPitch,
+              yaw: mcYaw,
+            })
+              .catch(() => {})
+              .finally(() => { driving = false; });
+          }
         } else {
           const sentBin = client.sendDriveBinary?.(
             userMoving ? x : 0,
@@ -2092,15 +2183,21 @@ export function MinecraftGame({
         : userControlling
           ? (body.sneaking || sneaking)
           : Boolean(externalMotionRef.current?.sneaking);
-      const targetFov = keys.zoom ? Math.min(35, baseFov * 0.45) : baseFov + (effectiveSprinting ? 8 : 0);
+      const effectiveSwimming = practice
+        ? Boolean(body.swimming)
+        : userControlling
+          ? Boolean(body.swimming)
+          : Boolean(liveStatus?.swimming);
+      const effectiveCrawling = practice
+        ? Boolean(body.crawling)
+        : userControlling
+          ? Boolean(body.crawling)
+          : Boolean(liveStatus?.crawling);
+      const targetFov = keys.zoom ? Math.min(35, baseFov * 0.45) : baseFov + (effectiveSprinting || effectiveSwimming ? 8 : 0);
       currentFov += (targetFov - currentFov) * Math.min(1, dt * 14);
       const eyeHeight = body.eyeHeight ?? STANDING_EYE;
-      const baseFeetY = body.pos.y - eyeHeight;
-      const targetSneakDrop = effectiveSneaking ? 0.35 : 0;
-      sneakDrop += (targetSneakDrop - sneakDrop) * Math.min(1, dt * 16);
-
-      const feetY = baseFeetY;
-      const eyeY = feetY + STANDING_EYE - sneakDrop;
+      const feetY = body.pos.y - eyeHeight;
+      const eyeY = body.pos.y;
       if (activeCamera === "first") {
         camera.position.set(body.pos.x, eyeY, body.pos.z);
         camera.rotation.set(body.pitch, body.yaw, 0, "YXZ");
@@ -2340,6 +2437,8 @@ export function MinecraftGame({
         isMoving,
         isSprinting: effectiveSprinting,
         isSneaking: effectiveSneaking,
+        isSwimming: effectiveSwimming,
+        isCrawling: effectiveCrawling,
         isSwinging: swingingNow,
       });
       if (paperDoll) {
@@ -2354,7 +2453,8 @@ export function MinecraftGame({
             isOnGround: body.onGround,
             isSwinging: swingingNow,
             pitch: body.pitch,
-            isSwimming: Boolean(liveStatus?.swimming),
+            isSwimming: effectiveSwimming,
+            isCrawling: effectiveCrawling,
             isGliding: Boolean(liveStatus?.gliding),
           });
           paperDollDt = 0;
@@ -2730,6 +2830,9 @@ export function MinecraftGame({
       if (code === kb.moveBackward) k.backward = true;
       if (code === kb.moveRight) k.right = true;
       if (code === kb.zoom) k.zoom = true;
+      if (code === "KeyX" && !e.repeat) {
+        crawlToggleRef.current = !crawlToggleRef.current;
+      }
       if (code === kb.jump) {
         e.preventDefault();
         k.jump = true;
@@ -2966,7 +3069,7 @@ export function MinecraftGame({
       {/* Environmental & Damage Vignettes */}
       {playing && submerged === "water" && <div className="ore-vignette ore-vignette--water" />}
       {playing && submerged === "lava" && <div className="ore-vignette ore-vignette--lava" />}
-      {playing && damageFlash && <div className="ore-vignette ore-vignette--damage" />}
+      {playing && !status?.respawning && damageFlash && <div className="ore-vignette ore-vignette--damage" />}
 
       {/* World Loading Overlay */}
       {isWorldLoading && (

@@ -34,6 +34,7 @@ export class LocalAvatar {
   private walkPhase = 0;
   private swingPhase = 0;
   private sneakBlend = 0;
+  private proneBlend = 0;
 
   constructor() {
     const skinMat = new THREE.MeshLambertMaterial({ alphaTest: 0.5 });
@@ -336,6 +337,8 @@ export class LocalAvatar {
       isMoving: boolean;
       isSprinting: boolean;
       isSneaking: boolean;
+      isSwimming?: boolean;
+      isCrawling?: boolean;
       isSwinging: boolean;
     },
   ): void {
@@ -345,11 +348,14 @@ export class LocalAvatar {
     this.group.position.set(opts.feetX, opts.feetY, opts.feetZ);
     // In Three.js +Z is player back and -Z is camera look forward, so rotate model by yaw + PI
     this.group.rotation.y = opts.yaw + Math.PI;
-    this.head.rotation.x = -opts.pitch;
+    const isProne = Boolean(opts.isSwimming || opts.isCrawling);
+    const proneTarget = isProne ? 1 : 0;
+    this.proneBlend += (proneTarget - this.proneBlend) * Math.min(1, dt * 14);
+    const pb = this.proneBlend;
 
     if (opts.isMoving) {
-      this.walkPhase += dt * (opts.isSprinting ? 14 : opts.isSneaking ? 6 : 10);
-      const amp = opts.isSprinting ? 0.72 : opts.isSneaking ? 0.3 : 0.55;
+      this.walkPhase += dt * (opts.isSwimming ? 12 : opts.isCrawling ? 8 : opts.isSprinting ? 14 : opts.isSneaking ? 6 : 10);
+      const amp = opts.isSwimming ? 0.85 : opts.isCrawling ? 0.45 : opts.isSprinting ? 0.72 : opts.isSneaking ? 0.3 : 0.55;
       const s = Math.sin(this.walkPhase) * amp;
       this.leftLeg.rotation.x = s;
       this.rightLeg.rotation.x = -s;
@@ -362,12 +368,16 @@ export class LocalAvatar {
       this.rightArm.rotation.x *= 0.85;
     }
 
-    // Smooth Minecraft-style sneak crouch (+Z is front, feet stay planted, gentle forward lean)
-    const sneakTarget = opts.isSneaking ? 1 : 0;
+    // Smooth Minecraft-style sneak crouch & horizontal swim/crawl prone posture
+    const sneakTarget = opts.isSneaking && !isProne ? 1 : 0;
     this.sneakBlend += (sneakTarget - this.sneakBlend) * Math.min(1, dt * 16);
     const sb = this.sneakBlend;
 
-    this.bodyGroup.position.y = 0;
+    this.bodyGroup.rotation.x = (Math.PI / 2) * pb;
+    this.bodyGroup.position.y = 0.24 * pb;
+    this.bodyGroup.position.z = -0.62 * pb;
+    this.head.rotation.x = -opts.pitch * (1 - 0.4 * pb) - 0.85 * pb;
+
     this.torso.rotation.x = 0.38 * sb;
     this.torso.position.y = 0.675 - 0.06 * sb;
     this.torso.position.z = -0.05 * sb;
@@ -379,8 +389,8 @@ export class LocalAvatar {
     this.leftArm.position.z = 0.08 * sb;
     this.rightArm.position.y = 1.32 - 0.12 * sb;
     this.rightArm.position.z = 0.08 * sb;
-    this.leftArm.rotation.x -= 0.28 * sb;
-    this.rightArm.rotation.x -= 0.28 * sb;
+    this.leftArm.rotation.x -= 0.28 * sb + 2.6 * pb;
+    this.rightArm.rotation.x -= 0.28 * sb + 2.6 * pb;
 
     this.leftLeg.position.y = 0.675 - 0.03 * sb;
     this.leftLeg.position.z = -0.08 * sb;

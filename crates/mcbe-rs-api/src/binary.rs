@@ -15,7 +15,16 @@ pub const OP_MOTION_UPDATED: u8 = 0x01;
 pub const OP_ACTORS_UPDATED: u8 = 0x02;
 pub const OP_BLOCK_UPDATED: u8 = 0x03;
 pub const OP_TERRAIN_ZLIB: u8 = 0x04;
+pub const OP_TERRAIN_DELTA_ZLIB: u8 = 0x05;
+pub const OP_TIME_UPDATED: u8 = 0x06;
+pub const OP_SUBCHUNKS_RECEIVED: u8 = 0x07;
+pub const OP_LOCAL_SWING: u8 = 0x08;
+pub const OP_ENTITY_HURT: u8 = 0x09;
+pub const OP_BLOCK_BREAK_PROGRESS: u8 = 0x0A;
 pub const OP_C2S_DRIVE: u8 = 0x10;
+pub const OP_C2S_DRIVE_FLIGHT: u8 = 0x11;
+pub const OP_C2S_DRIVE_SWIM: u8 = 0x12;
+pub const OP_C2S_DRIVE_CLIMB: u8 = 0x13;
 
 /// Encode high-frequency `SessionEventDto` variants as compact binary frames.
 /// Returns `None` for low-frequency control/chat events that remain JSON text.
@@ -82,6 +91,46 @@ pub fn encode_event_binary(event: &SessionEventDto) -> Option<Vec<u8>> {
             buf.extend_from_slice(&layer.to_le_bytes());
             Some(buf)
         }
+        SessionEventDto::TimeUpdated { time } => {
+            let mut buf = Vec::with_capacity(5);
+            buf.push(OP_TIME_UPDATED);
+            buf.extend_from_slice(&time.to_le_bytes());
+            Some(buf)
+        }
+        SessionEventDto::SubChunksReceived { loaded_sub_chunks } => {
+            let mut buf = Vec::with_capacity(5);
+            buf.push(OP_SUBCHUNKS_RECEIVED);
+            buf.extend_from_slice(&(*loaded_sub_chunks as u32).to_le_bytes());
+            Some(buf)
+        }
+        SessionEventDto::LocalSwing => Some(vec![OP_LOCAL_SWING]),
+        SessionEventDto::EntityHurt { runtime_id } => {
+            let id = runtime_id.parse::<u64>().ok()?;
+            let mut buf = Vec::with_capacity(9);
+            buf.push(OP_ENTITY_HURT);
+            buf.extend_from_slice(&id.to_le_bytes());
+            Some(buf)
+        }
+        SessionEventDto::BlockBreakProgress {
+            position,
+            action,
+            rate,
+        } => {
+            let action_code: u8 = match action.as_str() {
+                "start" => 1,
+                "stop" => 2,
+                "update" => 3,
+                _ => return None,
+            };
+            let mut buf = Vec::with_capacity(18);
+            buf.push(OP_BLOCK_BREAK_PROGRESS);
+            buf.extend_from_slice(&position[0].to_le_bytes());
+            buf.extend_from_slice(&position[1].to_le_bytes());
+            buf.extend_from_slice(&position[2].to_le_bytes());
+            buf.push(action_code);
+            buf.extend_from_slice(&rate.to_le_bytes());
+            Some(buf)
+        }
         _ => None,
     }
 }
@@ -107,6 +156,26 @@ pub fn decode_c2s_binary(bytes: &[u8]) -> Result<Command, &'static str> {
                 yaw: read_f32(14),
                 sprint: (flags & 1) != 0,
                 sneak: (flags & 2) != 0,
+            })
+        }
+        OP_C2S_DRIVE_FLIGHT | OP_C2S_DRIVE_SWIM | OP_C2S_DRIVE_CLIMB => {
+            if bytes.len() != 21 {
+                return Err("vertical drive binary frame must be 21 bytes");
+            }
+            let read_f32 = |offset: usize| {
+                f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("4 bytes"))
+            };
+            let (x, y, z, pitch, yaw) = (
+                read_f32(1),
+                read_f32(5),
+                read_f32(9),
+                read_f32(13),
+                read_f32(17),
+            );
+            Ok(match op {
+                OP_C2S_DRIVE_FLIGHT => Command::DriveFlight { x, y, z, pitch, yaw },
+                OP_C2S_DRIVE_SWIM => Command::DriveSwim { x, y, z, pitch, yaw },
+                _ => Command::DriveClimb { x, y, z, pitch, yaw },
             })
         }
         _ => Err("unsupported binary command opcode"),
